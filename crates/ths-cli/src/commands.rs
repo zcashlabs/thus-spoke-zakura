@@ -57,7 +57,8 @@ pub(crate) fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         runtime_dir: None,
         timeout: None,
         no_open: false,
-        port_offset: 0,
+        free_ports: false,
+        port_offset: None,
         block_time: None,
         mine_on_mempool: false,
         no_auto_mine: false,
@@ -69,6 +70,7 @@ pub(crate) fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             runtime_dir,
             timeout,
             no_open,
+            free_ports,
             port_offset,
             block_time,
             mine_on_mempool,
@@ -76,9 +78,15 @@ pub(crate) fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             nu7_height,
         } => {
             let mining = MiningConfig::from_flags(block_time, mine_on_mempool, no_auto_mine);
+            // Fixed ports are the default; `--free-ports` asks the launcher to take spare ones.
+            let ports = if free_ports {
+                None
+            } else {
+                Some(port_offset.unwrap_or(0))
+            };
             if docker {
                 return runtime
-                    .start(&name, no_open, cli.json, port_offset, mining, nu7_height)
+                    .start(&name, no_open, cli.json, ports, mining, nu7_height)
                     .map(|()| ExitCode::SUCCESS);
             }
             return runtime
@@ -88,7 +96,7 @@ pub(crate) fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     Duration::from_secs(timeout.unwrap_or(180)),
                     no_open,
                     cli.json,
-                    Some(port_offset),
+                    ports,
                     mining,
                     nu7_height,
                     None,

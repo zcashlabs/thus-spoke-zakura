@@ -112,6 +112,31 @@ impl Fixture {
     fn start(&self, name: &str) -> (Child, serde_json::Value) {
         self.start_with_args(name, &[])
     }
+    fn start_free(&self, name: &str) -> (Child, serde_json::Value) {
+        let mut child = self
+            .command(name)
+            .args([
+                "--json",
+                "start",
+                "--free-ports",
+                "--no-open",
+                "--timeout",
+                "8",
+                "--runtime-dir",
+            ])
+            .arg(self.temp.path())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let endpoint =
+            serde_json::from_str(&line).unwrap_or_else(|_| panic!("startup failed: {line:?}"));
+        (child, endpoint)
+    }
     fn start_with_args(&self, name: &str, args: &[&str]) -> (Child, serde_json::Value) {
         let mut child = self
             .command(name)
@@ -468,6 +493,66 @@ fn native_start_stop_status_and_concurrent_instances_without_docker() {
     );
     assert!(wait(&mut b).success());
 }
+/// `--free-ports` must let two starts share a machine without `--port-offset`, as `run` does.
+#[test]
+fn native_start_takes_free_ports_for_concurrent_instances() {
+    let fixture = Fixture::new("normal");
+    let (mut a, ae) = fixture.start_free("free-a");
+    let (mut b, be) = fixture.start_free("free-b");
+    for key in ["dashboard", "rpc", "lightwalletd", "p2p"] {
+        assert_ne!(ae[key], be[key], "free-port starts shared the {key} port");
+    }
+    for (key, fixed) in [
+        ("dashboard", 32805),
+        ("rpc", 18232),
+        ("lightwalletd", 9067),
+        ("p2p", 18233),
+    ] {
+        let port: u16 = ae[key]
+            .as_str()
+            .and_then(|value| value.rsplit(':').next())
+            .and_then(|port| port.parse().ok())
+            .unwrap_or_else(|| panic!("invalid {key} endpoint: {ae}"));
+        assert_ne!(port, fixed, "free-port start reused the fixed {key} port");
+    }
+    for (name, expected) in [("free-a", &ae), ("free-b", &be)] {
+        let status = fixture
+            .command(name)
+            .args(["--json", "status"])
+            .output()
+            .unwrap();
+        assert!(
+            status.status.success(),
+            "{}",
+            String::from_utf8_lossy(&status.stderr)
+        );
+        let recorded = fixture
+            .command(name)
+            .args(["--json", "endpoints"])
+            .output()
+            .unwrap();
+        assert!(recorded.status.success());
+        let recorded: serde_json::Value = serde_json::from_slice(&recorded.stdout).unwrap();
+        assert_eq!(
+            &recorded, expected,
+            "{name} did not record its allocated ports"
+        );
+    }
+    for (name, owner) in [("free-a", &mut a), ("free-b", &mut b)] {
+        assert!(
+            fixture
+                .command(name)
+                .arg("stop")
+                .output()
+                .unwrap()
+                .status
+                .success(),
+            "stopping {name} failed"
+        );
+        assert!(wait(owner).success(), "{name} did not exit cleanly");
+    }
+}
+
 #[test]
 fn native_browser_failure_keeps_environment_running_until_stop() {
     use std::os::unix::fs::PermissionsExt;

@@ -188,10 +188,11 @@ when a script needs the node, index, and wallet settled at one tip.
 `32805`, Zakura RPC `18232`, P2P `18233`, lightwalletd `9067`. They do not
 change between runs, and the launcher never picks a substitute — if one is
 occupied, startup fails and names it. `ths start --port-offset <N>` shifts
-all four by `N`, which must be a multiple of 10; that is the only thing that
-moves them. Scripts should still read `ths endpoints --json` rather than
-hard-code a port, because a given instance may have been started with an
-offset. `ths open` opens the dashboard for you.
+all four by `N`, which must be a multiple of 10. `ths start --free-ports` takes
+unused ports instead, which is how several instances share one machine. Scripts
+should still read `ths endpoints --json` rather than hard-code a port, because a
+given instance may have been started with an offset or with free ports. `ths open`
+opens the dashboard for you.
 
 The dashboard's Network page or `GET /api/v1/status` shows node height and
 wallet sync state if you need more than process status.

@@ -165,6 +165,28 @@ impl Fixture {
         command
     }
 
+    /// A command for another instance of this fixture; the fake Docker labels and inspects by name.
+    fn command_for(&self, name: &str) -> Command {
+        let mut command = self.command();
+        command.env("THS_TEST_NAME", name);
+        command
+    }
+
+    fn start_free(&self, name: &str) -> Child {
+        self.command_for(name)
+            .args([
+                "--name",
+                name,
+                "--json",
+                "start",
+                "--docker",
+                "--free-ports",
+                "--no-open",
+            ])
+            .spawn()
+            .unwrap()
+    }
+
     fn start_with_browser_failure(&self) -> Child {
         self.start_with_browser_opener(
             "#!/bin/sh\nprintf '%s\\n' called > \"$THS_TEST_OPEN_MARKER\"\nexit 1\n",
@@ -564,6 +586,70 @@ fn run_advertises_allocated_service_ports_to_the_app() {
         app.contains("THS_PUBLIC_DASHBOARD=http://127.0.0.1:0"),
         "dashboard port is unassigned at create time: {app}"
     );
+}
+
+/// Docker `--json` prints one pretty-printed document, so read until the output parses.
+fn startup_endpoints(child: &mut Child) -> serde_json::Value {
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let mut output = String::new();
+    let mut line = String::new();
+    loop {
+        line.clear();
+        assert!(
+            reader.read_line(&mut line).unwrap() > 0,
+            "launcher exited before printing its endpoints: {output:?}"
+        );
+        output.push_str(&line);
+        if let Ok(endpoints) = serde_json::from_str(&output) {
+            return endpoints;
+        }
+    }
+}
+
+/// `--free-ports` must let two Docker starts share a machine instead of claiming the fixed defaults.
+#[test]
+fn docker_start_takes_free_ports_for_concurrent_instances() {
+    let fixture = Fixture::new();
+    let mut first = fixture.start_free("free-a");
+    let mut second = fixture.start_free("free-b");
+    for child in [&mut first, &mut second] {
+        let endpoints = startup_endpoints(child);
+        assert_eq!(endpoints["network"], "regtest");
+    }
+    let commands = fs::read_to_string(fixture.directory.path().join("commands")).unwrap();
+    for (name, service, container_port) in [
+        ("free-a", "app", "8080"),
+        ("free-a", "zakura", "18232"),
+        ("free-a", "zakura", "18233"),
+        ("free-a", "lightwalletd", "9067"),
+        ("free-b", "app", "8080"),
+        ("free-b", "zakura", "18232"),
+        ("free-b", "zakura", "18233"),
+        ("free-b", "lightwalletd", "9067"),
+    ] {
+        let create = commands
+            .lines()
+            .find(|line| line.starts_with(&format!("create --name ths-{name}-{service} ")))
+            .unwrap_or_else(|| panic!("{name} did not create its {service} container"));
+        assert!(
+            create.contains(&format!("-p 127.0.0.1::{container_port}")),
+            "{name} {service} pinned a host port: {create}"
+        );
+    }
+    for (name, child) in [("free-a", &mut first), ("free-b", &mut second)] {
+        let stopped = fixture
+            .command_for(name)
+            .args(["--name", name, "stop"])
+            .output()
+            .unwrap();
+        assert!(
+            stopped.status.success(),
+            "stopping {name} failed: {}",
+            String::from_utf8_lossy(&stopped.stderr)
+        );
+        assert!(finish(child).success(), "{name} did not exit cleanly");
+    }
+    assert_nothing_left(&fixture, "after concurrent free-port starts");
 }
 
 #[test]
