@@ -8,7 +8,7 @@ use std::{
     process::{Child, Command, Stdio},
     sync::Arc,
     sync::{
-        atomic::{AtomicU16, Ordering},
+        atomic::{AtomicBool, AtomicU16, Ordering},
         mpsc,
     },
     thread,
@@ -65,44 +65,40 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::build(true)
+    }
+
+    /// No launcher-triggered service: the test binds the ports it assigns to its instances.
+    fn without_server() -> Self {
+        Self::build(false)
+    }
+
+    fn build(serve: bool) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let port_offset = next_port_offset(&NEXT_PORT_OFFSET);
         let commands_path = directory.path().join("commands");
         let stop_server = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let server_stop = Arc::clone(&stop_server);
-        let server = thread::spawn(move || {
-            while !server_stop.load(Ordering::Relaxed)
-                && !fs::read_to_string(&commands_path)
-                    .is_ok_and(|commands| commands.contains("start -a"))
-            {
-                thread::sleep(Duration::from_millis(5));
-            }
-            if server_stop.load(Ordering::Relaxed) {
-                return;
-            }
-            let listeners = [
-                TcpListener::bind(("127.0.0.1", 18_232 + port_offset)).unwrap(),
-                TcpListener::bind(("127.0.0.1", 32_805 + port_offset)).unwrap(),
-            ];
-            for listener in &listeners {
-                listener.set_nonblocking(true).unwrap();
-            }
-            while !server_stop.load(Ordering::Relaxed) {
-                let mut accepted = false;
-                for listener in &listeners {
-                    match listener.accept() {
-                        Ok((stream, _)) => {
-                            accepted = true;
-                            respond_ready(stream);
-                        }
-                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
-                        Err(error) => panic!("readiness fixture server failed: {error}"),
-                    }
-                }
-                if !accepted {
+        let server = serve.then(|| {
+            thread::spawn(move || {
+                while !server_stop.load(Ordering::Relaxed)
+                    && !fs::read_to_string(&commands_path)
+                        .is_ok_and(|commands| commands.contains("start -a"))
+                {
                     thread::sleep(Duration::from_millis(5));
                 }
-            }
+                if server_stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                let listeners = [
+                    TcpListener::bind(("127.0.0.1", 18_232 + port_offset)).unwrap(),
+                    TcpListener::bind(("127.0.0.1", 32_805 + port_offset)).unwrap(),
+                ];
+                for listener in &listeners {
+                    listener.set_nonblocking(true).unwrap();
+                }
+                accept_ready(&listeners, &server_stop);
+            })
         });
         for (name, script) in [
             ("docker", include_str!("fixtures/docker.sh")),
@@ -117,7 +113,7 @@ impl Fixture {
             name: format!("output-{}", uuid::Uuid::new_v4().simple()),
             port_offset,
             stop_server,
-            server: Some(server),
+            server,
         }
     }
 
@@ -172,8 +168,13 @@ impl Fixture {
         command
     }
 
-    fn start_free(&self, name: &str) -> Child {
+    /// Start a free-port instance that reports the given dashboard, rpc, p2p, and lightwalletd ports.
+    fn start_free(&self, name: &str, ports: &[u16; 4]) -> Child {
         self.command_for(name)
+            .env("THS_TEST_DASHBOARD", ports[0].to_string())
+            .env("THS_TEST_RPC", ports[1].to_string())
+            .env("THS_TEST_P2P", ports[2].to_string())
+            .env("THS_TEST_LIGHTWALLETD", ports[3].to_string())
             .args([
                 "--name",
                 name,
@@ -248,6 +249,52 @@ fn respond_ready(mut stream: TcpStream) {
         body
     )
     .unwrap();
+}
+
+fn accept_ready(listeners: &[TcpListener], stop: &AtomicBool) {
+    while !stop.load(Ordering::Relaxed) {
+        let mut accepted = false;
+        for listener in listeners {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    accepted = true;
+                    respond_ready(stream);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(error) => panic!("readiness fixture server failed: {error}"),
+            }
+        }
+        if !accepted {
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+/// Answers readiness on ports the test chose, so concurrent instances report distinct endpoints.
+struct ReadyServer {
+    stop: Arc<AtomicBool>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+impl ReadyServer {
+    fn new(listeners: Vec<TcpListener>) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = Arc::clone(&stop);
+        let worker = thread::spawn(move || accept_ready(&listeners, &worker_stop));
+        Self {
+            stop,
+            worker: Some(worker),
+        }
+    }
+}
+
+impl Drop for ReadyServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(worker) = self.worker.take() {
+            worker.join().unwrap();
+        }
+    }
 }
 
 fn finish(child: &mut Child) -> std::process::ExitStatus {
@@ -609,12 +656,49 @@ fn startup_endpoints(child: &mut Child) -> serde_json::Value {
 /// `--free-ports` must let two Docker starts share a machine instead of claiming the fixed defaults.
 #[test]
 fn docker_start_takes_free_ports_for_concurrent_instances() {
-    let fixture = Fixture::new();
-    let mut first = fixture.start_free("free-a");
-    let mut second = fixture.start_free("free-b");
-    for child in [&mut first, &mut second] {
-        let endpoints = startup_endpoints(child);
-        assert_eq!(endpoints["network"], "regtest");
+    let fixture = Fixture::without_server();
+    // Bind every port up front so no other test or process can take one while the starts run.
+    let listeners: Vec<TcpListener> = (0..8)
+        .map(|_| {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            listener
+        })
+        .collect();
+    let ports: Vec<u16> = listeners
+        .iter()
+        .map(|listener| listener.local_addr().unwrap().port())
+        .collect();
+    let _servers = ReadyServer::new(listeners);
+    // Raw values are dashboard, rpc, p2p, lightwalletd.
+    let expected = |ports: &[u16; 4]| {
+        serde_json::json!({
+            "dashboard": format!("http://127.0.0.1:{}", ports[0]),
+            "rpc": format!("http://127.0.0.1:{}", ports[1]),
+            "lightwalletd": format!("http://127.0.0.1:{}", ports[3]),
+            "p2p": format!("127.0.0.1:{}", ports[2]),
+            "network": "regtest",
+            "tls": false,
+        })
+    };
+    let first_ports: [u16; 4] = ports[0..4].try_into().unwrap();
+    let second_ports: [u16; 4] = ports[4..8].try_into().unwrap();
+    let mut first = fixture.start_free("free-a", &first_ports);
+    let mut second = fixture.start_free("free-b", &second_ports);
+    for (name, child, ports) in [
+        ("free-a", &mut first, &first_ports),
+        ("free-b", &mut second, &second_ports),
+    ] {
+        let printed = startup_endpoints(child);
+        assert_eq!(printed, expected(ports), "{name} reported other ports");
+        let recorded = fixture
+            .command_for(name)
+            .args(["--name", name, "--json", "endpoints"])
+            .output()
+            .unwrap();
+        assert!(recorded.status.success());
+        let recorded: serde_json::Value = serde_json::from_slice(&recorded.stdout).unwrap();
+        assert_eq!(recorded, printed, "{name} did not record its own ports");
     }
     let commands = fs::read_to_string(fixture.directory.path().join("commands")).unwrap();
     for (name, service, container_port) in [

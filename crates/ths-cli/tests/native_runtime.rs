@@ -497,23 +497,16 @@ fn native_start_stop_status_and_concurrent_instances_without_docker() {
 #[test]
 fn native_start_takes_free_ports_for_concurrent_instances() {
     let fixture = Fixture::new("normal");
+    // Hold the dashboard default for both startups, as a running `default` instance would, so a
+    // start that ignored `--free-ports` could not come up. A process that already holds it is
+    // equivalent, and a free port may legitimately equal a released default, so the starts are
+    // judged on their own endpoints rather than on the defaults being absent.
+    let default_dashboard = std::net::TcpListener::bind(("127.0.0.1", 32_805)).ok();
     let (mut a, ae) = fixture.start_free("free-a");
     let (mut b, be) = fixture.start_free("free-b");
+    drop(default_dashboard);
     for key in ["dashboard", "rpc", "lightwalletd", "p2p"] {
         assert_ne!(ae[key], be[key], "free-port starts shared the {key} port");
-    }
-    for (key, fixed) in [
-        ("dashboard", 32805),
-        ("rpc", 18232),
-        ("lightwalletd", 9067),
-        ("p2p", 18233),
-    ] {
-        let port: u16 = ae[key]
-            .as_str()
-            .and_then(|value| value.rsplit(':').next())
-            .and_then(|port| port.parse().ok())
-            .unwrap_or_else(|| panic!("invalid {key} endpoint: {ae}"));
-        assert_ne!(port, fixed, "free-port start reused the fixed {key} port");
     }
     for (name, expected) in [("free-a", &ae), ("free-b", &be)] {
         let status = fixture
