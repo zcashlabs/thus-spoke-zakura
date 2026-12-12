@@ -16,22 +16,21 @@ your app.
 
 ## Run
 
-You need Node 22.23.4+, the `ths` launcher with its
-[native runtime](https://github.com/zcashlabs/thus-spoke-zakura/blob/main/book/development.md#native-runtime-no-docker),
-and a ZcashJS 0.1.2 archive. 0.1.2 isn't on npm yet; build it as described in
-the [ZcashJS integration](../../integration/zcashjs/README.md). From the
-repository root:
+Use Node 22.23.4 for ZcashJS 0.1.3, which `npm ci` installs from npm.
+Extract the `ths-runtime` archive for your platform from
+[v0.5.0](https://github.com/zcashlabs/thus-spoke-zakura/releases/tag/v0.5.0).
+The released launcher lacks `start --free-ports`, so build the launcher from
+the repository root and point it at the extracted runtime:
 
 ```sh
+cargo build --locked -p thus-spoke-zakura
 npm ci --prefix packages/thsjs && npm run build --prefix packages/thsjs
-npm install --prefix packages/thsjs/examples/zcashjs-wallet
-npm install --prefix packages/thsjs/examples/zcashjs-wallet \
-  --ignore-scripts --no-save /path/to/zcashlabs-zcash.js-0.1.2.tgz
-THS_BINARY=/path/to/ths THS_RUNTIME_DIR=/path/to/ths-runtime \
+npm ci --prefix packages/thsjs/examples/zcashjs-wallet
+THS_BINARY="$PWD/target/debug/ths" THS_RUNTIME_DIR=/path/to/ths-runtime \
   npm test --prefix packages/thsjs/examples/zcashjs-wallet
 ```
 
-Leave out both variables if `ths` is on your `PATH`. Expected output:
+Expected output:
 
 ```
 ✔ a funded payment becomes spendable after enough confirmations

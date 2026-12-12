@@ -11,18 +11,20 @@ and replace the assertions.
 
 ## Run
 
-You need Node 22.23.4+ and the `ths` launcher with its
-[native runtime](https://github.com/zcashlabs/thus-spoke-zakura/blob/main/book/development.md#native-runtime-no-docker).
-From the repository root:
+Use Node 22.23.4 or newer. Extract the `ths-runtime` archive for your platform
+from [v0.5.0](https://github.com/zcashlabs/thus-spoke-zakura/releases/tag/v0.5.0).
+The released launcher lacks `start --free-ports`, so build the launcher from
+the repository root and point it at the extracted runtime:
 
 ```sh
+cargo build --locked -p thus-spoke-zakura
 npm ci --prefix packages/thsjs && npm run build --prefix packages/thsjs
-npm install --prefix packages/thsjs/examples/vitest
-THS_BINARY=/path/to/ths THS_RUNTIME_DIR=/path/to/ths-runtime \
+npm ci --prefix packages/thsjs/examples/vitest
+THS_BINARY="$PWD/target/debug/ths" THS_RUNTIME_DIR=/path/to/ths-runtime \
   npm test --prefix packages/thsjs/examples/vitest
 ```
 
-Leave out both variables if `ths` is on your `PATH`. Expected output:
+Expected output:
 
 ```
 Test Files  1 passed (1)
