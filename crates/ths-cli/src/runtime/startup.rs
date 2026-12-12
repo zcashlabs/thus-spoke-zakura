@@ -1,16 +1,19 @@
 use super::*;
 
 impl Runtime {
+    /// `port_offset` is `None` when the caller asked for free loopback ports.
     pub fn start(
         &self,
         name: &InstanceName,
         no_open: bool,
         json: bool,
-        port_offset: u16,
+        port_offset: Option<u16>,
         mining: MiningConfig,
         nu7_activation_height: u32,
     ) -> Result<()> {
-        host_ports(port_offset)?;
+        if let Some(offset) = port_offset {
+            host_ports(offset)?;
+        }
         let shutdown = Shutdown::install()?;
         let context = LifecycleContext::new_for_start(LifecyclePolicy::default(), json);
         let ownership = self.own_start(name, &shutdown, &context)?;
@@ -24,6 +27,7 @@ impl Runtime {
             );
             (|| {
                 startup_docker_reachable(&docker, json)?;
+                pull_missing_images(&docker)?;
                 for image in [app_image(), lightwalletd_image(), ZAKURA_IMAGE.to_owned()] {
                     startup_require_image(&docker, &image)?;
                 }
@@ -751,7 +755,7 @@ impl Runtime {
             name,
             no_open,
             json,
-            port_offset,
+            Some(port_offset),
             MiningConfig::default(),
             nu7_activation_height,
             host,
@@ -783,7 +787,7 @@ impl Runtime {
         name: &InstanceName,
         no_open: bool,
         json: bool,
-        port_offset: u16,
+        port_offset: Option<u16>,
         mining: MiningConfig,
         nu7_activation_height: u32,
         host: &dyn StartHost,
@@ -813,7 +817,7 @@ impl Runtime {
                 self,
                 name,
                 shutdown,
-                Some(port_offset),
+                port_offset,
                 mining,
                 nu7_activation_height,
                 context,

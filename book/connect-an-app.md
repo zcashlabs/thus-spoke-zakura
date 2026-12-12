@@ -57,10 +57,11 @@ is a property of the two current responses, not two different nodes.
 
 The four ports are fixed defaults — dashboard `32805`, Zakura RPC `18232`,
 P2P `18233`, lightwalletd `9067` — shifted as a block by whatever
-`--port-offset` that instance was started with. So they are stable across
-runs of one instance, but they are not a constant of the system: read
-`ths endpoints --json` rather than hard-code them, because you cannot know
-another developer's offset.
+`--port-offset` that instance was started with. So only a fixed-port start
+keeps the same ports across runs. `ths start --free-ports` takes unused ports
+and records them instead. Either way they are not a constant of the system:
+read `ths endpoints --json` rather than hard-code them, because you cannot know
+another developer's offset or free-port choice.
 
 ## Build a small read client
 
