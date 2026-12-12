@@ -1,0 +1,12 @@
+{
+  "name": "thsjs-zcashjs-wallet-example",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  },
+  "devDependencies": {
+    "@zcashlabs/thsjs": "file:../..",
+    "@zcashlabs/zcash.js": "0.1.3"
+  }
+}
