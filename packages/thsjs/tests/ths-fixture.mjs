@@ -4,8 +4,10 @@ import { writeFileSync } from 'node:fs';
 const args = process.argv.slice(2);
 const value = flag => args[args.indexOf(flag) + 1];
 const runtimeDir = value('--runtime-dir');
-const { mode, startupMarker } = runtimeDir.startsWith('{') ? JSON.parse(runtimeDir) : { mode: runtimeDir };
+const { mode, startupMarker, port: fixedPort } = runtimeDir.startsWith('{') ? JSON.parse(runtimeDir) : { mode: runtimeDir };
 const instance = value('--name');
+// A fixed port makes this fixture fail like `ths start` without --free-ports.
+const port = args.includes('--free-ports') ? 0 : fixedPort ?? 0;
 if (mode === 'exit') { console.error('fixture service failed'); process.exit(7); }
 const calls = [];
 const funding = new Map();
@@ -90,7 +92,8 @@ const server = createServer(async (req, res) => {
   if (mode === 'api-error') { res.writeHead(500); res.end('{"error":"fixture mutation failed"}'); return; }
   res.end('{}');
 });
-server.listen(0, '127.0.0.1', () => {
+server.on('error', error => { console.error(error.message); process.exit(1); });
+server.listen(port, '127.0.0.1', () => {
   const port = server.address().port;
   const endpoint = `http://127.0.0.1:${port}`;
   const endpoints = { dashboard: endpoint, rpc: endpoint, lightwalletd: endpoint, p2p: `127.0.0.1:${port}`,

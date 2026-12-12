@@ -12,8 +12,9 @@ payment responses.
 1. If `ths` cannot prepare an instance, start with the native runtime
    (`ths doctor`), or with Docker access and required images for `--docker`.
 2. If the instance is running, get **its** endpoints and node status.
-   Ports are fixed per instance, but a second instance was started with a
-   `--port-offset`, so confirm you are talking to the name you mean.
+   Only a fixed-port start keeps the same ports across runs. A second instance
+   may have been started with a `--port-offset` or `--free-ports`, so read the
+   named instance's endpoints instead of assuming.
 3. If the node is healthy but Wallet looks stale, inspect wallet
    reconciliation state and logs, not the chain height alone.
 4. If a request timed out, inspect the operation's recorded activity or
@@ -33,9 +34,10 @@ Omit `--name alice` for `default`. `ths status` reports the combined app,
 Zakura, and lightwalletd container state; it does **not** show the node height
 or wallet settlement. Use `ths wait` for settlement. The Network page and
 `GET /api/v1/status` show node height and wallet sync status.
-An instance keeps the same ports across runs; a different instance has
-different ports only because it was started with a different
-`--port-offset`.
+An instance keeps the same ports across restarts only when it was started on the
+fixed ports. A `--free-ports` start takes unused ports and records them, so read
+`ths --name <NAME> endpoints --json` for the instance you mean instead of
+assuming a port.
 
 ## Match the symptom to the next observation
 
@@ -45,7 +47,7 @@ different ports only because it was started with a different
 | `Docker is not reachable` | Only `--docker` needs Docker. Run `docker version`. Its server section must respond without `sudo`. Start Docker Desktop or the daemon, then run `ths doctor --docker`. |
 | `docker ... failed (...)` | The launcher names the Docker command it was running and its exit status. Run that command yourself to see the real reason. A failure with no text after the status means Docker printed nothing at all, so check `docker version` first: the daemon is usually stopped, out of memory, or was killed mid-call. |
 | `ths: command not found` after installation | Two different causes. Either nothing was installed — the installer verifies the native runtime, or with `THS_INSTALL_RUNTIME=docker` pulls images, **before** moving the binary into place; read its error and rerun. With Docker stopped the image pull fails; start Docker, or rerun with `THS_SKIP_IMAGE_PULL=1`. Or it installed fine and `~/.local/bin` is not on `PATH`; check with `ls ~/.local/bin/ths`, then fix `PATH` or reinstall with `THS_INSTALL_DIR` set to a directory already on it. |
-| `port 32805 is already in use on 127.0.0.1` | Host ports are fixed defaults, and the launcher names the occupied one instead of choosing another. Usually another instance already holds it: run `ths list`. Start this one with `ths --name <NAME> start --port-offset 10` (any multiple of 10) to shift all four of its ports. |
+| `port 32805 is already in use on 127.0.0.1` | Host ports are fixed defaults, and the launcher names the occupied one instead of choosing another. Usually another instance already holds it: run `ths list`. Start this one with `ths --name <NAME> start --port-offset 10` (any multiple of 10) to shift all four of its ports, or with `--free-ports` to take unused ones. |
 | `required image ... is unavailable` | An installed launcher pulls missing images on `start --docker`; if that failed, run `ths pull`. From source, run `cargo run -p thus-spoke-zakura -- build --dev`. Start again after the images are present. |
 | A source edit does not appear in the normal dashboard | The launcher runs an image, not live source. Rebuild with `cargo run -p thus-spoke-zakura -- build --dev` and start a fresh instance. Vite iteration has its own [source workflow](development.md#iterate-on-the-frontend). |
 | `instance alice does not exist` or an endpoint is wrong | Run `ths list`, which prints every known instance with its dashboard URL. Use the same `--name` for every command and read its ports from `ths --name alice endpoints --json`. |

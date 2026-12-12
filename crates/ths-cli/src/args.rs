@@ -44,9 +44,12 @@ pub(crate) enum Command {
         timeout: Option<u64>,
         #[arg(long)]
         no_open: bool,
+        /// Take unused loopback ports instead of the fixed defaults.
+        #[arg(long, conflicts_with = "port_offset")]
+        free_ports: bool,
         /// Add this many to the default loopback ports. Must be a multiple of 10.
-        #[arg(long, default_value_t = 0)]
-        port_offset: u16,
+        #[arg(long, value_name = "OFFSET")]
+        port_offset: Option<u16>,
         /// Mine a block every SECS seconds, even when there are no transactions.
         #[arg(
             long,

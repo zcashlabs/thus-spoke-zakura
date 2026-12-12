@@ -44,8 +44,8 @@ impl Runtime {
         nu7_activation_height: u32,
         application: Option<&[OsString]>,
     ) -> Result<u8> {
-        // Like Docker, `start` uses the fixed default ports and `run` takes free ones, so
-        // concurrent runs never collide.
+        // Like Docker, `start` reserves the fixed default ports unless the caller asks for
+        // free ones, which is what `run` always does, so concurrent starts never collide.
         let requested_ports = port_offset.map(host_ports).transpose()?.unwrap_or_default();
         let bundle = bundle::resolve(directory, true)?;
         process::prerequisites()?;

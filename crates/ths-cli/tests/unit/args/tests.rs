@@ -149,7 +149,8 @@ fn separates_building_from_starting() {
         cli.command,
         Some(Command::Start {
             no_open: false,
-            port_offset: 10,
+            free_ports: false,
+            port_offset: Some(10),
             block_time: None,
             mine_on_mempool: false,
             no_auto_mine: false,
@@ -172,6 +173,32 @@ fn separates_building_from_starting() {
         cli.command,
         Some(Command::Endpoints { env: true })
     ));
+}
+
+#[test]
+fn start_chooses_fixed_defaults_free_ports_or_one_offset() {
+    let cli = Cli::try_parse_from(["ths", "start"]).unwrap();
+    assert!(matches!(
+        cli.command,
+        Some(Command::Start {
+            free_ports: false,
+            port_offset: None,
+            ..
+        })
+    ));
+
+    let cli = Cli::try_parse_from(["ths", "start", "--free-ports"]).unwrap();
+    assert!(matches!(
+        cli.command,
+        Some(Command::Start {
+            free_ports: true,
+            port_offset: None,
+            ..
+        })
+    ));
+
+    // Free ports and an offset both decide the host ports, so they are exclusive.
+    assert!(Cli::try_parse_from(["ths", "start", "--free-ports", "--port-offset", "10"]).is_err());
 }
 
 #[test]

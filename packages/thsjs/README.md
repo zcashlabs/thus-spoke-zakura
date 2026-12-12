@@ -2,7 +2,7 @@
 
 `@zcashlabs/thsjs` exports `withTestTHS` and `createTestTHSClient` for Node 22.23.4 and newer (tested on Node 22 and 24). They start an isolated, manually mined Regtest instance with the existing [Thus Spoke Zakura](https://github.com/zcashlabs/thus-spoke-zakura) launcher. This is a standalone Node-only package owned by THS. It has no runtime dependencies and does not depend on ZcashJS. Applications install it as a development dependency; their wallet SDK remains separate.
 
-Install or build a THS launcher and matching native runtime before using this API. The launcher must start the native runtime by default with `start --json` and the status, mine, reorg and rollback APIs. See the [native runtime instructions](https://github.com/zcashlabs/thus-spoke-zakura/blob/main/book/development.md#native-runtime-no-docker) for installation and source builds. Native THS supports macOS and Linux on Intel and ARM. This API uses your installation and never downloads executables. Docker startup is not supported by this helper.
+Install or build a THS launcher and matching native runtime before using this API. The launcher must support `ths start --free-ports`; until the first release that includes it, build one from the repository's `main` branch. It must also start the native runtime by default with `start --json` and provide the status, mine, reorg and rollback APIs. `--free-ports` gives each sandbox its own loopback ports, so parallel tests and a developer's own `default` instance do not collide. See the [native runtime instructions](https://github.com/zcashlabs/thus-spoke-zakura/blob/main/book/development.md#native-runtime-no-docker) for installation and source builds. Native THS supports macOS and Linux on Intel and ARM. This API uses your installation and never downloads executables. Docker startup is not supported by this helper.
 
 ## Install from this checkout
 
@@ -25,7 +25,7 @@ not start THS or download runtime binaries.
 
 ## Automatic setup and cleanup
 
-Wrap a test body in `withTestTHS`. It starts a fresh sandbox, calls your test only after startup succeeds, and waits for shutdown before returning the test's result. It also shuts down when an assertion throws. If the test and shutdown both fail, an `AggregateError` preserves both errors, with the test error first. Concurrent calls use separate instances. Use the callback from Node's test runner, Vitest, or Jest; no test-runner dependency is required.
+Wrap a test body in `withTestTHS`. It starts a fresh sandbox, calls your test only after startup succeeds, and waits for shutdown before returning the test's result. It also shuts down when an assertion throws. If the test and shutdown both fail, an `AggregateError` preserves both errors, with the test error first. Concurrent calls use separate instances, each on its own free ports, so they can run beside each other and beside a `default` instance. Use the callback from Node's test runner, Vitest, or Jest; no test-runner dependency is required.
 
 ```ts
 import { withTestTHS } from '@zcashlabs/thsjs';

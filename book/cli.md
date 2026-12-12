@@ -56,6 +56,7 @@ recovery state; see [Chapter 1](getting-started.md).
 ths
 ths start --no-open      # don't open a browser tab
 ths --name alice start --port-offset 10  # start a second, independent environment
+ths start --free-ports   # take unused loopback ports instead of the defaults
 ths start --docker       # run in Docker containers
 ```
 
@@ -64,6 +65,11 @@ The default loopback ports are dashboard `32805`, Zakura RPC `18232`, P2P
 each host port (default: `0`), and must be a multiple of 10. It is not multiplied
 by 10; the result must fit a valid nonzero host port. Startup fails and names an occupied port
 instead of selecting a random port.
+
+`--free-ports` takes unused loopback ports instead, for both the native runtime
+and Docker, and records them so later commands find the instance by name as
+usual. Use `ths endpoints --json` to read them. It cannot be combined with
+`--port-offset`. `ths run` always uses free ports.
 
 `--runtime-dir <DIR>` selects a compatible local native bundle; otherwise
 `THS_RUNTIME_DIR` or the installed `.ths-runtime/<version>` bundle is used.
@@ -1064,6 +1070,7 @@ compinit
 | `ths start --docker` | Start the environment in Docker containers |
 | `ths start --no-open` | Start without opening a browser |
 | `ths start --port-offset <N>` | Shift loopback host ports by a multiple of 10 for another instance |
+| `ths start --free-ports` | Take unused loopback ports instead of the fixed defaults |
 | `ths start --block-time <SECONDS>` | Interval mining: mine an empty block every `SECONDS` seconds |
 | `ths start --mine-on-mempool` | Mempool mining: mine when the mempool holds new transactions |
 | `ths start --no-auto-mine` | Manual mining: nothing is mined until `ths mine` |

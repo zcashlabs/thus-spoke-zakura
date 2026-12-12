@@ -94,8 +94,8 @@ reorganization and rollback. It uses the runner's default automatic mining.
 
 Each start reserves a fresh name under the usual launcher ownership lock and
 creates private instance state. `start` reserves the fixed default ports, or
-those `--port-offset` shifts, and fails if one is taken; `run` reserves free
-ones. Ports stay reserved on loopback during initialization. The node uses the legacy TCP peer stack, disabling its separate
+those `--port-offset` shifts, and fails if one is taken; `--free-ports` and
+`run` reserve unused ones instead. Ports stay reserved on loopback during initialization. The node uses the legacy TCP peer stack, disabling its separate
 QUIC listener; lightwalletd metrics bind to `127.0.0.1:0`. Services receive a
 minimal environment, with no inherited proxies, backend addresses or config.
 The native initializer emits loopback addresses directly from typed port/path

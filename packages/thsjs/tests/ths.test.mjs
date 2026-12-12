@@ -38,8 +38,8 @@ test('coalesces start, parses split JSON, exposes frozen config, stops repeatedl
   assert.match(a.instance, /^[a-z0-9][a-z0-9-]{0,38}[a-z0-9]$/);
   assert.equal(a, b); assert.equal(a, ths.config()); assert.ok(Object.isFrozen(a));
   const details = await (await fetch(`${a.dashboard}/fixture`)).json();
-  assert.deepEqual(details.args, ['--name', a.instance, '--json', 'start', '--runtime-dir', 'split',
-    '--timeout', '2', '--no-open', '--no-auto-mine']);
+  assert.deepEqual(details.args, ['--name', a.instance, '--json', 'start', '--free-ports',
+    '--runtime-dir', 'split', '--timeout', '2', '--no-open', '--no-auto-mine']);
   await ths.stop(); await ths.stop(); assert.throws(() => ths.config(), /ready/i);
   assert.notEqual((await ths.start()).instance, a.instance);
 });
@@ -222,6 +222,26 @@ test('concurrent test scopes have separate instances and clean up independently'
     await assert.rejects(fetch(other.dashboard));
     assert.equal(await outer.rpc('getblockcount'), 200);
   }, { executable, runtimeDir: 'normal', timeoutMs: 2000 });
+});
+
+test('concurrent sandboxes take free ports instead of a configured fixed port', async () => {
+  // The fixture keeps this port unless the helper asks for free ports, so a fix that dropped
+  // --free-ports would leave the second sandbox unable to start.
+  const probe = createServer();
+  probe.listen(0, '127.0.0.1'); await once(probe, 'listening');
+  const port = probe.address().port;
+  await new Promise(resolve => probe.close(resolve));
+  const runtimeDir = JSON.stringify({ mode: 'normal', port });
+  const first = createTestTHSClient({ executable, runtimeDir, timeoutMs: 2000 });
+  const second = createTestTHSClient({ executable, runtimeDir, timeoutMs: 2000 });
+  try {
+    const [a, b] = await Promise.all([first.start(), second.start()]);
+    assert.notEqual(a.dashboard, b.dashboard);
+    assert.equal(await first.rpc('getblockcount'), 200);
+    assert.equal(await second.rpc('getblockcount'), 200);
+  } finally {
+    await first.stop(); await second.stop();
+  }
 });
 
 test('a successful callback cannot hide a launcher cleanup failure', async () => {
