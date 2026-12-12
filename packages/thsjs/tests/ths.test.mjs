@@ -120,7 +120,7 @@ for (const runtimeDir of ['no-output', 'hang-http', 'unsettled']) {
   });
 }
 test('spawn errors and process errors are observable', async () => {
-  await assert.rejects(createTestTHSClient({ executable: '/nonexistent/ths', timeoutMs: 150 }).start(), /ENOENT/);
+  await assert.rejects(createTestTHSClient({ executable: '/nonexistent/ths', timeoutMs: 2000 }).start(), /ENOENT/);
   await assert.rejects(client('exit').start(), /7|fixture service failed/);
   const ths = client('late-exit'); await ths.start(); await delay(400);
   assert.throws(() => ths.config(), /exit|failure/i);

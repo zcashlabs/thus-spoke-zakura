@@ -73,7 +73,9 @@ by default.
 The installed native bundle contains compatible pinned binaries and the built
 web dashboard; Python and Docker are not runtime dependencies. Native support
 covers macOS and Linux on x86_64 and aarch64. macOS uses its system
-`/usr/sbin/lsof` to prove listener ownership; Linux reads procfs directly.
+`/usr/sbin/lsof` to prove listener ownership. An Intel launcher uses
+`/usr/bin/arch` to run `lsof` natively on Apple Silicon even when the launcher
+runs under Rosetta. Linux reads procfs directly.
 
 For source development, build a matching bundle using the release packaging
 instructions in [RELEASING.md](../RELEASING.md). Pass the bundle directory with

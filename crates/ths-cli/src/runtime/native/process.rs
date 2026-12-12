@@ -172,7 +172,15 @@ pub(super) fn prerequisites() -> Result<()> {
 
 #[cfg(target_os = "macos")]
 pub(super) fn owns_listener(pid: u32, port: u16, deadline: Deadline) -> Result<bool> {
-    let mut command = Command::new("/usr/sbin/lsof");
+    // Under Rosetta, translated lsof can stall inspecting a Node-launched service.
+    // Prefer the native slice on Apple Silicon, keeping x86_64 for Intel Macs.
+    let mut command = if cfg!(target_arch = "x86_64") {
+        let mut arch = Command::new("/usr/bin/arch");
+        arch.args(["-arm64", "-x86_64", "/usr/sbin/lsof"]);
+        arch
+    } else {
+        Command::new("/usr/sbin/lsof")
+    };
     command.env_clear().args([
         "-nP",
         "-a",

@@ -429,10 +429,6 @@ fn stop_routes_through_a_running_run() {
     let runtime = runtime_for_tests();
     let root = runtime.root.clone();
     let received_signal = root.join("child-signal");
-    let script = format!(
-        "trap 'echo INT > {0}; exit 0' INT; trap 'echo TERM > {0}; exit 0' TERM; while :; do sleep 0.05; done",
-        received_signal.display()
-    );
     let (handoff, received) = mpsc::channel();
     let owner = thread::spawn(move || {
         let (mut host, events) = RecordingHost::new();
@@ -454,9 +450,12 @@ fn stop_routes_through_a_running_run() {
             .run_with_policy(
                 &name("alpha"),
                 &[
-                    OsString::from("sh"),
-                    OsString::from("-c"),
-                    OsString::from(script),
+                    OsString::from("env"),
+                    OsString::from("THS_HELPER_MODE=record-signal"),
+                    OsString::from("THS_HELPER_DIR=."),
+                    std::env::current_exe().unwrap().into_os_string(),
+                    OsString::from("--exact"),
+                    OsString::from("test_support::helper_process"),
                 ],
                 &runtime.root,
                 &host,
@@ -467,7 +466,11 @@ fn stop_routes_through_a_running_run() {
         (code, events.lock().unwrap().clone())
     });
     let events = received.recv().unwrap();
-    startup::wait_for_event(&events, "child:alpha");
+    crate::test_support::wait_for_file(
+        &runtime.root.join("active"),
+        Duration::from_secs(5),
+        "child signal handler",
+    );
     let started = Instant::now();
 
     let report = startup::stop_after_owner_with(
@@ -485,8 +488,8 @@ fn stop_routes_through_a_running_run() {
     assert_eq!(events.last().map(String::as_str), Some("delete:alpha"));
     assert!(startup::session_files(&runtime).is_empty());
     assert_eq!(
-        fs::read_to_string(&received_signal).unwrap().trim(),
-        "INT",
+        fs::read_to_string(&received_signal).unwrap(),
+        libc::SIGINT.to_string(),
         "stop must reach the child the way Ctrl+C does"
     );
 }

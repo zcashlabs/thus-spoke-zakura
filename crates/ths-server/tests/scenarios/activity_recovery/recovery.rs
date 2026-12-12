@@ -626,8 +626,13 @@ pub(super) async fn startup_outage_serves_stored_status_and_recovers() -> Result
         let client = Client::new();
         let address = super::faucet::external_faucet_test_address();
         let external_key = "outage-stored-external";
-        let external: serde_json::Value = request_json(&client, fixture.api_url(), "/api/v1/faucet/address", Some(&json!({"address":address,"amount_zatoshi":1_000_000,"idempotency_key":external_key})), SEND_TIMEOUT).await?;
-        anyhow::ensure!(external["status"] == "confirmed", "external fixture payment did not settle");
+        let external: serde_json::Value = confirmed_payment(
+            &client,
+            fixture.api_url(),
+            "/api/v1/faucet/address",
+            Some(&json!({"address": address, "amount_zatoshi": 1_000_000, "idempotency_key": external_key})),
+            SEND_TIMEOUT,
+        ).await?;
         let internal_path = "/api/v1/activity?idempotency_key=startup-account-1-ironwood-v1";
         let external_path = format!("/api/v1/faucet/address?idempotency_key={external_key}");
         let internal: serde_json::Value = request_json(&client, fixture.api_url(), internal_path, None, API_READ_TIMEOUT).await?;

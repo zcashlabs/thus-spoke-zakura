@@ -125,19 +125,25 @@ pub(super) async fn assert_address_faucet_inclusion(
     client: &Client,
     fixture: &RegtestStack,
     response: &serde_json::Value,
+    row: &Activity,
     address: &str,
     key: &str,
 ) -> Result<()> {
+    anyhow::ensure!(row.kind == "faucet" && row.from_account.is_none());
+    anyhow::ensure!(row.source_pool == "ironwood" && row.amount_zatoshi == 100_000_000);
+    anyhow::ensure!(row.status == "confirmed" && row.block_hash.is_some());
     anyhow::ensure!(
-        response.as_object().is_some_and(|fields| fields.len() == 6),
-        "address faucet response fields changed"
-    );
-    anyhow::ensure!(
-        response["address"] == address
-            && response["amount_zatoshi"] == 100_000_000
-            && response["status"] == "confirmed"
-            && response["last_error"].is_null(),
-        "address faucet destination, amount, or confirmation status changed"
+        response
+            == &json!({
+                "address": address,
+                "destination_pool": row.destination_pool,
+                "amount_zatoshi": row.amount_zatoshi,
+                "txid": row.txid,
+                "block_hash": row.block_hash,
+                "status": row.status,
+                "last_error": null,
+            }),
+        "address faucet response differs from confirmed activity: {response}"
     );
     let stored: serde_json::Value = request_json(
         client,

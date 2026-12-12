@@ -93,7 +93,7 @@ fn helper_mode_name(mode: HelperMode) -> &'static str {
     }
 }
 
-fn wait_for_file(path: &std::path::Path, timeout: Duration, what: &str) {
+pub(crate) fn wait_for_file(path: &std::path::Path, timeout: Duration, what: &str) {
     let started = Instant::now();
     while started.elapsed() < timeout {
         if path.exists() {
@@ -473,6 +473,21 @@ fn helper_process() {
         let _ = std::io::stdout().flush();
         fs::write(dir.join("grandchild-exit"), b"1").expect("grandchild exit");
         return;
+    }
+    if mode == "record-signal" {
+        // A shell cannot trap SIGINT if the test runner inherited it ignored.
+        let mut signals =
+            signal_hook::iterator::Signals::new([libc::SIGINT, libc::SIGTERM]).unwrap();
+        fs::write(dir.join("active"), b"1").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Some(signal) = signals.pending().next() {
+                fs::write(dir.join("child-signal"), signal.to_string()).unwrap();
+                return;
+            }
+            assert!(Instant::now() < deadline, "child did not receive a signal");
+            thread::sleep(Duration::from_millis(5));
+        }
     }
     fs::write(dir.join("active"), b"1").expect("active marker");
     match mode.as_str() {
