@@ -29,8 +29,8 @@ BASE = "https://ths.zypherpunk.xyz/book"
 TITLE = "Thus Spoke Zakura"
 SUMMARY = (
     "A disposable Zcash Regtest network for local development: a launcher, a "
-    "node, lightwalletd, and a wallet-backed dashboard, all in Docker on "
-    "loopback."
+    "node, lightwalletd, and a wallet-backed dashboard, running natively or "
+    "in Docker on loopback."
 )
 
 # One line per page, in the order SUMMARY.md lists them. Kept here rather than
@@ -41,7 +41,7 @@ PAGES = {
     "getting-started": ("1. Your first instance",
                         "Start an instance, read its endpoints, and throw it away"),
     "architecture/overview": ("2. Components and state",
-                              "Three containers, four volumes, and which one owns each answer"),
+                              "Processes or containers, and which component owns each answer"),
     "accounts-and-balances": ("3. Accounts and balances",
                               "Transparent and Ironwood pools, authoritative snapshots, and treasury funding"),
     "using-the-dashboard": ("4. Fund and send",

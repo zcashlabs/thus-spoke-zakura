@@ -30,14 +30,43 @@ fn builds_docker_logs_arguments() {
 fn copies_only_the_requested_leading_lines() {
     let mut out = Vec::new();
     let mut input = std::io::Cursor::new("one\ntwo\nthree\n");
-    assert_eq!(copy_lines(&mut input, &mut out, 2).unwrap(), 2);
+    assert_eq!(
+        copy_lines(&mut input, &mut out, 2, LogOutput::Docker).unwrap(),
+        2
+    );
     assert_eq!(out, b"one\ntwo\n");
     assert_eq!(input.position(), 8, "read past the requested lines");
 
     let mut out = Vec::new();
     let input = std::io::Cursor::new("one\ntwo");
-    assert_eq!(copy_lines(input, &mut out, 5).unwrap(), 2);
+    assert_eq!(
+        copy_lines(input, &mut out, 5, LogOutput::Docker).unwrap(),
+        2
+    );
     assert_eq!(out, b"one\ntwo");
+}
+
+#[test]
+fn streams_a_long_docker_log_line_before_its_terminator() {
+    use std::io::{Read, Write};
+    struct BufferedLimit(Vec<u8>);
+    impl Write for BufferedLimit {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            assert!(bytes.len() <= LOG_BUFFER_BYTES);
+            self.0.write(bytes)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let line = vec![b'x'; LOG_BUFFER_BYTES * 3 + 1];
+    let input = BufReader::with_capacity(LOG_BUFFER_BYTES, line.as_slice().chain(&b"\r\nnext"[..]));
+    let mut out = BufferedLimit(Vec::new());
+    assert_eq!(
+        copy_lines(input, &mut out, 1, LogOutput::Docker).unwrap(),
+        1
+    );
+    assert_eq!(out.0, [line.as_slice(), b"\r\n"].concat());
 }
 
 #[test]
@@ -55,7 +84,12 @@ fn a_closed_reader_ends_copying_without_a_failure() {
         }
     }
 
-    let copied = copy_lines(std::io::Cursor::new("one\ntwo\n"), Closed, 5);
+    let copied = copy_lines(
+        std::io::Cursor::new("one\ntwo\n"),
+        Closed,
+        5,
+        LogOutput::Docker,
+    );
     assert!(matches!(
         copied_log_lines(copied).unwrap(),
         LogCopy::ReaderClosed

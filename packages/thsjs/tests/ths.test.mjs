@@ -10,6 +10,7 @@ import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { createTestTHSClient } from '@zcashlabs/thsjs';
 import * as testing from '@zcashlabs/thsjs';
+import { assertClosed } from './support/assert-closed.mjs';
 const executable = new URL('./ths-fixture.mjs', import.meta.url).pathname;
 const client = runtimeDir => createTestTHSClient({ executable, runtimeDir, timeoutMs: 2000 });
 
@@ -18,6 +19,7 @@ async function startupFixture(t, mode) {
   t.after(() => rm(directory, { recursive: true, force: true }));
   const startupMarker = join(directory, 'started');
   return {
+    startupMarker,
     options: { executable, runtimeDir: JSON.stringify({ mode, startupMarker }), timeoutMs: 5000 },
     async wait() {
       const deadline = Date.now() + 5000;
@@ -42,6 +44,21 @@ test('coalesces start, parses split JSON, exposes frozen config, stops repeatedl
     '--runtime-dir', 'split', '--timeout', '2', '--no-open', '--no-auto-mine']);
   await ths.stop(); await ths.stop(); assert.throws(() => ths.config(), /ready/i);
   assert.notEqual((await ths.start()).instance, a.instance);
+});
+
+test('limits the first readiness record to 64 KiB of UTF-8 without counting later stdout', async t => {
+  const ascii = client('exact-ascii-record'); t.after(() => ascii.stop());
+  await ascii.start();
+  await ascii.stop();
+
+  const neighbor = client('exact-record'); t.after(() => neighbor.stop());
+  await neighbor.start();
+
+  const fixture = await startupFixture(t, 'oversized-record');
+  const ths = createTestTHSClient(fixture.options); t.after(() => ths.stop());
+  await assert.rejects(ths.start(), /exceeded 64 KiB/);
+  await assertClosed(JSON.parse(await readFile(fixture.startupMarker, 'utf8')));
+  assert.equal(await neighbor.rpc('getblockcount'), 200);
 });
 
 test('THS requests stay on loopback when the Node process enables a proxy', async t => {

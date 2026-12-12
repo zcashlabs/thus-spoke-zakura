@@ -7,6 +7,8 @@ import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 
+const MAX_READY_RECORD_BYTES = 64 * 1024;
+
 export interface TestTHSOptions {
   /** Installed THS launcher with native support; defaults to `ths` on PATH. */
   readonly executable?: string;
@@ -235,7 +237,8 @@ export function createTestTHSClient(options: TestTHSOptions = {}): TestTHSClient
       const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(timeoutMs)]);
       try {
         const data = await new Promise<unknown>((resolve, reject) => {
-          let output = '';
+          const record = Buffer.alloc(MAX_READY_RECORD_BYTES);
+          let recordBytes = 0;
           const release = () => {
             child.stdout.off('data', onData);
             signal.removeEventListener('abort', onAbort);
@@ -244,23 +247,24 @@ export function createTestTHSClient(options: TestTHSOptions = {}): TestTHSClient
             release();
             reject(Error('THS startup cancelled or timed out.'));
           };
-          const onData = (chunk: string) => {
-            output += chunk;
-            if (output.length > 65536) {
+          const onData = (chunk: Buffer) => {
+            const newline = chunk.indexOf(0x0a);
+            const prefixBytes = newline < 0 ? chunk.length : newline;
+            if (prefixBytes > MAX_READY_RECORD_BYTES - recordBytes) {
               release();
               reject(Error('THS startup output exceeded 64 KiB.'));
               return;
             }
-            const newline = output.indexOf('\n');
+            chunk.copy(record, recordBytes, 0, prefixBytes);
+            recordBytes += prefixBytes;
             if (newline < 0) return;
             release();
             try {
-              resolve(JSON.parse(output.slice(0, newline)));
+              resolve(JSON.parse(record.toString('utf8', 0, recordBytes)));
             } catch (error) {
               reject(error);
             }
           };
-          child.stdout.setEncoding('utf8');
           child.stdout.on('data', onData);
           signal.addEventListener('abort', onAbort, { once: true });
           void closed.then(() => {

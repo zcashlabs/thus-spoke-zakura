@@ -175,6 +175,31 @@ fn wait(child: &mut Child) -> std::process::ExitStatus {
         thread::sleep(Duration::from_millis(30));
     }
 }
+
+#[test]
+fn native_logs_selects_lines_across_buffers_and_keeps_the_final_partial_line() {
+    let fixture = Fixture::new("normal");
+    let state = fixture.state("log-fixture");
+    fs::create_dir_all(state.join("logs")).unwrap();
+    fs::write(state.join("native.json"), "{}").unwrap();
+    let long = "x".repeat(8 * 1024 - 1);
+    fs::write(state.join("logs/app.log"), format!("{long}\r\n\nlast\r")).unwrap();
+    for (args, expected) in [
+        (["--head", "2"], format!("{long}\n\n")),
+        (["--tail", "2"], "\nlast\r\n".into()),
+        (["--tail", "9"], format!("{long}\n\nlast\r\n")),
+    ] {
+        let output = fixture
+            .command("log-fixture")
+            .arg("logs")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{:?}", output.stderr);
+        assert_eq!(output.stdout, expected.as_bytes());
+    }
+}
+
 #[test]
 fn native_run_preserves_exit_codes_and_environment() {
     let fixture = Fixture::new("normal");

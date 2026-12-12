@@ -16,6 +16,9 @@ Docker first; [Native runtime](#native-runtime-no-docker) builds a bundle.
 3. `start` creates a fresh instance from those images. A source edit needs
    another image build and a new instance before the normal dashboard shows it.
 
+The app image installs its own locked web dependencies. Local `web/node_modules`
+and `web/dist` do not enter the Docker build context.
+
 ## Build and start
 
 Use **Rust 1.98**, **Node 24**, and a running Docker daemon. Run these from
@@ -146,6 +149,10 @@ Worker termination regressions cover SIGTERM and SIGKILL during startup and
 after readiness, with an independent instance that must remain usable. The
 live integration verifies shutdown by requiring connection refusal on all
 four TCP ports; an HTTP error or a timeout is not evidence that a service stopped.
+
+The SDK reads a single JSON readiness record from launcher stdout. The limit is
+64 KiB of UTF-8 before the first newline. Later output does not count toward the
+limit; an oversized record fails startup and triggers shutdown of that instance.
 
 The opt-in ZcashJS consumer under `packages/thsjs/integration/zcashjs` runs
 against real native services and a separately built SDK archive. Follow its

@@ -37,6 +37,27 @@ cargo run -p thus-spoke-zakura -- start --docker
 
 After changing the server or web app, rerun `build --dev` before starting again.
 
+## TigerStyle in THS
+
+Apply [TigerStyle](https://tigerstyle.dev/) in this order: safety, performance,
+then developer experience. Use the repository's Rust, TypeScript, and shell
+idioms. Change a surface when it enforces a contract or removes measured work.
+
+- Put bounds at the owner of the work. Name limits in their actual units, such
+  as bytes for a process record or seconds for a startup deadline. Stream logs
+  and keep recovery work resumable instead of silently dropping it at a cap.
+- Validate data from callers, subprocesses, and the network with recoverable
+  errors. Use assertions for internal invariants whose failure is a code bug.
+  Keep every listener on loopback at the host boundary and keep cleanup scoped
+  to the instance that owns the resources.
+- Preserve the source of truth. Keep claim, prepare, and broadcast in order;
+  use the same idempotency key on replay. Refetch server wallet snapshots
+  rather than calculating balances in the browser.
+- Remove repeated reads or scans at their source. Measure the relevant cost,
+  and check the affected boundary plus a case that must stay unchanged.
+  Identify fixture checks separately from tests on a real Regtest instance
+  built from the changed sources.
+
 ## Checks
 
 CI runs the following. Run them locally before opening a pull request:

@@ -7,20 +7,24 @@ import { queryKeys } from './queries';
  * refetching everything on every event, each topic invalidates only the queries
  * it affects; React Query then refetches just what is actually mounted.
  */
-const TOPICS: Record<string, readonly unknown[][]> = {
-  wallet: [[...queryKeys.accounts], ['activity'], ['send-quote'], ['wallet-transaction']],
-  chain: [
-    [...queryKeys.status],
-    ['blocks'],
-    [...queryKeys.mempool],
-    ['block'],
-    ['transaction'],
-    ['wallet-transaction'],
-    ['address'],
+const TOPICS = new Map<string, readonly string[]>([
+  ['wallet', [...queryKeys.accounts, 'activity', 'send-quote', 'wallet-transaction']],
+  [
+    'chain',
+    [
+      ...queryKeys.status,
+      'blocks',
+      ...queryKeys.mempool,
+      'block',
+      'transaction',
+      'wallet-transaction',
+      'address',
+    ],
   ],
-  sync: [[...queryKeys.status]],
-  mining: [[...queryKeys.mining]],
-};
+  ['sync', queryKeys.status],
+  ['mining', queryKeys.mining],
+]);
+const RESYNC_FAMILIES = new Set([...TOPICS.values()].flat());
 
 export function useServerEvents(): void {
   const queryClient = useQueryClient();
@@ -34,9 +38,9 @@ export function useServerEvents(): void {
     };
 
     const onUpdate = (event: MessageEvent<string>) => {
-      const keys = TOPICS[event.data] ?? Object.values(TOPICS).flat();
-      for (const key of keys) {
-        void queryClient.invalidateQueries({ queryKey: key });
+      const families = TOPICS.get(event.data) ?? RESYNC_FAMILIES;
+      for (const family of families) {
+        void queryClient.invalidateQueries({ queryKey: [family] });
       }
     };
 

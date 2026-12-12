@@ -1,4 +1,7 @@
 use super::*;
+use std::io::{Read, Seek, SeekFrom, Write};
+
+pub(super) const LOG_BUFFER_BYTES: usize = 8 * 1024;
 
 impl Runtime {
     pub fn logs(
@@ -22,12 +25,32 @@ impl Runtime {
             return print_log_head(&container, lines);
         }
         let args = logs_args(&container, follow, tail);
-        stream_docker_logs(&args)
+        stream_docker_logs(&args, follow)
     }
 }
 
-fn stream_docker_logs(args: &[String]) -> Result<()> {
-    let status = docker_cli().args(args).status().context("running Docker")?;
+fn stream_docker_logs(args: &[String], follow: bool) -> Result<()> {
+    let mut command = docker_cli();
+    command.args(args);
+    let status = if follow {
+        let shutdown = Shutdown::install()?;
+        let mut child = command.spawn().context("running Docker")?;
+        let poll = LifecyclePolicy::default().poll;
+        loop {
+            if let Some(signal) = shutdown.received_signal() {
+                // A signal sent to this PID alone does not reach the Docker client.
+                stop_log_child(&mut child)?;
+                return signal_hook::low_level::emulate_default_handler(signal)
+                    .context("restoring Docker log interruption");
+            }
+            if let Some(status) = child.try_wait().context("checking docker logs")? {
+                break status;
+            }
+            thread::sleep(poll);
+        }
+    } else {
+        command.status().context("running Docker")?
+    };
     if docker_logs_failed(&status) {
         bail!("docker {} failed", args.join(" "));
     }
@@ -75,23 +98,27 @@ pub(super) fn print_log_head(container: &str, lines: u64) -> Result<()> {
         .stderr(writer)
         .spawn()
         .context("running Docker")?;
-    let printed = match copied_log_lines(copy_lines(
-        std::io::BufReader::new(reader),
+    let status = match copied_log_lines(copy_lines(
+        BufReader::with_capacity(LOG_BUFFER_BYTES, reader),
         std::io::stdout().lock(),
         lines,
-    ))? {
-        LogCopy::ReaderClosed => {
+        LogOutput::Docker,
+    )) {
+        Ok(LogCopy::ReaderClosed) => {
             // stdout's reader is gone. Stop the producer and do not report it.
             stop_log_child(&mut child)?;
             return Ok(());
         }
-        LogCopy::Printed(printed) => printed,
+        Ok(LogCopy::Printed(printed)) if printed == lines => stop_log_child(&mut child)?,
+        Ok(LogCopy::Printed(_)) => child.wait()?,
+        Err(error) => {
+            stop_log_child(&mut child)
+                .with_context(|| format!("copying Docker logs: {error:#}"))?;
+            return Err(error);
+        }
     };
-    if printed == lines {
-        child.kill().context("stopping docker logs")?;
-    }
     // a killed `docker logs` leaves no exit code, so only its own failures count
-    if child.wait()?.code().is_some_and(|code| code != 0) {
+    if status.code().is_some_and(|code| code != 0) && docker_logs_failed(&status) {
         bail!("docker logs {container} failed");
     }
     Ok(())
@@ -112,36 +139,115 @@ pub(super) fn copied_log_lines(result: std::io::Result<u64>) -> Result<LogCopy> 
     }
 }
 
-fn stop_log_child(child: &mut Child) -> Result<()> {
-    if child.try_wait().context("checking docker logs")?.is_none() {
-        match child.kill() {
-            Ok(()) => {}
-            Err(error) => {
-                if child.try_wait().context("checking docker logs")?.is_none() {
-                    return Err(error).context("stopping docker logs");
+fn stop_log_child(child: &mut Child) -> Result<ExitStatus> {
+    if let Some(status) = child.try_wait().context("checking docker logs")? {
+        return Ok(status);
+    }
+    let kill = child.kill();
+    let policy = LifecyclePolicy::default();
+    let deadline = Deadline::after(policy.startup_docker);
+    loop {
+        if let Some(status) = child.try_wait().context("waiting for docker logs")? {
+            return Ok(status);
+        }
+        if deadline.expired() {
+            kill.context("stopping docker logs")?;
+            bail!("timed out waiting for docker logs to stop");
+        }
+        thread::sleep(policy.poll.min(deadline.remaining()));
+    }
+}
+
+pub(super) enum LogOutput<'a> {
+    Docker,
+    Native(&'a Shutdown),
+}
+
+pub(super) fn copy_lines(
+    mut reader: impl BufRead,
+    mut out: impl Write,
+    limit: u64,
+    output: LogOutput<'_>,
+) -> std::io::Result<u64> {
+    let normalize_endings = matches!(output, LogOutput::Native(_));
+    let mut copied = 0;
+    let mut partial_line = false;
+    let mut pending_cr = false;
+    while copied < limit {
+        if let LogOutput::Native(shutdown) = output
+            && shutdown.try_interrupted()
+        {
+            break;
+        }
+        let chunk = match reader.fill_buf() {
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        if chunk.is_empty() {
+            if partial_line {
+                if pending_cr {
+                    out.write_all(b"\r")?;
+                }
+                if normalize_endings {
+                    out.write_all(b"\n")?;
+                }
+                copied += 1;
+            }
+            break;
+        }
+        let newline = chunk.iter().position(|&byte| byte == b'\n');
+        let len = newline.map_or(chunk.len(), |idx| idx + 1);
+        let data = &chunk[..len];
+        if normalize_endings {
+            // Native snapshots historically print CRLF as LF. Hold one byte if
+            // the delimiter might span two buffers.
+            if pending_cr && data != b"\n" {
+                out.write_all(b"\r")?;
+            }
+            pending_cr = newline.is_none() && data.ends_with(b"\r");
+            if let Some(prefix) = data.strip_suffix(b"\r\n") {
+                out.write_all(prefix)?;
+                out.write_all(b"\n")?;
+            } else {
+                out.write_all(&data[..len - usize::from(pending_cr)])?;
+            }
+        } else {
+            out.write_all(data)?;
+        }
+        reader.consume(len);
+        partial_line = newline.is_none();
+        copied += u64::from(!partial_line);
+    }
+    out.flush()?;
+    Ok(copied)
+}
+
+pub(super) fn tail_start(
+    file: &mut File,
+    end: u64,
+    mut lines: u64,
+    shutdown: &Shutdown,
+) -> std::io::Result<Option<u64>> {
+    debug_assert!(lines > 0);
+    let mut buffer = [0; LOG_BUFFER_BYTES];
+    // The last byte never separates two lines, even when it is a newline.
+    let mut offset = end.saturating_sub(1);
+    while offset > 0 {
+        if shutdown.try_interrupted() {
+            return Ok(None);
+        }
+        let len = offset.min(LOG_BUFFER_BYTES as u64) as usize;
+        offset -= len as u64;
+        file.seek(SeekFrom::Start(offset))?;
+        file.read_exact(&mut buffer[..len])?;
+        for (index, &byte) in buffer[..len].iter().enumerate().rev() {
+            if byte == b'\n' {
+                lines -= 1;
+                if lines == 0 {
+                    return Ok(Some(offset + index as u64 + 1));
                 }
             }
         }
     }
-    child.wait().context("waiting for docker logs")?;
-    Ok(())
-}
-
-pub(super) fn copy_lines(
-    mut reader: impl std::io::BufRead,
-    mut out: impl std::io::Write,
-    limit: u64,
-) -> std::io::Result<u64> {
-    let mut line = Vec::new();
-    let mut copied = 0;
-    while copied < limit {
-        line.clear();
-        if reader.read_until(b'\n', &mut line)? == 0 {
-            break;
-        }
-        out.write_all(&line)?;
-        copied += 1;
-    }
-    out.flush()?;
-    Ok(copied)
+    Ok(Some(0))
 }

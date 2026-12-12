@@ -329,29 +329,47 @@ async fn search_does_not_mask_a_block_node_failure_as_404() {
 }
 
 #[tokio::test]
-async fn transaction_reports_incomplete_inputs_when_a_prevout_lookup_fails() {
+async fn transaction_looks_up_each_previous_id_once_in_input_order_even_when_missing() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let node = format!("http://{}", listener.local_addr().unwrap());
     let spending_txid = "b".repeat(64);
     let previous_txid = "a".repeat(64);
+    let missing_txid = "f".repeat(64);
     let spending = spending_txid.clone();
     let previous = previous_txid.clone();
+    let missing = missing_txid.clone();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let rpc_calls = calls.clone();
     let rpc = Router::new().route(
         "/",
         post(move |Json(req): Json<Value>| {
             let spending = spending.clone();
             let previous = previous.clone();
+            let missing = missing.clone();
+            let calls = rpc_calls.clone();
             async move {
-                if req["method"] == "getrawtransaction" && req["params"][0] == spending {
+                assert_eq!(req["method"], "getrawtransaction");
+                calls.lock().unwrap().push(req["params"][0].clone());
+                if req["params"][0] == spending {
                     Json(json!({
                         "result": {
                             "txid": spending,
-                            "vin": [{"txid": previous, "vout": 0}],
+                            "vin": [
+                                {"txid": missing, "vout": 0},
+                                {"txid": previous, "vout": 1},
+                                {"txid": previous, "vout": 0},
+                                {"txid": missing, "vout": 1}
+                            ],
                             "vout": []
                         },
                         "error": null,
                         "id": req["id"]
                     }))
+                } else if req["params"][0] == previous {
+                    Json(json!({"result": {"vout": [
+                        {"n": 0, "valueZat": 17, "scriptPubKey": {"hex": "00"}},
+                        {"n": 1, "valueZat": 31, "scriptPubKey": {"hex": "11"}}
+                    ]}, "error": null, "id": req["id"]}))
                 } else {
                     Json(json!({
                         "result": null,
@@ -386,10 +404,18 @@ async fn transaction_reports_incomplete_inputs_when_a_prevout_lookup_fails() {
     let tx: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(tx["transparent_inputs_complete"], false);
     assert_eq!(tx["vin"][0]["prevout_unavailable"], true);
-    assert_eq!(tx["vin"][0]["txid"], previous_txid);
+    assert_eq!(tx["vin"][0]["txid"], missing_txid);
     assert_eq!(tx["vin"][0]["vout"], 0);
     assert!(tx["vin"][0].get("valueZat").is_none());
     assert!(tx["vin"][0].get("scriptPubKey").is_none());
+    assert_eq!(tx["vin"][1]["valueZat"], 31);
+    assert_eq!(tx["vin"][1]["scriptPubKey"]["hex"], "11");
+    assert_eq!(tx["vin"][2]["valueZat"], 17);
+    assert_eq!(tx["vin"][3]["prevout_unavailable"], true);
+    assert_eq!(
+        json!(*calls.lock().unwrap()),
+        json!([spending_txid, missing_txid, previous_txid])
+    );
 }
 
 /// A node whose mempool holds one transaction and knows nothing else.

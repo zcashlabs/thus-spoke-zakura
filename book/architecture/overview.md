@@ -53,7 +53,9 @@ transaction ID. Activity cannot reconstruct a balance.
    If the chain reorganizes, it rewinds to a common block and scans again.
 3. `GET /api/v1/accounts` reads the server snapshot. The dashboard's query
    hooks fetch that endpoint. Server-sent `wallet`, `chain`, and `sync` events
-   tell the hooks to refetch, rather than carrying balances themselves.
+   tell the hooks to refetch, rather than carrying balances themselves. A stream
+   reopen discards pending reads before refreshing; a `resync` event invalidates
+   each affected query family once.
 4. SQLite activity records a send or faucet request's transaction ID and
    confirmation status. `GET /api/v1/activity` reads it separately.
 

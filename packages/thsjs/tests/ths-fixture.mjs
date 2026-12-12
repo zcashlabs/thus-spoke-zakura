@@ -107,6 +107,22 @@ server.listen(port, '127.0.0.1', () => {
   if (mode === 'credentials') endpoints.dashboard = `http://user:pass@127.0.0.1:${port}`;
   if (mode === 'bad-p2p') endpoints.p2p = '0.0.0.0:1234';
   if (mode === 'no-output') return;
+  if (mode === 'exact-record' || mode === 'exact-ascii-record' || mode === 'oversized-record') {
+    const oversized = mode === 'oversized-record';
+    const base = JSON.stringify({ ...endpoints, padding: '' });
+    const bytes = 65536 + Number(oversized) - Buffer.byteLength(base);
+    const padding = mode === 'exact-ascii-record'
+      ? 'x'.repeat(bytes) : 'é'.repeat(Math.floor(bytes / 2)) + 'x'.repeat(bytes % 2);
+    const record = Buffer.from(base.replace('"padding":""', `"padding":"${padding}"`));
+    if (startupMarker) writeFileSync(startupMarker, JSON.stringify(endpoints));
+    // Split inside a UTF-8 character. Later stdout is not part of the record.
+    const split = mode === 'exact-ascii-record' ? 30 : record.indexOf(0xc3) + 1;
+    process.stdout.write(record.subarray(0, split));
+    setTimeout(() => process.stdout.write(Buffer.concat([
+      record.subarray(split), Buffer.from('\n'), Buffer.alloc(oversized ? 0 : 65536, 0x78),
+    ])), 30);
+    return;
+  }
   // Let cancellation tests find the services before startup completes.
   if (startupMarker) { writeFileSync(startupMarker, JSON.stringify(endpoints)); return; }
   const data = JSON.stringify(endpoints) + '\n';

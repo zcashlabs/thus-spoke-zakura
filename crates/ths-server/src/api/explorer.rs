@@ -68,6 +68,7 @@ fn transparent_prevout_ids(tx: &Value) -> Vec<String> {
     let Some(vin) = tx.get("vin").and_then(Value::as_array) else {
         return Vec::new();
     };
+    let mut seen = std::collections::HashSet::new();
     let mut ids = Vec::new();
     for input in vin {
         if input.get("coinbase").is_some() {
@@ -76,7 +77,7 @@ fn transparent_prevout_ids(tx: &Value) -> Vec<String> {
         let Some(txid) = input.get("txid").and_then(Value::as_str) else {
             continue;
         };
-        if !ids.iter().any(|id| id == txid) {
+        if seen.insert(txid) {
             ids.push(txid.to_owned());
         }
     }

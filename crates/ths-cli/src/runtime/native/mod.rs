@@ -2,9 +2,10 @@
 mod bundle;
 mod process;
 use super::*;
+use logs::{LOG_BUFFER_BYTES, LogCopy, LogOutput, copied_log_lines, copy_lines, tail_start};
 use process::{Processes, owns_listener};
 use std::{
-    io::{Read, Write},
+    io::{Read, Seek, SeekFrom, Write},
     net::TcpListener,
 };
 
@@ -438,24 +439,39 @@ impl Runtime {
             .join("logs")
             .join(format!("{}.log", service.unwrap_or("app")));
         let shutdown = Shutdown::install()?;
-        let mut reader = BufReader::new(File::open(path)?);
-        let mut text = String::new();
-        reader.read_to_string(&mut text)?;
-        let lines: Vec<_> = text.lines().collect();
-        let start = tail.map_or(0, |count| lines.len().saturating_sub(count as usize));
-        for line in lines
-            .iter()
-            .skip(start)
-            .take(head.unwrap_or(u64::MAX) as usize)
-        {
-            println!("{line}");
+        let mut file = File::open(path)?;
+        let end = file.metadata()?.len();
+        if let Some(lines) = tail {
+            let Some(start) = tail_start(&mut file, end, lines, &shutdown)? else {
+                return Ok(());
+            };
+            file.seek(SeekFrom::Start(start))?;
         }
-        while follow && self.owner_active(name)? && !shutdown.try_interrupted() {
-            text.clear();
-            reader.read_to_string(&mut text)?;
-            print!("{text}");
-            std::io::stdout().flush()?;
-            thread::sleep(Duration::from_millis(100));
+        let start = file.stream_position()?;
+        let mut out = std::io::stdout().lock();
+        // The snapshot stops at the observed EOF; concurrent writes go to follow.
+        let snapshot = BufReader::with_capacity(LOG_BUFFER_BYTES, (&mut file).take(end - start));
+        if matches!(
+            copied_log_lines(copy_lines(
+                snapshot,
+                &mut out,
+                head.unwrap_or(u64::MAX),
+                LogOutput::Native(&shutdown),
+            ))?,
+            LogCopy::ReaderClosed
+        ) {
+            return Ok(());
+        }
+        while follow && !shutdown.try_interrupted() && self.owner_active(name)? {
+            let copied = std::io::copy(&mut (&mut file).take(LOG_BUFFER_BYTES as u64), &mut out)
+                .and_then(|copied| out.flush().map(|()| copied));
+            match copied_log_lines(copied)? {
+                LogCopy::ReaderClosed => break,
+                LogCopy::Printed(bytes) if bytes < LOG_BUFFER_BYTES as u64 => {
+                    thread::sleep(Duration::from_millis(100));
+                }
+                LogCopy::Printed(_) => {}
+            }
         }
         Ok(())
     }

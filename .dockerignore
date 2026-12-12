@@ -1,0 +1,13 @@
+**
+!Cargo.toml
+!Cargo.lock
+!rust-toolchain.toml
+!crates/
+!crates/**
+!docker/
+!docker/lightwalletd.Dockerfile
+!Dockerfile
+!web/
+!web/**
+web/dist/
+web/node_modules/
