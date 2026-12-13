@@ -4,7 +4,7 @@ use crate::{
 };
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -443,6 +443,56 @@ pub(crate) fn is_multi_payment_uri(uri: &str) -> bool {
         }
     }
     indexes.len() > 1
+}
+
+/// The intent of a batch URI: the payments it contains, not the text that spells them.
+///
+/// Payment indices and parameter order carry no meaning in ZIP-321, and the server compares the
+/// parsed payments, so reordering or renumbering a URI must resume the same payment. Each payment
+/// keeps only the fields the server stores — address, amount, and memo — and the payments are
+/// sorted, so the fingerprint depends on the set of payments alone.
+fn canonical_batch_intent(from: u8, source_pool: &str, uri: &str) -> serde_json::Value {
+    let uri = uri.trim();
+    let (head, query) = uri.split_once('?').unwrap_or((uri, ""));
+    let mut params: Vec<(usize, &str, &str)> = Vec::new();
+    if let Some(address) = head
+        .strip_prefix("zcash:")
+        .filter(|address| !address.is_empty())
+    {
+        params.push((0, "address", address));
+    }
+    for parameter in query.split('&').filter(|parameter| !parameter.is_empty()) {
+        let (name, value) = parameter.split_once('=').unwrap_or((parameter, ""));
+        let (base, index) = match name.split_once('.') {
+            Some((base, index)) => (base, index.parse().unwrap_or(usize::MAX)),
+            None => (name, 0),
+        };
+        if matches!(base, "address" | "amount" | "memo") {
+            params.push((index, base, value));
+        }
+    }
+    // Group by payment index, then drop the index itself so renumbering is invisible.
+    let mut groups: BTreeMap<usize, Vec<(&str, &str)>> = BTreeMap::new();
+    for (index, base, value) in params {
+        groups.entry(index).or_default().push((base, value));
+    }
+    let mut payments: Vec<String> = groups
+        .into_values()
+        .map(|mut parameters| {
+            parameters.sort_unstable();
+            parameters
+                .into_iter()
+                .map(|(name, value)| format!("{name}={value}"))
+                .collect::<Vec<_>>()
+                .join("&")
+        })
+        .collect();
+    payments.sort();
+    serde_json::json!({
+        "from_account": from,
+        "source_pool": source_pool,
+        "payments": payments,
+    })
 }
 
 /// A single-payment ZIP-321 URI as resolved by the server.
@@ -1141,20 +1191,23 @@ impl Runtime {
                 );
             }
             // The server parses and validates every payment, so the whole URI is
-            // the request, and an unchanged command resumes the same payment.
-            return self.submit_send(
+            // the request. Its intent is saved from the payments, so a reordered or
+            // renumbered URI resumes the payment the server already claimed.
+            let body = serde_json::json!({
+                "from_account": from,
+                "source_pool": source_pool,
+                "uri": uri,
+            });
+            return self.submit_send_uri(
                 name,
                 dashboard,
                 client,
                 std::io::stdout().lock(),
                 Instant::now() + PAYMENT_WAIT,
                 from,
-                serde_json::json!({
-                    "from_account": from,
-                    "source_pool": source_pool,
-                    "uri": uri,
-                }),
-                None,
+                source_pool,
+                uri,
+                body,
                 json,
             );
         }
@@ -1287,7 +1340,7 @@ impl Runtime {
         body["amount_zatoshi"] = amount_zatoshi.into();
         self.submit_send_with_journal(
             &journal,
-            &fingerprint,
+            std::slice::from_ref(&fingerprint),
             name,
             dashboard,
             client,
@@ -1296,6 +1349,43 @@ impl Runtime {
             from,
             body,
             memo,
+            json,
+        )
+    }
+
+    /// Submits a batch URI under the key saved for the payments it contains, so a reordered or
+    /// renumbered URI resumes the payment the server already claimed.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn submit_send_uri(
+        &self,
+        name: &InstanceName,
+        dashboard: &str,
+        client: &reqwest::blocking::Client,
+        out: impl std::io::Write,
+        deadline: Instant,
+        from: u8,
+        source_pool: &str,
+        uri: &str,
+        body: serde_json::Value,
+        json: bool,
+    ) -> Result<()> {
+        let journal = IntentJournal::open(&self.instance_dir(name), "send")?;
+        let fingerprints = [
+            serde_json::to_string(&canonical_batch_intent(from, source_pool, uri))?,
+            // A payment still pending from an older launcher was keyed by the raw request body.
+            serde_json::to_string(&body)?,
+        ];
+        self.submit_send_with_journal(
+            &journal,
+            &fingerprints,
+            name,
+            dashboard,
+            client,
+            out,
+            deadline,
+            from,
+            body,
+            None,
             json,
         )
     }
@@ -1319,10 +1409,10 @@ impl Runtime {
         // serde_json sorts object keys, so the body before its key is added identifies the request
         // exactly: every field distinguishes intents, and an absent memo (`null`) differs from an
         // empty one.
-        let fingerprint = serde_json::to_string(&body)?;
+        let fingerprints = [serde_json::to_string(&body)?];
         self.submit_send_with_journal(
             &journal,
-            &fingerprint,
+            &fingerprints,
             name,
             dashboard,
             client,
@@ -1339,7 +1429,8 @@ impl Runtime {
     fn submit_send_with_journal(
         &self,
         journal: &IntentJournal,
-        fingerprint: &str,
+        // Candidates from most to least current; a saved payment wins over a new key.
+        fingerprints: &[String],
         name: &InstanceName,
         dashboard: &str,
         client: &reqwest::blocking::Client,
@@ -1350,7 +1441,12 @@ impl Runtime {
         memo: Option<&str>,
         json: bool,
     ) -> Result<()> {
-        let resumed = journal.read()?.contains_key(fingerprint);
+        let saved = journal.read()?;
+        let fingerprint = fingerprints
+            .iter()
+            .find(|fingerprint| saved.contains_key(*fingerprint))
+            .unwrap_or(&fingerprints[0]);
+        let resumed = saved.contains_key(fingerprint);
         let idempotency_key = journal.key_for(fingerprint)?;
         if resumed && !json {
             eprintln!("Checking the saved payment with idempotency key {idempotency_key}.");
@@ -1413,7 +1509,7 @@ impl Runtime {
             writeln!(out, "{}", serde_json::to_string_pretty(&activity)?)?;
         }
         if activity.status == "failed" {
-            journal.clear(&[(fingerprint, &idempotency_key)])?;
+            journal.clear(&[(fingerprint.as_str(), &idempotency_key)])?;
             bail!(
                 "payment from account {from} to {} failed: {}",
                 activity.recipient(),
@@ -1466,7 +1562,7 @@ impl Runtime {
             }
         }
         // Keep the same payment on retry if any result write failed.
-        journal.clear(&[(fingerprint, &idempotency_key)])?;
+        journal.clear(&[(fingerprint.as_str(), &idempotency_key)])?;
         Ok(())
     }
 }

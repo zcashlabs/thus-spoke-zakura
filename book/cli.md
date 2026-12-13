@@ -893,6 +893,9 @@ whole URI to `POST /api/v1/send`:
 - An invalid payment rejects the whole URI before anything is recorded; there
   is no partial payout.
 - No payment may return to the source account in the source pool.
+- The retained idempotency key covers the payments, not the URI text: reordering
+  or renumbering them resumes the pending payment, while changing a recipient,
+  amount, memo, source account, or source pool starts a new one.
 - Output shows the total, then each recipient with its amount, pool, and memo.
 
 ```console
