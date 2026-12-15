@@ -32,8 +32,7 @@ zcash_protocol = { package = "zakura-protocol", version = "=4.0.0", features = [
 zip32 = "0.2"
 
 [profile.release]
-lto = true
-codegen-units = 1
+lto = "thin"
 strip = true
 
 # Keep workspace crates quick to rebuild and easy to debug while avoiding
