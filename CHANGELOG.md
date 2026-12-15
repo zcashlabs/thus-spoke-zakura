@@ -6,6 +6,8 @@ For earlier releases, see [GitHub Releases](https://github.com/zcashlabs/thus-sp
 
 ## v0.5.1
 
+![Thus Spoke Zakura v0.5.1 release artwork](docs/images/release-v0.5.1.png)
+
 This patch release adds `ths start --free-ports` for parallel instances and
 `thsjs` sandboxes, fixes Ironwood max sends when funds are waiting on an anchor
 block, and fixes batch ZIP-321 payment resumption and activity listing edge
