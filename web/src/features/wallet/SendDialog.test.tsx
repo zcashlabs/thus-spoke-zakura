@@ -1206,6 +1206,112 @@ describe('SendDialog', () => {
     expect(screen.getByLabelText('Amount (ZEC)')).toHaveValue('1');
   });
 
+  it('preserves a typed amount when the user edits it while Max mines the anchor block', async () => {
+    let quote: typeof QUOTE = PARTIAL_ANCHOR_WAIT;
+    fetchMock.mockImplementation((input, init) => sendImpl(quote)(input, init));
+    const client = clientInMode('auto');
+    vi.spyOn(api, 'startMining').mockResolvedValue(ANCHOR_JOB);
+    vi.spyOn(api, 'miningJob').mockResolvedValue({ job: ANCHOR_JOB });
+    renderWithProviders(<SendDialog open onOpenChange={vi.fn()} accounts={testAccounts} />, client);
+
+    const max = await screen.findByRole('button', { name: 'Max' });
+    await waitFor(() => expect(max).toBeEnabled());
+    await userEvent.click(max);
+
+    const field = screen.getByLabelText('Amount (ZEC)');
+    await userEvent.clear(field);
+    await userEvent.type(field, '0.3');
+
+    quote = { ...QUOTE, available_zatoshi: 150_000_000, max_zatoshi: 149_990_000 };
+    act(() => {
+      client.setQueryData(queryKeys.mining, {
+        job: { ...ANCHOR_JOB, completed_blocks: 1, state: 'completed' },
+      });
+    });
+
+    await waitFor(() => expect(max).toBeEnabled());
+    expect(field).toHaveValue('0.3');
+    expect(sendCalls(fetchMock)).toHaveLength(0);
+  });
+
+  it('does not fill a newly selected source account when Max finishes requoting', async () => {
+    let resolveRequote!: (response: Response) => void;
+    let quoteCalls = 0;
+    fetchMock.mockImplementation((input, init) => {
+      if (requestUrl(input).endsWith('/send/quote')) {
+        quoteCalls += 1;
+        if (quoteCalls === 1) return sendImpl(PARTIAL_ANCHOR_WAIT)(input, init);
+        if (quoteCalls === 2) {
+          return new Promise<Response>((resolve) => {
+            resolveRequote = resolve;
+          });
+        }
+        return sendImpl({
+          ...QUOTE,
+          available_zatoshi: 200_000_000,
+          max_zatoshi: 199_990_000,
+        })(input, init);
+      }
+      return sendImpl(QUOTE)(input, init);
+    });
+    const client = clientInMode('auto');
+    vi.spyOn(api, 'startMining').mockResolvedValue(ANCHOR_JOB);
+    vi.spyOn(api, 'miningJob').mockResolvedValue({ job: ANCHOR_JOB });
+    renderWithProviders(<SendDialog open onOpenChange={vi.fn()} accounts={testAccounts} />, client);
+
+    const max = await screen.findByRole('button', { name: 'Max' });
+    await waitFor(() => expect(max).toBeEnabled());
+    await userEvent.click(max);
+
+    act(() => {
+      client.setQueryData(queryKeys.mining, {
+        job: { ...ANCHOR_JOB, completed_blocks: 1, state: 'completed' },
+      });
+    });
+    await waitFor(() => expect(quoteCalls).toBe(2));
+
+    await selectTransferField('From account', 'Account 2');
+
+    act(() => {
+      resolveRequote(
+        new Response(
+          JSON.stringify({
+            ...QUOTE,
+            available_zatoshi: 150_000_000,
+            max_zatoshi: 149_990_000,
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        ),
+      );
+    });
+
+    await waitFor(() => expect(max).toBeEnabled());
+    expect(screen.getByLabelText('Amount (ZEC)')).toHaveValue('1');
+  });
+
+  it('blocks Send and Enter while Max is mining the anchor block', async () => {
+    fetchMock.mockImplementation(sendImpl(PARTIAL_ANCHOR_WAIT));
+    const client = clientInMode('auto');
+    vi.spyOn(api, 'startMining').mockResolvedValue(ANCHOR_JOB);
+    vi.spyOn(api, 'miningJob').mockResolvedValue({ job: ANCHOR_JOB });
+    renderWithProviders(<SendDialog open onOpenChange={vi.fn()} accounts={testAccounts} />, client);
+
+    const field = screen.getByLabelText('Amount (ZEC)');
+    await userEvent.clear(field);
+    await userEvent.type(field, '0.4');
+
+    const max = await screen.findByRole('button', { name: 'Max' });
+    await waitFor(() => expect(max).toBeEnabled());
+    await userEvent.click(max);
+
+    const submitButton = screen.getByRole('button', { name: /Send ZEC/i });
+    expect(submitButton).toBeDisabled();
+    fireEvent.submit(field.closest('form')!);
+    await userEvent.type(field, '{Enter}');
+
+    expect(sendCalls(fetchMock)).toHaveLength(0);
+  });
+
   it('quotes the fee without the destination account', async () => {
     renderWithProviders(<SendDialog open onOpenChange={vi.fn()} accounts={testAccounts} />);
 

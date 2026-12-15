@@ -271,26 +271,29 @@ export function SendDialog({
   const [anchorMining, setAnchorMining] = useState<{
     jobId: string;
     height: number;
-    source: string;
+    draftRevision: number;
     /** Anchor blocks this Max press has mined, including this job's. */
     blocks: number;
   } | null>(null);
   // The last anchor job whose requote has settled. Max stays busy from a job's
   // completion until then rather than briefly offering a partial amount.
   const [requotedAnchorJob, setRequotedAnchorJob] = useState<string | null>(null);
-  const sourceKey = `${fromAccount}:${sourcePool}:${destinationPool}`;
   const anchorFailed = (height: number, reason: string) =>
     form.setError('amount', {
       message: `Could not mine block ${height.toLocaleString()}: ${reason}`,
     });
-  const mineAnchorBlock = (height: number, blocks = 1, source = sourceKey) => {
+  const mineAnchorBlock = (height: number, blocks = 1, revision = draftRevision.current) => {
     form.clearErrors('amount');
     mineAnchor.mutate(1, {
       onSuccess: (job) => {
-        if (mounted.current) setAnchorMining({ jobId: job.id, height, source, blocks });
+        if (mounted.current && revision === draftRevision.current) {
+          setAnchorMining({ jobId: job.id, height, draftRevision: revision, blocks });
+        }
       },
       onError: (error) => {
-        if (mounted.current) anchorFailed(height, errorMessage(error));
+        if (mounted.current && revision === draftRevision.current) {
+          anchorFailed(height, errorMessage(error));
+        }
       },
     });
   };
@@ -307,22 +310,30 @@ export function SendDialog({
     (state: 'completed' | 'failed', error: string | null) => {
       if (anchorMining === null || finishedAnchorJob.current === anchorMining.jobId) return;
       finishedAnchorJob.current = anchorMining.jobId;
+      const { jobId, height, draftRevision: revision, blocks } = anchorMining;
       if (state === 'failed') {
-        anchorFailed(anchorMining.height, error ?? 'the mining job failed.');
+        if (revision === draftRevision.current) {
+          anchorFailed(height, error ?? 'the mining job failed.');
+        }
         return;
       }
-      const jobId = anchorMining.jobId;
+      // Any form edit while mining supersedes this Max press.
+      if (revision !== draftRevision.current) {
+        setRequotedAnchorJob(jobId);
+        return;
+      }
       void refetchQuote().then(({ data }) => {
         if (!mounted.current) return;
         setRequotedAnchorJob(jobId);
-        // A different source chosen while mining must not receive this amount.
-        if (data === undefined || anchorMining.source !== sourceKey) return;
+        // Any edit while requoting (typing an amount, applying a URI, or
+        // changing the source/pool) supersedes this Max press.
+        if (data === undefined || revision !== draftRevision.current) return;
         // A payment received while the anchor block was mined waits for the
         // next block. Filling now would leave it out, so Max mines again, up
         // to the same bound as `ths wallet send --max`.
         if (data.pending_zatoshi > 0n && data.anchor_height !== null) {
-          if (anchorMining.blocks < MAX_ANCHOR_BLOCKS) {
-            mineAnchorBlock(data.anchor_height, anchorMining.blocks + 1, anchorMining.source);
+          if (blocks < MAX_ANCHOR_BLOCKS) {
+            mineAnchorBlock(data.anchor_height, blocks + 1, revision);
           } else {
             form.setError('amount', {
               message: `${formatZecAmount(data.pending_zatoshi)} still waits for block ${data.anchor_height.toLocaleString()} after mining ${MAX_ANCHOR_BLOCKS} blocks; press Max again.`,
@@ -391,6 +402,7 @@ export function SendDialog({
       // or a new proposal; it may already have spent those funds.
       if (
         busy ||
+        anchorBusy ||
         sendSubmissionPending.current ||
         matchTerminal ||
         parseUri.isPending ||
@@ -738,6 +750,7 @@ export function SendDialog({
           loading={busy || checkingSendQuote}
           disabled={
             busy ||
+            anchorBusy ||
             checkingSendQuote ||
             matchTerminal ||
             Boolean(payments.error) ||
