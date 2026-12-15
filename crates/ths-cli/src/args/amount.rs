@@ -2,7 +2,7 @@ use std::str::FromStr;
 
 use anyhow::{Result, bail};
 
-fn parse_zec_zatoshi(value: &str) -> Result<u64> {
+pub(crate) fn parse_zec_zatoshi(value: &str) -> Result<u64> {
     let (whole, fraction) = value.split_once('.').unwrap_or((value, ""));
     if whole.is_empty()
         || !whole.bytes().all(|byte| byte.is_ascii_digit())

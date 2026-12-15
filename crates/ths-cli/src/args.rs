@@ -6,7 +6,7 @@ use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
 
 use crate::runtime::InstanceName;
-pub(crate) use amount::{SendAmount, ZecAmount};
+pub(crate) use amount::{SendAmount, ZecAmount, parse_zec_zatoshi};
 
 #[derive(Parser)]
 #[command(

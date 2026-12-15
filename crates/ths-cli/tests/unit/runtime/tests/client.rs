@@ -2440,10 +2440,185 @@ fn address_send_submits_the_address_and_its_pool() {
 }
 
 const BATCH_URI: &str = "zcash:?address=uregtest1a&amount=0.1&address.1=tmB&amount.1=0.2";
+/// The same two payments, written in the other order.
+const SWAPPED_BATCH_URI: &str = "zcash:?address=tmB&amount=0.2&address.1=uregtest1a&amount.1=0.1";
+/// The same two payments, renumbered from index 1.
+const RENUMBERED_BATCH_URI: &str =
+    "zcash:?address.1=uregtest1a&amount.1=0.1&address.2=tmB&amount.2=0.2";
+/// The same recipients and amounts, with the amounts paid to the other address.
+const CHANGED_BATCH_URI: &str = "zcash:?address=tmB&amount=0.1&address.1=uregtest1a&amount.1=0.2";
 const CONFIRMED_BATCH: &str = r#"{"id":"batch-send","kind":"send","from_account":1,"to_account":null,"to_address":null,"source_pool":"ironwood","destination_pool":null,"amount_zatoshi":30000000,"txid":"batch-txid","block_hash":"block","status":"confirmed","last_error":null,"outputs":[{"to_account":2,"to_address":null,"destination_pool":"ironwood","amount_zatoshi":10000000,"memo":"payroll"},{"to_account":null,"to_address":"tmB","destination_pool":"transparent","amount_zatoshi":20000000,"memo":null}]}"#;
 
+/// A batch that stays pending, so the CLI keeps its key for the next attempt.
+fn pending_batch() -> Vec<(&'static str, String)> {
+    vec![
+        ("200 OK", activity_json("preparing", "", None)),
+        (
+            "200 OK",
+            format!("[{}]", activity_json("broadcast", "t", None)),
+        ),
+    ]
+}
+
+/// Submits a batch that stays pending, then returns the idempotency key it used. The short
+/// deadline keeps the poll loop brief; the payment is still unresolved when it returns.
+fn send_batch(runtime: &Runtime, alpha: &InstanceName, uri: &str) -> String {
+    let (url, requests) = serve(pending_batch());
+    let mut out = Vec::new();
+    let result = runtime.submit_send_uri(
+        alpha,
+        &url,
+        &reqwest::blocking::Client::new(),
+        &mut out,
+        Instant::now() + Duration::from_millis(1200),
+        1,
+        "ironwood",
+        uri,
+        serde_json::json!({
+            "from_account": 1,
+            "source_pool": "ironwood",
+            "uri": uri,
+        }),
+        true,
+    );
+    assert_eq!(
+        result.unwrap_err().to_string(),
+        "payment is pending; run the same command to check it again"
+    );
+    let request = requests.recv().unwrap();
+    assert!(request.0.starts_with("POST /api/v1/send "), "{}", request.0);
+    sent_key(&request)
+}
+
 #[test]
-fn multi_recipient_uris_are_sent_whole_without_parsing() {
+fn reordered_and_renumbered_batch_uris_resume_the_same_payment() {
+    let (_dir, runtime, alpha) = payment_runtime();
+    let key = send_batch(&runtime, &alpha, BATCH_URI);
+    for equivalent in [
+        SWAPPED_BATCH_URI,
+        RENUMBERED_BATCH_URI,
+        // Equivalent ZIP-321 decimal spellings for the same zatoshi amounts.
+        "zcash:?address=uregtest1a&amount=0.10&address.1=tmB&amount.1=0.20000000",
+        "zcash:?address=uregtest1a&amount=.1&address.1=tmB&amount.1=.2",
+        // Explicit empty memo (0xf6) resolves to None on the server, same as omitting memo.
+        "zcash:?address=uregtest1a&amount=0.1&memo=9g&address.1=tmB&amount.1=0.2",
+        "zcash:?address=uregtest1a&amount=0.1&memo=9gAA&address.1=tmB&amount.1=0.2",
+    ] {
+        assert_eq!(
+            send_batch(&runtime, &alpha, equivalent),
+            key,
+            "{equivalent} did not resume the payment"
+        );
+    }
+    let journal = IntentJournal::open(&runtime.instance_dir(&alpha), "send").unwrap();
+    assert_eq!(journal.read().unwrap().len(), 1, "one intent, not seven");
+}
+
+#[test]
+fn equivalent_batch_memo_encodings_resume_the_same_payment() {
+    let (_dir, runtime, alpha) = payment_runtime();
+    // "a" (0x61) encoded without vs with trailing zero padding both decode to "a".
+    let key = send_batch(
+        &runtime,
+        &alpha,
+        "zcash:?address=uregtest1a&amount=0.1&memo=YQ&address.1=tmB&amount.1=0.2",
+    );
+    assert_eq!(
+        send_batch(
+            &runtime,
+            &alpha,
+            "zcash:?address=uregtest1a&amount=0.1&memo=YQA&address.1=tmB&amount.1=0.2",
+        ),
+        key
+    );
+    // "@" (0x40 -> "QA") must not collide with "a" or an omitted memo.
+    assert_ne!(
+        send_batch(
+            &runtime,
+            &alpha,
+            "zcash:?address=uregtest1a&amount=0.1&memo=QA&address.1=tmB&amount.1=0.2",
+        ),
+        key
+    );
+}
+
+#[test]
+fn a_changed_batch_payment_gets_a_new_key() {
+    let (_dir, runtime, alpha) = payment_runtime();
+    let first = send_batch(&runtime, &alpha, BATCH_URI);
+    for changed in [
+        // The same recipients and amounts, paid to the other address.
+        CHANGED_BATCH_URI,
+        // The same payments, with a memo added to the first.
+        "zcash:?address=uregtest1a&amount=0.1&memo=YQ&address.1=tmB&amount.1=0.2",
+    ] {
+        assert_ne!(
+            send_batch(&runtime, &alpha, changed),
+            first,
+            "{changed} reused the key"
+        );
+    }
+}
+
+#[test]
+fn a_batch_journaled_by_an_older_launcher_still_resumes() {
+    let (_dir, runtime, alpha) = payment_runtime();
+    // Older launchers keyed a batch by its raw request body, so rerunning the same text must
+    // still find that key instead of starting a second payment.
+    let body = serde_json::json!({
+        "from_account": 1,
+        "source_pool": "ironwood",
+        "uri": BATCH_URI,
+    });
+    let saved = IntentJournal::open(&runtime.instance_dir(&alpha), "send")
+        .unwrap()
+        .key_for(&serde_json::to_string(&body).unwrap())
+        .unwrap();
+    assert_eq!(send_batch(&runtime, &alpha, BATCH_URI), saved);
+    let journal = IntentJournal::open(&runtime.instance_dir(&alpha), "send").unwrap();
+    assert_eq!(
+        journal.read().unwrap().len(),
+        1,
+        "a second intent was saved"
+    );
+}
+
+#[test]
+fn a_multi_recipient_uri_is_journaled_by_its_payments() {
+    let (_dir, runtime, alpha) = payment_runtime();
+    // A rejected post returns at once and keeps the key, so the saved intent is observable.
+    let refused = r#"{"error":{"message":"conflict","status":409}}"#;
+    let (url, requests) = serve(vec![("409 Conflict", refused)]);
+    let result = runtime.wallet_send_uri_with(
+        &alpha,
+        &url,
+        &reqwest::blocking::Client::new(),
+        1,
+        "ironwood",
+        BATCH_URI,
+        None,
+        true,
+    );
+    assert!(result.is_err());
+    let key = sent_key(&requests.recv().unwrap());
+    let journal = IntentJournal::open(&runtime.instance_dir(&alpha), "send").unwrap();
+    let entries = journal.read().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries.values().next(), Some(&key));
+    let intent: serde_json::Value = serde_json::from_str(entries.keys().next().unwrap()).unwrap();
+    assert_eq!(intent["from_account"], 1);
+    assert_eq!(intent["source_pool"], "ironwood");
+    assert_eq!(
+        intent["payments"],
+        serde_json::json!([
+            "address=tmB&amount=20000000",
+            "address=uregtest1a&amount=10000000"
+        ])
+    );
+}
+
+#[test]
+fn multi_recipient_uris_are_sent_whole() {
     let (_dir, runtime, alpha) = payment_runtime();
     let (url, requests) = serve(vec![("200 OK", CONFIRMED_BATCH)]);
 
