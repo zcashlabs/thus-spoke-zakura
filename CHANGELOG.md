@@ -4,6 +4,43 @@ For earlier releases, see [GitHub Releases](https://github.com/zcashlabs/thus-sp
 
 ## Unreleased
 
+## v0.5.1
+
+This patch release adds `ths start --free-ports` for parallel instances and
+`thsjs` sandboxes, fixes Ironwood max sends when funds are waiting on an anchor
+block, and fixes batch ZIP-321 payment resumption and activity listing edge
+cases.
+
+### New
+
+- **Parallel starts:** `ths start --free-ports` selects unused loopback ports
+  for both the native runtime and Docker, and `@zcashlabs/thsjs` now uses it
+  automatically so concurrent sandboxes do not collide with a `default`
+  instance. [#475](https://github.com/zcashlabs/thus-spoke-zakura/pull/475)
+- **thsjs examples:** Added runnable Vitest and ZcashJS wallet starter examples
+  and an Examples section on the website. [#471](https://github.com/zcashlabs/thus-spoke-zakura/pull/471)
+
+### Fixes
+
+- **Ironwood Max sends:** `ths wallet quote`, `ths wallet send --max`, and the
+  dashboard Send dialog now account for Ironwood notes received in the latest
+  block that are waiting on their anchor block, mining the anchor block in auto
+  mode and naming the waiting amount and block in other modes instead of sending
+  short. [#466](https://github.com/zcashlabs/thus-spoke-zakura/pull/466)
+- **Batch URI retries:** `ths wallet send --uri` now fingerprints multi-recipient
+  ZIP-321 batches by their normalized payments rather than raw URI text, so
+  reordered or renumbered retries resume the pending payment instead of starting
+  a second one. [#477](https://github.com/zcashlabs/thus-spoke-zakura/pull/477)
+- **Activity listing:** Rejects zero-size activity pages cleanly and shows the
+  correct direction for external-address faucet payments in the dashboard.
+  [#470](https://github.com/zcashlabs/thus-spoke-zakura/pull/470)
+
+### Credits and comparison
+
+- **Contributors:** Thank you to @amiabix, @Anuoluwapo25, @megabyte0x, and
+  @raizo07.
+- **Full changelog:** [Compare v0.5.0 with v0.5.1](https://github.com/zcashlabs/thus-spoke-zakura/compare/v0.5.0...v0.5.1).
+
 ## v0.5.0
 
 ![Thus Spoke Zakura v0.5.0 release artwork](docs/images/release-v0.5.0.png)
