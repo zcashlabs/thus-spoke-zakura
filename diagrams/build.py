@@ -139,13 +139,13 @@ class D:
 def instance_lifecycle():
     d = D("instance-lifecycle", 1000, 412, "Starting an instance, and throwing it away",
           "Five startup stages left to right: ths start, checking Docker and images, claiming the "
-          "fixed loopback ports, starting Zakura then lightwalletd then the app, and funded readiness. "
+          "fixed loopback ports, starting embedded Zakura plus ztreamer then the app, and funded readiness. "
           "HTTP serves local saved status during startup. Interruption or failure triggers bounded, "
           "instance-scoped cleanup; incomplete deletion retains lifecycle-recovery.json.")
     xs, w = d.row(5, gap=24)
     y, h = 96, 64
-    for x, (t, s) in zip(xs, [("ths start", "--name, --port-offset"), ("Check Docker", "all three images"),
-                              ("Claim ports", "fixed, or +offset"), ("Start services", "node, index, app"),
+    for x, (t, s) in zip(xs, [("ths start", "--name, --port-offset"), ("Check Docker", "both images"),
+                              ("Claim ports", "fixed, or +offset"), ("Start services", "node+index, app"),
                               ("Ready", "endpoints printed")]):
         d.card(x, y, w, h, t, s, kind="accent" if t == "Ready" else "plain")
     for a, b in zip(xs, xs[1:]):
@@ -165,10 +165,10 @@ def instance_lifecycle():
 
 
 def architecture_topology():
-    d = D("architecture-topology", 1000, 520, "One instance: three containers, four volumes",
+    d = D("architecture-topology", 1000, 520, "One instance: two containers, four volumes",
           "Your machine holds the launcher, a browser and your own code; every published port binds "
-          "to loopback. Inside a private Docker network sit the app, lightwalletd and Zakura "
-          "containers, each backed by its own volume.")
+          "to loopback. Inside a private Docker network sit the app container and the embedded "
+          "Zakura plus ztreamer container, backed by four volumes.")
     xs, w = d.row(3)
     d.zone(48, 72, 904, 116, "YOUR MACHINE")
     for x, t, s in zip(xs, ["ths launcher", "Browser", "Your app or scripts"],
@@ -178,15 +178,15 @@ def architecture_topology():
     for x in (xs[0] + w / 2, xs[2] + w / 2):
         d.arrow([(x, 188), (x, 236)], cls="lead", head=False)
     d.zone(48, 248, 904, 152, "PRIVATE DOCKER NETWORK  ths-&lt;name&gt;")
-    for x, t, s in zip(xs, ["app", "lightwalletd", "zakura"],
-                       ["ths-server + React · :8080", "compact blocks · :9067", "Regtest node · :18232"]):
-        d.card(x, 284, w, 64, t, s, kind="accent" if t == "app" else "plain")
-    d.arrow([(xs[0] + w, 316), (xs[1] - 8, 316)])
-    d.arrow([(xs[1] + w, 316), (xs[2] - 8, 316)])
+    cx, cw = d.row(2, gap=48)
+    for x, t, s in zip(cx, ["app", "zakura (embedded ztreamer)"],
+                       ["ths-server + React · :8080", "Regtest RPC :18232 · gRPC :9067"]):
+        d.card(x, 284, cw, 64, t, s, kind="accent" if t == "app" else "plain")
+    d.arrow([(cx[0] + cw, 316), (cx[1] - 8, 316)])
     vx, vw = d.row(4, gap=20)
     d.text(500, 428, "VOLUMES — DELETED WITH THE INSTANCE", "k")
     for x, t, s in zip(vx, ["wallet", "lightwalletd", "chain", "config"],
-                       ["ths.db + wallet.db", "block cache", "Zakura state", "zakurad.toml"]):
+                       ["ths.db + wallet.db", "ztreamer index", "Zakura state", "zakurad.toml"]):
         d.card(x, 444, vw, 52, t, s, kind="note")
     return d
 
@@ -432,22 +432,20 @@ def interface_selection():
 
 def source_to_runtime():
     d = D("source-to-runtime", 1000, 440, "Source reaches a run only through an image",
-          "The web and server sources build the app image, the lightwalletd Dockerfile builds the "
-          "lightwalletd image, and Zakura is pinned and pulled. ths start refuses to run until all "
-          "three exist. Editing source changes neither a running container nor an existing image.")
-    xs, w = d.row(3)
+          "The web and server sources build the app image, and the embedded ztreamer image is "
+          "pinned and pulled. ths start --docker refuses to run until both exist. Editing source "
+          "changes neither a running container nor an existing image.")
+    xs, w = d.row(2, gap=36)
     d.zone(48, 72, 904, 116, "SOURCE IN THIS REPOSITORY")
-    for x, t, s in zip(xs, ["web/", "crates/ths-server/", "docker/lightwalletd.Dockerfile"],
-                       ["React dashboard", "HTTP API and wallet", None]):
+    for x, t, s in zip(xs, ["web/", "crates/ths-server/"],
+                       ["React dashboard", "HTTP API and wallet"]):
         d.card(x, 104, w, 62, t, s)
-    for x in (xs[0] + w / 2, xs[1] + w / 2, xs[2] + w / 2):
+    for x in (xs[0] + w / 2, xs[1] + w / 2):
         d.arrow([(x, 166), (x, 236)])
-    d.text(xs[0] + w / 2 + 70, 206, "ths build", "a")
-    d.text(xs[2] + w / 2 + 70, 206, "ths build", "a")
+    d.text(500, 206, "ths build", "a")
     d.zone(48, 236, 904, 172, "IMAGES — THE ONLY THING A RUN USES")
-    d.card(xs[0], 268, w * 2 + 28, 60, "app:&lt;version&gt;", "web/ and the server crate, together")
-    d.card(xs[2], 268, w, 60, "lightwalletd:&lt;version&gt;", "from that Dockerfile")
-    d.card(xs[1], 344, w, 52, "zakuracore/zakura:1.7.0", "pinned — ths pull, never built")
+    d.card(xs[0], 268, w * 2 + 36, 60, "app:&lt;version&gt;", "web/ and the server crate, together")
+    d.card(xs[0] + w / 2, 344, w, 52, "ghcr.io/zcashlabs/ztreamer:sha-1213606", "pinned — ths pull, never built")
     d.text(500, 432, "editing source changes neither a running container nor an existing image", "s")
     return d
 

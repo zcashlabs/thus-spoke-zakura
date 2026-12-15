@@ -94,7 +94,7 @@ alter an image that already exists.
 2. It removes leftovers for the selected instance name, then creates its
    network, volumes, and containers. Other names are untouched.
 3. An init container creates the seed, account records, wallet database, and
-   Zakura Regtest configuration. Zakura starts, then lightwalletd, then the
+   Zakura Regtest configuration. Embedded Zakura + `ztreamer` starts, then the
    app.
 4. The app synchronizes its wallet and provisions Account 1. The launcher
    prints the ready line and endpoints after its app readiness probe succeeds.
@@ -169,8 +169,8 @@ default: running
   P2P          127.0.0.1:18233
 ```
 
-`ths status` reports the combined app, Zakura, and lightwalletd state
-and prints endpoints. It exits nonzero unless all three services are running.
+`ths status` reports the combined app and node/indexer state
+and prints endpoints. It exits nonzero unless all long-running services are running.
 It does **not** report the node height or wallet scan status; use `ths wait`
 when a script needs the node, index, and wallet settled at one tip.
 `ths endpoints --json` reports these keys:

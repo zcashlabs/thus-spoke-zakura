@@ -16,7 +16,10 @@ impl Runtime {
         {
             return self.native_logs(name, service, follow, tail, head);
         }
-        let service = service.unwrap_or("app");
+        let service = match service.unwrap_or("app") {
+            "lightwalletd" => "zakura",
+            other => other,
+        };
         let container = format!("{}-{service}", prefix(name));
         if let Some(lines) = head {
             return print_log_head(&container, lines);

@@ -30,8 +30,8 @@ ths --name alice endpoints --json
 ths --name alice logs app
 ```
 
-Omit `--name alice` for `default`. `ths status` reports the combined app,
-Zakura, and lightwalletd container state; it does **not** show the node height
+Omit `--name alice` for `default`. `ths status` reports the combined app and
+Zakura (`ztreamer`) container state; it does **not** show the node height
 or wallet settlement. Use `ths wait` for settlement. The Network page and
 `GET /api/v1/status` show node height and wallet sync status.
 An instance keeps the same ports across restarts only when it was started on the

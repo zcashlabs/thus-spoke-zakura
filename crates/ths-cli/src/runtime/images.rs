@@ -1,18 +1,9 @@
 use super::*;
 
 pub(super) const APP_IMAGE_REPOSITORY: &str = "ghcr.io/zcashlabs/thus-spoke-zakura-app";
-pub(super) const ZAKURA_IMAGE: &str = "zakuracore/zakura:1.7.0";
-pub(super) const LIGHTWALLETD_IMAGE_REPOSITORY: &str =
-    "ghcr.io/zcashlabs/thus-spoke-zakura-lightwalletd";
+pub(super) const ZAKURA_IMAGE: &str = "ghcr.io/zcashlabs/ztreamer:sha-1213606@sha256:ad249e695d765d0253d79fc3141435b2021fe1b50d6423d3a6bd4616e8d63c0e";
 pub(super) fn app_image() -> String {
     format!("{APP_IMAGE_REPOSITORY}:{}", env!("CARGO_PKG_VERSION"))
-}
-
-pub(super) fn lightwalletd_image() -> String {
-    format!(
-        "{LIGHTWALLETD_IMAGE_REPOSITORY}:{}",
-        env!("CARGO_PKG_VERSION")
-    )
 }
 
 impl Runtime {
@@ -26,7 +17,7 @@ impl Runtime {
 
     pub fn pull(&self) -> Result<()> {
         self.doctor(false)?;
-        for image in [app_image(), lightwalletd_image(), ZAKURA_IMAGE.to_owned()] {
+        for image in [app_image(), ZAKURA_IMAGE.to_owned()] {
             println!("Pulling {image}…");
             docker(["pull", &image])?;
         }
@@ -48,7 +39,7 @@ pub(super) fn pull_missing_images(docker: &LifecycleDocker<'_>) -> Result<()> {
         return Ok(());
     }
     let pull = docker.scoped(Deadline::after(IMAGE_PULL_CAP), IMAGE_PULL_CAP);
-    for image in [app_image(), lightwalletd_image(), ZAKURA_IMAGE.to_owned()] {
+    for image in [app_image(), ZAKURA_IMAGE.to_owned()] {
         // Any other inspection failure is left to `startup_require_image`'s diagnosis.
         if docker
             .execute(
@@ -75,11 +66,7 @@ pub(super) fn ensure_image(image: &str) -> Result<()> {
 }
 pub(super) fn build_project_images(dev: bool) -> Result<()> {
     let project_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    if !project_root.join("Dockerfile").is_file()
-        || !project_root
-            .join("docker/lightwalletd.Dockerfile")
-            .is_file()
-    {
+    if !project_root.join("Dockerfile").is_file() {
         bail!(
             "cannot build images: project source is unavailable at {}",
             project_root.display()
@@ -87,7 +74,6 @@ pub(super) fn build_project_images(dev: bool) -> Result<()> {
     }
 
     let app_image = app_image();
-    let lightwalletd_image = lightwalletd_image();
     if dev {
         println!("Building {app_image} with the Rust development profile…");
         docker_inherit_in(
@@ -100,21 +86,9 @@ pub(super) fn build_project_images(dev: bool) -> Result<()> {
                 ".",
             ],
             &project_root,
-        )?;
+        )
     } else {
         println!("Building {app_image}…");
-        docker_inherit_in(&["build", "-t", &app_image, "."], &project_root)?;
+        docker_inherit_in(&["build", "-t", &app_image, "."], &project_root)
     }
-    println!("Building {lightwalletd_image}…");
-    docker_inherit_in(
-        &[
-            "build",
-            "-f",
-            "docker/lightwalletd.Dockerfile",
-            "-t",
-            &lightwalletd_image,
-            ".",
-        ],
-        &project_root,
-    )
 }

@@ -148,7 +148,7 @@ impl Runtime {
                 context.policy.startup_docker,
                 Cancellation::Observe(&requested),
             );
-            [app_image(), lightwalletd_image(), ZAKURA_IMAGE.to_owned()]
+            [app_image(), ZAKURA_IMAGE.to_owned()]
                 .iter()
                 .try_for_each(|image| startup_require_image(&docker, image))
         });

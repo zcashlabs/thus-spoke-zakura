@@ -396,12 +396,13 @@ pub(super) fn ensure_zakura(
     deadline: Deadline,
     mut dependencies: Vec<recovery::ResourceRef>,
 ) -> Result<String> {
-    for suffix in ["chain", "config"] {
+    for suffix in ["chain", "lightwalletd", "config"] {
         dependencies.push(volume_dependency(journal, &format!("{prefix}-{suffix}"))?);
     }
 
     let rpc_bind = loopback_publish(ports.rpc, 18232);
     let p2p_bind = loopback_publish(ports.p2p, 18233);
+    let lightwalletd_bind = loopback_publish(ports.lightwalletd, 9067);
     create_container(
         &format!("{prefix}-zakura"),
         name,
@@ -417,56 +418,6 @@ pub(super) fn ensure_zakura(
             prefix,
             "--network-alias",
             "zakura",
-            "--label",
-            &label(name),
-            "-p",
-            &rpc_bind,
-            "-p",
-            &p2p_bind,
-            "-v",
-            &format!("{prefix}-chain:/data"),
-            "-v",
-            &format!("{prefix}-config:/config:ro"),
-            "-e",
-            "CONFIG_FILE_PATH=/config/zakurad.toml",
-            "-e",
-            "ZAKURA_STATE__CACHE_DIR=/data",
-            ZAKURA_IMAGE,
-            "zakurad",
-            "start",
-        ],
-    )
-}
-pub(super) fn ensure_lightwalletd(
-    prefix: &str,
-    name: &InstanceName,
-    ports: &HostPorts,
-    docker: &impl DockerResourceCommands,
-    journal: &mut recovery::RecoveryJournal,
-    deadline: Deadline,
-    mut dependencies: Vec<recovery::ResourceRef>,
-) -> Result<String> {
-    dependencies.push(volume_dependency(
-        journal,
-        &format!("{prefix}-lightwalletd"),
-    )?);
-
-    let image = lightwalletd_image();
-    let lightwalletd_bind = loopback_publish(ports.lightwalletd, 9067);
-    let target = format!("{prefix}-lightwalletd");
-    create_container(
-        &target,
-        name,
-        docker,
-        journal,
-        deadline,
-        dependencies,
-        &[
-            "create",
-            "--name",
-            &target,
-            "--network",
-            prefix,
             "--network-alias",
             "lightwalletd",
             "--label",
@@ -474,25 +425,30 @@ pub(super) fn ensure_lightwalletd(
             "--user",
             "0:0",
             "-p",
+            &rpc_bind,
+            "-p",
+            &p2p_bind,
+            "-p",
             &lightwalletd_bind,
             "-v",
-            &format!("{prefix}-lightwalletd:/var/lib/lightwalletd"),
-            &image,
-            "--no-tls-very-insecure",
-            "--grpc-bind-addr",
+            &format!("{prefix}-chain:/data"),
+            "-v",
+            &format!("{prefix}-lightwalletd:/var/lib/ztreamer"),
+            "-v",
+            &format!("{prefix}-config:/config:ro"),
+            "-e",
+            "ZAKURA_STATE__CACHE_DIR=/data",
+            ZAKURA_IMAGE,
+            "--zakura-config",
+            "/config/zakurad.toml",
+            "--index-dir",
+            "/var/lib/ztreamer/index",
+            "--index-map-size",
+            "1073741824",
+            "--grpc-listen",
             "0.0.0.0:9067",
-            "--rpchost",
-            "zakura",
-            "--rpcport",
-            "18232",
-            "--rpcuser",
-            "unused",
-            "--rpcpassword",
-            "unused",
-            "--data-dir",
-            "/var/lib/lightwalletd",
-            "--log-file",
-            "/dev/stdout",
+            "--metrics-listen",
+            "127.0.0.1:9999",
         ],
     )
 }
@@ -703,7 +659,6 @@ pub(super) fn inspect_endpoints(prefix: &str) -> Result<Endpoints> {
         &DockerCli,
         &format!("{prefix}-app"),
         &format!("{prefix}-zakura"),
-        &format!("{prefix}-lightwalletd"),
     )
 }
 
@@ -711,7 +666,6 @@ pub(super) fn inspect_endpoints_with(
     docker: &impl DockerResourceCommands,
     app: &str,
     zakura: &str,
-    lightwalletd: &str,
 ) -> Result<Endpoints> {
     Ok(Endpoints {
         dashboard: format!(
@@ -724,7 +678,7 @@ pub(super) fn inspect_endpoints_with(
         ),
         lightwalletd: format!(
             "http://127.0.0.1:{}",
-            published_port_with(docker, lightwalletd, "9067/tcp")?
+            published_port_with(docker, zakura, "9067/tcp")?
         ),
         p2p: format!(
             "127.0.0.1:{}",

@@ -28,7 +28,7 @@ impl Runtime {
             (|| {
                 startup_docker_reachable(&docker, json)?;
                 pull_missing_images(&docker)?;
-                for image in [app_image(), lightwalletd_image(), ZAKURA_IMAGE.to_owned()] {
+                for image in [app_image(), ZAKURA_IMAGE.to_owned()] {
                     startup_require_image(&docker, &image)?;
                 }
                 Ok(())
@@ -548,17 +548,6 @@ impl StartHost for DockerHost {
             vec![network.clone()],
         )?;
         shutdown.check()?;
-        let lightwalletd_budget = context.startup_deadline(context.policy.startup_docker);
-        let lightwalletd_id = ensure_lightwalletd(
-            &prefix,
-            name,
-            &ports,
-            &docker.scoped(lightwalletd_budget, context.policy.startup_docker),
-            journal,
-            lightwalletd_budget,
-            vec![network.clone()],
-        )?;
-        shutdown.check()?;
         let zakura_start = context.startup_deadline(context.policy.startup_docker);
         start_container(
             &zakura_id,
@@ -585,21 +574,12 @@ impl StartHost for DockerHost {
             &context.policy,
             &docker.scoped(tip_deadline, context.policy.readiness_docker),
         )?;
-        let lightwalletd_start = context.startup_deadline(context.policy.startup_docker);
-        start_container(
-            &lightwalletd_id,
-            &format!("{prefix}-lightwalletd"),
-            &docker.scoped(lightwalletd_start, context.policy.startup_docker),
-            journal,
-            lightwalletd_start,
-        )?;
-        shutdown.check()?;
         let app_budget = context.startup_deadline(context.policy.startup_docker);
         if port_offset.is_none() {
             let docker = docker.scoped(app_budget, context.policy.startup_docker);
             ports.rpc = published_port_with(&docker, &zakura_id, "18232/tcp")?;
             ports.p2p = published_port_with(&docker, &zakura_id, "18233/tcp")?;
-            ports.lightwalletd = published_port_with(&docker, &lightwalletd_id, "9067/tcp")?;
+            ports.lightwalletd = published_port_with(&docker, &zakura_id, "9067/tcp")?;
         }
         let app_container = ensure_app(
             &prefix,
@@ -626,7 +606,6 @@ impl StartHost for DockerHost {
                 &docker.scoped(app_start, context.policy.startup_docker),
                 &app_container.id,
                 &zakura_id,
-                &lightwalletd_id,
             )?
         } else {
             endpoints_for(&ports)

@@ -70,7 +70,7 @@ case "\${1:-}" in
   doctor)
     test "\$2" = --runtime-dir
     test "\$(cat "\$3/manifest.json")" = '$version'
-    for name in zakurad lightwalletd ths-server; do test -x "\$3/bin/\$name" || exit 1; done
+    for name in ztreamerd ths-server; do test -x "\$3/bin/\$name" || exit 1; done
     test -f "\$3/web/index.html"
     if [ -n "\${NATIVE_LATE_TARGET:-}" ]; then
       mkdir -p "\$NATIVE_LATE_TARGET"
@@ -84,7 +84,7 @@ case "\${1:-}" in
 esac
 EOF
   chmod +x "$fixtures/payload/ths"
-  for name in zakurad lightwalletd ths-server; do
+  for name in ztreamerd ths-server; do
     printf '#!/bin/sh\nexit 0\n' > "$fixtures/payload/ths-runtime/bin/$name"
     chmod +x "$fixtures/payload/ths-runtime/bin/$name"
   done
@@ -126,7 +126,7 @@ for timing in before during; do
     test "$(cat "$target_dir/ths")" = sentinel
     if [ "$kind" = symlink ]; then test "$(readlink "$conflict/ths")" = "$target_dir"; fi
     if [ "$timing" = before ]; then test ! -s "$NATIVE_INSTALL_REQUESTS"
-    else test -x "$conflict/.ths-runtime/9.8.7/bin/zakurad"; fi
+    else test -x "$conflict/.ths-runtime/9.8.7/bin/ztreamerd"; fi
     test ! -e "$conflict/.ths-install.lock"
     test -z "$(find "$conflict" -name '.ths.*' -print)"
   done
@@ -136,7 +136,7 @@ fixture 9.8.7
 printf '%s\n' old > "$destination/ths"
 THS_VERSION=latest "$root/install.sh"
 test "$("$destination/ths" --version)" = 'ths 9.8.7'
-test -x "$destination/.ths-runtime/9.8.7/bin/zakurad"
+test -x "$destination/.ths-runtime/9.8.7/bin/ztreamerd"
 test "$(grep -c '/releases/latest$' "$NATIVE_INSTALL_REQUESTS")" -eq 1
 if grep -q '/latest/download/' "$NATIVE_INSTALL_REQUESTS"; then exit 1; fi
 # An identical version can be installed twice without mutating its runtime.
@@ -198,7 +198,7 @@ must_fail 'symbolic link in native archive'
 test ! -e "$tmp/outside"
 
 fixture 9.8.7
-ln "$fixtures/payload/ths-runtime/bin/zakurad" "$fixtures/payload/ths-runtime/bin/hardlink"
+ln "$fixtures/payload/ths-runtime/bin/ztreamerd" "$fixtures/payload/ths-runtime/bin/hardlink"
 package
 must_fail 'hard link in native archive'
 
@@ -209,7 +209,7 @@ checksums
 must_fail 'unexpected archive root'
 
 fixture 9.8.7
-rm "$fixtures/payload/ths-runtime/bin/lightwalletd"
+rm "$fixtures/payload/ths-runtime/bin/ztreamerd"
 package
 must_fail 'missing executable'
 
@@ -242,7 +242,7 @@ exec "$NATIVE_INSTALL_REAL_MV" "$@"
 EOF
 chmod +x "$bin/mv"
 must_fail 'launcher replacement failure after runtime installation'
-test -x "$destination/.ths-runtime/9.8.7/bin/zakurad"
+test -x "$destination/.ths-runtime/9.8.7/bin/ztreamerd"
 rm "$bin/mv"
 THS_VERSION=v9.8.7 "$root/install.sh"
 test "$("$destination/ths" --version)" = 'ths 9.8.7'
@@ -258,7 +258,7 @@ printf '%s\n' old > "$tmp/docker-only/ths"
   THS_INSTALL_DIR="$tmp/docker-only" THS_VERSION=v9.8.7 THS_SKIP_IMAGE_PULL=0 NATIVE_INSTALL_ALLOW_PULL=1 "$root/install.sh"
 )
 test "$("$tmp/docker-only/ths" --version)" = 'ths 9.8.7'
-test -x "$tmp/docker-only/.ths-runtime/9.8.7/bin/zakurad"
+test -x "$tmp/docker-only/.ths-runtime/9.8.7/bin/ztreamerd"
 test ! -s "$NATIVE_INSTALL_PULLS"
 # Explicit choices install Docker images or only the launcher, without removing bundles.
 fixture 9.8.7

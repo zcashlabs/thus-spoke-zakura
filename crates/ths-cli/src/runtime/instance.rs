@@ -853,7 +853,7 @@ impl<'a> From<&'a EnvironmentStatus> for StatusOutput<'a> {
     }
 }
 
-pub(super) const SERVICES: [&str; 4] = ["app", "zakura", "lightwalletd", "init"];
+pub(super) const SERVICES: [&str; 3] = ["app", "zakura", "init"];
 
 fn inspect_environment(
     instance: Instance,

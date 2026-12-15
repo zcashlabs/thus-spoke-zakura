@@ -151,11 +151,23 @@ fn lightwalletd_blocks(
         let mut connection = h2::server::handshake(socket).await.unwrap();
         while let Some(request) = connection.accept().await {
             let (request, mut response) = request.unwrap();
-            assert_eq!(
-                request.uri().path(),
-                "/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetBlock"
+            let path = request.uri().path();
+            assert!(
+                matches!(
+                    path,
+                    "/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetLatestBlock"
+                        | "/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetBlock"
+                ),
+                "unexpected gRPC method: {path}"
             );
-            let index = served.fetch_add(1, Ordering::SeqCst).min(blocks.len() - 1);
+            let index = if path.ends_with("/GetLatestBlock") {
+                served.fetch_add(1, Ordering::SeqCst).min(blocks.len() - 1)
+            } else {
+                served
+                    .load(Ordering::SeqCst)
+                    .saturating_sub(1)
+                    .min(blocks.len() - 1)
+            };
             let mut stream = response
                 .send_response(
                     axum::http::Response::builder()
@@ -169,8 +181,13 @@ fn lightwalletd_blocks(
             let mut trailers = axum::http::HeaderMap::new();
             match blocks[index] {
                 Some(hash) => {
-                    // gRPC frame containing CompactBlock: height=1, hash.
-                    let mut frame = vec![0, 0, 0, 0, 36, 0x10, 1, 0x1a, 32];
+                    // BlockID uses field 1 (height) + field 2 (hash);
+                    // CompactBlock uses field 2 (height) + field 3 (hash).
+                    let mut frame = if path.ends_with("/GetLatestBlock") {
+                        vec![0, 0, 0, 0, 36, 0x08, 1, 0x12, 32]
+                    } else {
+                        vec![0, 0, 0, 0, 36, 0x10, 1, 0x1a, 32]
+                    };
                     frame.extend_from_slice(&hash);
                     stream
                         .send_data(axum::body::Bytes::from(frame), false)

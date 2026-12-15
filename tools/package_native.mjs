@@ -21,7 +21,7 @@ const cargo = await fs.readFile(join(root, 'Cargo.toml'), 'utf8');
 const version = cargo.match(/\[workspace\.package\]\s+version = "([^"]+)"/)?.[1];
 if (!version) throw new Error('Cannot determine THS version');
 const pins = JSON.parse(await fs.readFile(join(root, 'native/runtime.json'), 'utf8'));
-const binaries = ['zakurad', 'lightwalletd', 'ths-server'];
+const binaries = ['ztreamerd', 'ths-server'];
 for (const name of binaries) await fs.access(join(bin, name), constants.X_OK);
 await fs.access(join(web, 'index.html'), constants.R_OK);
 // The destination must be new so a failed package never removes somebody's files.
@@ -38,7 +38,7 @@ try {
   await fs.copyFile(join(root, 'LICENSE'), join(bundle, 'licenses/ths'));
   await fs.writeFile(join(bundle, 'manifest.json'), JSON.stringify({
     format: 1, ths_version: version, target,
-    zakura_commit: pins.zakura_commit, lightwalletd_commit: pins.lightwalletd_commit,
+    ztreamer_commit: pins.ztreamer_commit,
   }, null, 2) + '\n');
   const archive = resolve(output, `ths-runtime-${target}.tar.gz`);
   const result = spawnSync('tar', ['-czf', archive, '-C', output, 'ths-runtime'], { stdio: 'inherit' });

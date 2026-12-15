@@ -197,11 +197,22 @@ fn scan_ranges_are_split_without_gaps() {
 }
 
 #[test]
-fn only_an_aborted_lightwalletd_stream_marks_a_reorg_repair() {
+fn only_reorg_repair_statuses_mark_a_reorg_repair() {
     let aborted = within_deadline_error(tonic::Status::aborted(
         "GetBlockRange: chain discontinuity during reorg repair",
     ));
     assert!(repairing_reorg(&aborted));
+    for message in [
+        "chain reorganized while streaming blocks",
+        "indexer is in deep reorg recovery",
+        "canonical head source is stale",
+    ] {
+        let unavailable = within_deadline_error(tonic::Status::unavailable(message));
+        assert!(repairing_reorg(&unavailable), "{message}");
+    }
+    let transport_unavailable =
+        within_deadline_error(tonic::Status::unavailable("transport error"));
+    assert!(!repairing_reorg(&transport_unavailable));
     let out_of_range = within_deadline_error(tonic::Status::out_of_range(
         "GetBlock: block 5 is newer than the latest block",
     ));

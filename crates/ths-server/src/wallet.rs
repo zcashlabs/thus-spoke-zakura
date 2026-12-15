@@ -460,12 +460,13 @@ impl RealWallet {
             .context("reading lightwalletd tip timed out")?
     }
 
-    /// Waits until lightwalletd serves `target` from its block cache. lightwalletd answers
-    /// `GetLatestBlock` straight from Zakura, so a height alone does not prove the indexer caught
-    /// up: right after a rollback its cache still serves the removed block at that height until
-    /// its next poll. `canonical_hash` reads Zakura's hash at a height (`None` once the chain is
-    /// shorter), so the wait ends as soon as a reorg replaces `target` or a rollback removes it
-    /// instead of waiting for a block that will never be indexed.
+    /// Waits until the compact-block server's indexed tip (`GetLatestBlock`) and block cache
+    /// (`GetBlock`) both serve `target`. Go `lightwalletd` answers `GetLatestBlock` from Zakura
+    /// while `GetBlock` reads its cache, whereas `ztreamer` serves `GetLatestBlock` from its
+    /// indexed tip and falls back to Zakura on `GetBlock`, so checking both ensures the indexer
+    /// has caught up before scanning. `canonical_hash` reads Zakura's hash at a height (`None`
+    /// once the chain is shorter), so the wait ends as soon as a reorg replaces `target` or a
+    /// rollback removes it instead of waiting for a block that will never be indexed.
     pub async fn wait_for_block<F, Fut>(
         &self,
         target: &ChainCheckpoint,
@@ -481,19 +482,45 @@ impl RealWallet {
         let wait = async {
             let mut client = CompactTxStreamerClient::connect(self.lightwalletd.clone()).await?;
             loop {
+                let latest = match client.get_latest_block(ChainSpec::default()).await {
+                    Ok(tip) => {
+                        let tip = tip.into_inner();
+                        let hash = BlockHash::try_from_slice(&tip.hash)
+                            .context("lightwalletd returned an invalid tip hash")?
+                            .to_string();
+                        Some((tip.height, hash))
+                    }
+                    Err(status) if is_transient_indexer_status(&status) => None,
+                    Err(status) => return Err(status.into()),
+                };
+                let tip_covers_target = match &latest {
+                    Some((tip_height, tip_hash)) if *tip_height == target.height => {
+                        tip_hash == &target.hash
+                    }
+                    Some((tip_height, tip_hash)) if *tip_height > target.height => {
+                        canonical_hash(u32::try_from(*tip_height)?)
+                            .await?
+                            .as_deref()
+                            == Some(tip_hash.as_str())
+                    }
+                    _ => false,
+                };
                 let request = BlockId {
                     height: target.height,
                     hash: Vec::new(),
                 };
-                let indexed = match client.get_block(request).await {
-                    Ok(block) => Some(
-                        BlockHash::try_from_slice(&block.into_inner().hash)
-                            .context("lightwalletd returned an invalid block hash")?
-                            .to_string(),
-                    ),
-                    // Zakura does not have the height yet.
-                    Err(status) if status.code() == tonic::Code::OutOfRange => None,
-                    Err(status) => return Err(status.into()),
+                let indexed = if tip_covers_target {
+                    match client.get_block(request).await {
+                        Ok(block) => Some(
+                            BlockHash::try_from_slice(&block.into_inner().hash)
+                                .context("lightwalletd returned an invalid block hash")?
+                                .to_string(),
+                        ),
+                        Err(status) if is_transient_indexer_status(&status) => None,
+                        Err(status) => return Err(status.into()),
+                    }
+                } else {
+                    None
                 };
                 if indexed.as_deref() == Some(target.hash.as_str()) {
                     return Ok::<_, anyhow::Error>(());
@@ -636,5 +663,12 @@ mod tests;
 #[cfg(test)]
 #[path = "../tests/support/transparent_history.rs"]
 pub(crate) mod transparent_history_test_support;
+
+fn is_transient_indexer_status(status: &tonic::Status) -> bool {
+    matches!(
+        status.code(),
+        tonic::Code::OutOfRange | tonic::Code::Aborted
+    ) || crate::reconcile::is_indexer_reorg_unavailable(status)
+}
 
 const TREASURY_SHIELDING_JOURNAL_ID: &str = "private-treasury-shielding-v1";

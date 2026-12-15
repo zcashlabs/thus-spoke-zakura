@@ -17,6 +17,7 @@ use zcash_client_backend::{
         },
     },
 };
+use zcash_primitives::block::BlockHash;
 use zcash_protocol::consensus::BlockHeight;
 
 use crate::rpc::{ChainCheckpoint, NodeRpc};
@@ -149,7 +150,7 @@ pub async fn sync_wallet(
     }
     update_subtree_roots(wallet, &mut client, deadline).await?;
     loop {
-        match sync_pass(wallet, rpc, &mut client, deadline).await {
+        match sync_pass(wallet, rpc, target, &mut client, deadline).await {
             Ok(true) => {}
             Ok(false) => break,
             Err(error) if repairing_reorg(&error) => {
@@ -164,16 +165,27 @@ pub async fn sync_wallet(
     check_deadline(deadline)
 }
 
-/// lightwalletd aborts `GetBlockRange` while its ingestor replaces the blocks a rollback removed:
-/// until it has re-indexed them its cache still ends in the old chain, and it refuses to stream
-/// those blocks together with the new ones it reads straight from Zakura. The blocks become
-/// readable once the repair finishes, so the scan retries instead of failing the sync.
+/// The compact-block server returns transient `Aborted` (lightwalletd) or reorg-recovery
+/// `Unavailable` (`ztreamer`) errors while replacing blocks removed by a rollback or reorg.
+/// The blocks become readable once repair finishes, so the scan retries instead of failing
+/// the sync. Generic transport `Unavailable` errors are not matched so unreachable endpoints
+/// still fail fast.
 fn repairing_reorg(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
-        cause
-            .downcast_ref::<tonic::Status>()
-            .is_some_and(|status| status.code() == tonic::Code::Aborted)
+        cause.downcast_ref::<tonic::Status>().is_some_and(|status| {
+            status.code() == tonic::Code::Aborted || is_indexer_reorg_unavailable(status)
+        })
     })
+}
+
+pub(crate) fn is_indexer_reorg_unavailable(status: &tonic::Status) -> bool {
+    if status.code() != tonic::Code::Unavailable {
+        return false;
+    }
+    let message = status.message().to_ascii_lowercase();
+    message.contains("reorganized")
+        || message.contains("deep reorg recovery")
+        || message.contains("canonical head source is stale")
 }
 
 async fn enhance_transactions(
@@ -240,18 +252,41 @@ async fn rewind_wallet(
 async fn sync_pass(
     wallet: &RealWallet,
     rpc: &NodeRpc,
+    target: &ChainCheckpoint,
     client: &mut CompactTxStreamerClient<tonic::transport::Channel>,
     deadline: Instant,
 ) -> Result<bool> {
     check_deadline(deadline)?;
-    let tip = within_deadline(
+    let latest = within_deadline(
         deadline,
         "reading the lightwalletd tip",
         client.get_latest_block(ChainSpec::default()),
     )
     .await?
-    .into_inner()
-    .height;
+    .into_inner();
+    let tip = latest.height;
+    let tip_hash = BlockHash::try_from_slice(&latest.hash)
+        .context("lightwalletd returned an invalid tip hash")?
+        .to_string();
+    // Right after a rollback, ztreamer's indexed visible_tip can briefly still point to the
+    // orphaned pre-rollback height until its head follower ticks. Validate that the reported
+    // tip is canonical on Zakura before passing it to update_chain_tip.
+    if tip > target.height {
+        let tip_height = u32::try_from(tip)?;
+        if within_deadline(
+            deadline,
+            "validating the lightwalletd tip",
+            rpc.canonical_hash(tip_height),
+        )
+        .await?
+        .as_deref()
+            != Some(tip_hash.as_str())
+        {
+            return Err(crate::bootstrap::ReadinessError::CheckpointChanged.into());
+        }
+    } else if tip == target.height && tip_hash != target.hash {
+        return Err(crate::bootstrap::ReadinessError::CheckpointChanged.into());
+    }
     wallet.update_chain_tip(tip).await?;
 
     for query in wallet.public_transparent_queries().await? {

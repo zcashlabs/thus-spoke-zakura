@@ -705,11 +705,11 @@ fn docker_start_takes_free_ports_for_concurrent_instances() {
         ("free-a", "app", "8080"),
         ("free-a", "zakura", "18232"),
         ("free-a", "zakura", "18233"),
-        ("free-a", "lightwalletd", "9067"),
+        ("free-a", "zakura", "9067"),
         ("free-b", "app", "8080"),
         ("free-b", "zakura", "18232"),
         ("free-b", "zakura", "18233"),
-        ("free-b", "lightwalletd", "9067"),
+        ("free-b", "zakura", "9067"),
     ] {
         let create = commands
             .lines()
@@ -1107,7 +1107,7 @@ fn json_start_browser_open_failure_keeps_stdout_parseable_through_stop() {
     assert!(commands.contains("rm -f"));
     assert!(commands.contains("volume rm"));
     assert!(commands.contains("network rm"));
-    assert_eq!(commands.matches("rm -f").count(), 4, "{commands}");
+    assert_eq!(commands.matches("rm -f").count(), 3, "{commands}");
     assert_eq!(commands.matches("volume rm").count(), 4, "{commands}");
     assert_eq!(commands.matches("network rm").count(), 1, "{commands}");
 }

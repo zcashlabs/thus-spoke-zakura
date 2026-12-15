@@ -139,8 +139,14 @@ fn uncertain_service_creates_record_every_mounted_dependency() {
     }
 
     for (service, mounted_volumes) in [
-        ("zakura", vec!["ths-alpha-chain", "ths-alpha-config"]),
-        ("lightwalletd", vec!["ths-alpha-lightwalletd"]),
+        (
+            "zakura",
+            vec![
+                "ths-alpha-chain",
+                "ths-alpha-lightwalletd",
+                "ths-alpha-config",
+            ],
+        ),
         ("app", vec!["ths-alpha-wallet"]),
     ] {
         let (runtime, docker, _) = owned_cleanup_fixture();
@@ -179,15 +185,6 @@ fn uncertain_service_creates_record_every_mounted_dependency() {
         let dependencies = vec![network];
         let result = match service {
             "zakura" => ensure_zakura(
-                "ths-alpha",
-                &instance,
-                &ports,
-                &timeout_docker,
-                &mut journal,
-                deadline,
-                dependencies,
-            ),
-            "lightwalletd" => ensure_lightwalletd(
                 "ths-alpha",
                 &instance,
                 &ports,

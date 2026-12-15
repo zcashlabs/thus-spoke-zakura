@@ -116,7 +116,7 @@ impl CommandExecutor for RecordingExecutor {
         if args.first().is_some_and(|argument| argument == "run")
             && args
                 .iter()
-                .any(|argument| argument == "zakuracore/zakura:1.7.0")
+                .any(|argument| argument == super::ZTREAMER_IMAGE)
             && self.fail_node_run.load(Ordering::SeqCst)
         {
             return Ok(CommandOutput {
@@ -329,22 +329,15 @@ async fn failed_partial_startup_cleans_exact_names_in_reverse_order_and_retries(
         .expect("fixture must invoke the exact owned node container");
     for pair in [
         ["--volume", &format!("{}:/data", fixture.names.chain_volume)],
+        [
+            "--volume",
+            &format!("{}:/var/lib/ztreamer", fixture.names.lightwalletd_volume),
+        ],
         ["--env", "ZAKURA_STATE__CACHE_DIR=/data"],
+        ["--user", "0:0"],
     ] {
         assert!(node_run.args.windows(2).any(|arguments| arguments == pair));
     }
-    assert!(
-        node_run
-            .args
-            .windows(2)
-            .any(|arguments| arguments[0] == "--env" && arguments[1] == "UID=0")
-    );
-    assert!(
-        node_run
-            .args
-            .windows(2)
-            .any(|arguments| arguments[0] == "--env" && arguments[1] == "GID=0")
-    );
     assert!(fixture.shutdown().await.is_err());
     let first_removals = executor
         .calls()
@@ -561,11 +554,11 @@ async fn exited_services_abort_readiness_and_recovery_without_raw_process_output
         .await
         .expect_err("an exited node must abort readiness");
     assert!(error.to_string().contains("not running"));
-    let lightwalletd = fixture.names.lightwalletd_container.clone();
+    let node = fixture.names.node_container.clone();
     let error = fixture
-        .assert_container_running_with_timeout(&lightwalletd, Duration::from_secs(1))
+        .assert_container_running_with_timeout(&node, Duration::from_secs(1))
         .await
-        .expect_err("an exited lightwalletd must abort liveness");
+        .expect_err("an exited node container must abort liveness");
     assert!(error.to_string().contains("not running"));
 
     fixture.api_url = "http://127.0.0.1:19191".to_owned();
