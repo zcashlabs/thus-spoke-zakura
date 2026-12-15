@@ -445,21 +445,89 @@ pub(crate) fn is_multi_payment_uri(uri: &str) -> bool {
     indexes.len() > 1
 }
 
+fn canonical_batch_amount(value: &str) -> String {
+    if value.ends_with('.') {
+        return value.to_owned();
+    }
+    // ZIP-321 allows leading-dot decimals like `.1` as well as `0.1` and `0.10`.
+    let normalized = value
+        .strip_prefix('.')
+        .filter(|fraction| !fraction.is_empty())
+        .map(|fraction| format!("0.{fraction}"));
+    let candidate = normalized.as_deref().unwrap_or(value);
+    match crate::args::parse_zec_zatoshi(candidate) {
+        Ok(zatoshi) => zatoshi.to_string(),
+        Err(_) => value.to_owned(),
+    }
+}
+
+fn decode_base64url(input: &str) -> Option<Vec<u8>> {
+    let mut bytes = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf = 0u32;
+    let mut bits = 0u8;
+    for byte in input.bytes() {
+        let val = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'-' => 62,
+            b'_' => 63,
+            _ => return None,
+        };
+        buf = (buf << 6) | u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            bytes.push((buf >> bits) as u8);
+            buf &= (1 << bits) - 1;
+        }
+    }
+    if bits == 6 || buf != 0 {
+        return None;
+    }
+    Some(bytes)
+}
+
+fn canonical_batch_memo(value: &str) -> Option<String> {
+    let Some(mut bytes) = decode_base64url(value) else {
+        return Some(value.to_owned());
+    };
+    if bytes.len() > 512 {
+        return Some(value.to_owned());
+    }
+    while bytes.last() == Some(&0) {
+        bytes.pop();
+    }
+    // Zcash represents an empty memo as a single 0xf6 byte (zero-padded to 512 bytes),
+    // which the server resolves to `None`, the same as omitting `memo`.
+    if bytes.is_empty() || bytes == [0xf6] {
+        return None;
+    }
+    match String::from_utf8(bytes) {
+        Ok(text) => Some(text),
+        Err(_) => Some(value.to_owned()),
+    }
+}
+
 /// The intent of a batch URI: the payments it contains, not the text that spells them.
 ///
 /// Payment indices and parameter order carry no meaning in ZIP-321, and the server compares the
 /// parsed payments, so reordering or renumbering a URI must resume the same payment. Each payment
-/// keeps only the fields the server stores — address, amount, and memo — and the payments are
-/// sorted, so the fingerprint depends on the set of payments alone.
+/// keeps only the fields the server stores — address, amount (in zatoshi), and decoded text memo —
+/// and the payments are sorted, so the fingerprint depends on the set of payments alone.
 fn canonical_batch_intent(from: u8, source_pool: &str, uri: &str) -> serde_json::Value {
     let uri = uri.trim();
     let (head, query) = uri.split_once('?').unwrap_or((uri, ""));
-    let mut params: Vec<(usize, &str, &str)> = Vec::new();
+    // Group by payment index, then drop the index itself so renumbering is invisible.
+    let mut groups: BTreeMap<usize, Vec<(&str, String)>> = BTreeMap::new();
     if let Some(address) = head
         .strip_prefix("zcash:")
         .filter(|address| !address.is_empty())
     {
-        params.push((0, "address", address));
+        groups
+            .entry(0)
+            .or_default()
+            .push(("address", address.to_owned()));
     }
     for parameter in query.split('&').filter(|parameter| !parameter.is_empty()) {
         let (name, value) = parameter.split_once('=').unwrap_or((parameter, ""));
@@ -467,14 +535,22 @@ fn canonical_batch_intent(from: u8, source_pool: &str, uri: &str) -> serde_json:
             Some((base, index)) => (base, index.parse().unwrap_or(usize::MAX)),
             None => (name, 0),
         };
-        if matches!(base, "address" | "amount" | "memo") {
-            params.push((index, base, value));
+        match base {
+            "address" => groups
+                .entry(index)
+                .or_default()
+                .push(("address", value.to_owned())),
+            "amount" => groups
+                .entry(index)
+                .or_default()
+                .push(("amount", canonical_batch_amount(value))),
+            "memo" => {
+                if let Some(memo) = canonical_batch_memo(value) {
+                    groups.entry(index).or_default().push(("memo", memo));
+                }
+            }
+            _ => {}
         }
-    }
-    // Group by payment index, then drop the index itself so renumbering is invisible.
-    let mut groups: BTreeMap<usize, Vec<(&str, &str)>> = BTreeMap::new();
-    for (index, base, value) in params {
-        groups.entry(index).or_default().push((base, value));
     }
     let mut payments: Vec<String> = groups
         .into_values()

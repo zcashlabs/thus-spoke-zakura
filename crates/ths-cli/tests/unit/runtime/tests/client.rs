@@ -2494,15 +2494,52 @@ fn send_batch(runtime: &Runtime, alpha: &InstanceName, uri: &str) -> String {
 fn reordered_and_renumbered_batch_uris_resume_the_same_payment() {
     let (_dir, runtime, alpha) = payment_runtime();
     let key = send_batch(&runtime, &alpha, BATCH_URI);
-    for reordered in [SWAPPED_BATCH_URI, RENUMBERED_BATCH_URI] {
+    for equivalent in [
+        SWAPPED_BATCH_URI,
+        RENUMBERED_BATCH_URI,
+        // Equivalent ZIP-321 decimal spellings for the same zatoshi amounts.
+        "zcash:?address=uregtest1a&amount=0.10&address.1=tmB&amount.1=0.20000000",
+        "zcash:?address=uregtest1a&amount=.1&address.1=tmB&amount.1=.2",
+        // Explicit empty memo (0xf6) resolves to None on the server, same as omitting memo.
+        "zcash:?address=uregtest1a&amount=0.1&memo=9g&address.1=tmB&amount.1=0.2",
+        "zcash:?address=uregtest1a&amount=0.1&memo=9gAA&address.1=tmB&amount.1=0.2",
+    ] {
         assert_eq!(
-            send_batch(&runtime, &alpha, reordered),
+            send_batch(&runtime, &alpha, equivalent),
             key,
-            "{reordered} did not resume the payment"
+            "{equivalent} did not resume the payment"
         );
     }
     let journal = IntentJournal::open(&runtime.instance_dir(&alpha), "send").unwrap();
-    assert_eq!(journal.read().unwrap().len(), 1, "one intent, not three");
+    assert_eq!(journal.read().unwrap().len(), 1, "one intent, not seven");
+}
+
+#[test]
+fn equivalent_batch_memo_encodings_resume_the_same_payment() {
+    let (_dir, runtime, alpha) = payment_runtime();
+    // "a" (0x61) encoded without vs with trailing zero padding both decode to "a".
+    let key = send_batch(
+        &runtime,
+        &alpha,
+        "zcash:?address=uregtest1a&amount=0.1&memo=YQ&address.1=tmB&amount.1=0.2",
+    );
+    assert_eq!(
+        send_batch(
+            &runtime,
+            &alpha,
+            "zcash:?address=uregtest1a&amount=0.1&memo=YQA&address.1=tmB&amount.1=0.2",
+        ),
+        key
+    );
+    // "@" (0x40 -> "QA") must not collide with "a" or an omitted memo.
+    assert_ne!(
+        send_batch(
+            &runtime,
+            &alpha,
+            "zcash:?address=uregtest1a&amount=0.1&memo=QA&address.1=tmB&amount.1=0.2",
+        ),
+        key
+    );
 }
 
 #[test]
@@ -2573,7 +2610,10 @@ fn a_multi_recipient_uri_is_journaled_by_its_payments() {
     assert_eq!(intent["source_pool"], "ironwood");
     assert_eq!(
         intent["payments"],
-        serde_json::json!(["address=tmB&amount=0.2", "address=uregtest1a&amount=0.1"])
+        serde_json::json!([
+            "address=tmB&amount=20000000",
+            "address=uregtest1a&amount=10000000"
+        ])
     );
 }
 
