@@ -11,17 +11,14 @@ and replace the assertions.
 
 ## Run
 
-Use Node 22.23.4 or newer. Extract the `ths-runtime` archive for your platform
-from [v0.5.0](https://github.com/zcashlabs/thus-spoke-zakura/releases/tag/v0.5.0).
-The released launcher lacks `start --free-ports`, so build the launcher from
-the repository root and point it at the extracted runtime:
+Use Node 22.23.4 or newer and THS
+[v0.5.1](https://github.com/zcashlabs/thus-spoke-zakura/releases/tag/v0.5.1) or
+newer with the native runtime installed. From the repository root:
 
 ```sh
-cargo build --locked -p thus-spoke-zakura
 npm ci --prefix packages/thsjs && npm run build --prefix packages/thsjs
 npm ci --prefix packages/thsjs/examples/vitest
-THS_BINARY="$PWD/target/debug/ths" THS_RUNTIME_DIR=/path/to/ths-runtime \
-  npm test --prefix packages/thsjs/examples/vitest
+npm test --prefix packages/thsjs/examples/vitest
 ```
 
 Expected output:

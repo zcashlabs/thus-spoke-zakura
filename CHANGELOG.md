@@ -4,6 +4,37 @@ For earlier releases, see [GitHub Releases](https://github.com/zcashlabs/thus-sp
 
 ## Unreleased
 
+## v0.5.1
+
+![Thus Spoke Zakura v0.5.1 release artwork](docs/images/release-v0.5.1.png)
+
+Adds `ths start --free-ports` for parallel instances and fixes Ironwood Max
+sends, batch URI retries, and activity listing.
+
+### New
+
+- **Parallel starts:** `ths start --free-ports` picks unused loopback ports for
+  native and Docker instances, used automatically by `@zcashlabs/thsjs`.
+  [#475](https://github.com/zcashlabs/thus-spoke-zakura/pull/475)
+- **thsjs examples:** Vitest and ZcashJS wallet starter examples, plus a website
+  Examples section. [#471](https://github.com/zcashlabs/thus-spoke-zakura/pull/471)
+
+### Fixes
+
+- **Ironwood Max sends:** `quote`, `send --max`, and the Send dialog handle
+  tip-block Ironwood notes waiting on an anchor block instead of sending short.
+  [#466](https://github.com/zcashlabs/thus-spoke-zakura/pull/466)
+- **Batch URI retries:** `ths wallet send --uri` resumes pending multi-recipient
+  batches by normalized payments rather than raw URI text.
+  [#477](https://github.com/zcashlabs/thus-spoke-zakura/pull/477)
+- **Activity:** Reject zero-size pages and fix external faucet direction in the
+  dashboard. [#470](https://github.com/zcashlabs/thus-spoke-zakura/pull/470)
+
+### Credits and comparison
+
+- **Contributors:** @amiabix, @Anuoluwapo25, @megabyte0x, and @raizo07.
+- **Full changelog:** [Compare v0.5.0 with v0.5.1](https://github.com/zcashlabs/thus-spoke-zakura/compare/v0.5.0...v0.5.1).
+
 ## v0.5.0
 
 ![Thus Spoke Zakura v0.5.0 release artwork](docs/images/release-v0.5.0.png)
