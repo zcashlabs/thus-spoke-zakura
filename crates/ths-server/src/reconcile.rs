@@ -32,7 +32,7 @@ pub(crate) struct ReconciliationDeadline;
 
 const NETWORK_TIMEOUT: Duration = Duration::from_secs(30);
 const SCAN_BATCH_SIZE: u32 = 100;
-const REORG_REPAIR_POLL: Duration = Duration::from_millis(250);
+pub(crate) const REORG_REPAIR_POLL: Duration = Duration::from_millis(250);
 const ENHANCEMENT_BATCH_SIZE: usize = 100;
 
 mod transparent_history;
@@ -149,43 +149,81 @@ pub async fn sync_wallet(
         rewind_wallet(wallet, &mut client, &checkpoint, deadline).await?;
     }
     update_subtree_roots(wallet, &mut client, deadline).await?;
-    loop {
-        match sync_pass(wallet, rpc, target, &mut client, deadline).await {
-            Ok(true) => {}
-            Ok(false) => break,
-            Err(error) if repairing_reorg(&error) => {
-                check_deadline(deadline)?;
-                tokio::time::sleep(REORG_REPAIR_POLL).await;
-            }
-            Err(error) => return Err(error),
-        }
-    }
+    // A changed chain view is retried by the caller with a fresh target: `target` is fixed
+    // here, so retrying in place could never succeed once a reorg orphans it.
+    while sync_pass(wallet, rpc, target, &mut client, deadline).await? {}
     enhance_transactions(wallet, &mut client, deadline).await?;
     transparent_history::synchronize(wallet, rpc, &mut client, deadline).await?;
     check_deadline(deadline)
 }
 
-/// The compact-block server returns transient `Aborted` (lightwalletd) or reorg-recovery
-/// `Unavailable` (`ztreamer`) errors while replacing blocks removed by a rollback or reorg.
-/// The blocks become readable once repair finishes, so the scan retries instead of failing
-/// the sync. Generic transport `Unavailable` errors are not matched so unreachable endpoints
-/// still fail fast.
+/// True when a sync failed because the chain or the index moved under it: the target was
+/// replaced or rolled back, the index briefly reported a stale or orphaned tip, or the index
+/// is repairing a reorg. A fresh attempt against Zakura's current tip can succeed, so the
+/// caller retries until its deadline instead of failing the sync.
+pub(crate) fn chain_view_changed(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<crate::bootstrap::ReadinessError>(),
+            Some(
+                crate::bootstrap::ReadinessError::CheckpointChanged
+                    | crate::bootstrap::ReadinessError::RewindCheckpoint
+            )
+        )
+    }) || repairing_reorg(error)
+}
+
+/// The compact-block server returns transient `Aborted` (lightwalletd) or `Unavailable`
+/// (`ztreamer`) errors while replacing blocks removed by a rollback or reorg. The blocks
+/// become readable once repair finishes, so the sync retries instead of failing.
 fn repairing_reorg(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
         cause.downcast_ref::<tonic::Status>().is_some_and(|status| {
-            status.code() == tonic::Code::Aborted || is_indexer_reorg_unavailable(status)
+            status.code() == tonic::Code::Aborted || is_indexer_unavailable(status)
         })
     })
 }
 
-pub(crate) fn is_indexer_reorg_unavailable(status: &tonic::Status) -> bool {
-    if status.code() != tonic::Code::Unavailable {
-        return false;
-    }
-    let message = status.message().to_ascii_lowercase();
-    message.contains("reorganized")
-        || message.contains("deep reorg recovery")
-        || message.contains("canonical head source is stale")
+/// True for an `Unavailable` status the index server itself sent: `ztreamer` answers that way
+/// while it repairs a reorg, catches up to a stale head, or has not built its index yet.
+/// tonic attaches the underlying error as the `source` of a status it builds from a failed
+/// connection, while a status decoded from a server response has none. This classifies by
+/// that origin rather than by `ztreamer`'s message wording, and an unreachable endpoint
+/// still fails fast.
+pub(crate) fn is_indexer_unavailable(status: &tonic::Status) -> bool {
+    status.code() == tonic::Code::Unavailable && std::error::Error::source(status).is_none()
+}
+
+/// The compact-block server's reply to `GetLatestBlock` as a checkpoint.
+pub(crate) fn indexed_checkpoint(tip: &BlockId) -> Result<ChainCheckpoint> {
+    Ok(ChainCheckpoint {
+        height: tip.height,
+        hash: BlockHash::try_from_slice(&tip.hash)
+            .context("lightwalletd returned an invalid tip hash")?
+            .to_string(),
+    })
+}
+
+/// True when the indexed tip is canonical and at or above `target`. Right after a rollback or
+/// reorg, `ztreamer`'s indexed tip can briefly still be an orphaned block, or lag Zakura's tip
+/// until its head follower ticks. `canonical_hash` reads Zakura's hash at a height (`None` once
+/// the chain is shorter).
+pub(crate) async fn indexed_tip_covers<F, Fut>(
+    tip: &ChainCheckpoint,
+    target: &ChainCheckpoint,
+    canonical_hash: F,
+) -> Result<bool>
+where
+    F: FnOnce(u32) -> Fut,
+    Fut: Future<Output = Result<Option<String>>>,
+{
+    Ok(match tip.height.cmp(&target.height) {
+        std::cmp::Ordering::Less => false,
+        std::cmp::Ordering::Equal => tip.hash == target.hash,
+        std::cmp::Ordering::Greater => {
+            canonical_hash(u32::try_from(tip.height)?).await?.as_deref() == Some(tip.hash.as_str())
+        }
+    })
 }
 
 async fn enhance_transactions(
@@ -257,37 +295,29 @@ async fn sync_pass(
     deadline: Instant,
 ) -> Result<bool> {
     check_deadline(deadline)?;
-    let latest = within_deadline(
-        deadline,
-        "reading the lightwalletd tip",
-        client.get_latest_block(ChainSpec::default()),
-    )
-    .await?
-    .into_inner();
-    let tip = latest.height;
-    let tip_hash = BlockHash::try_from_slice(&latest.hash)
-        .context("lightwalletd returned an invalid tip hash")?
-        .to_string();
-    // Right after a rollback, ztreamer's indexed visible_tip can briefly still point to the
-    // orphaned pre-rollback height until its head follower ticks. Validate that the reported
-    // tip is canonical on Zakura before passing it to update_chain_tip.
-    if tip > target.height {
-        let tip_height = u32::try_from(tip)?;
-        if within_deadline(
+    let tip = indexed_checkpoint(
+        &within_deadline(
             deadline,
-            "validating the lightwalletd tip",
-            rpc.canonical_hash(tip_height),
+            "reading the lightwalletd tip",
+            client.get_latest_block(ChainSpec::default()),
         )
         .await?
-        .as_deref()
-            != Some(tip_hash.as_str())
-        {
-            return Err(crate::bootstrap::ReadinessError::CheckpointChanged.into());
-        }
-    } else if tip == target.height && tip_hash != target.hash {
+        .into_inner(),
+    )?;
+    // Validate the indexed tip before passing it to update_chain_tip: scanning an orphaned or
+    // lagging tip would end short of the target or on the wrong chain.
+    if !indexed_tip_covers(&tip, target, |height| {
+        within_deadline(
+            deadline,
+            "validating the lightwalletd tip",
+            rpc.canonical_hash(height),
+        )
+    })
+    .await?
+    {
         return Err(crate::bootstrap::ReadinessError::CheckpointChanged.into());
     }
-    wallet.update_chain_tip(tip).await?;
+    wallet.update_chain_tip(tip.height).await?;
 
     for query in wallet.public_transparent_queries().await? {
         refresh_transparent_outputs(wallet, client, query, deadline).await?;

@@ -196,23 +196,39 @@ fn scan_ranges_are_split_without_gaps() {
     assert_eq!(ranges, [(5, 105), (105, 205), (205, 256)]);
 }
 
-#[test]
-fn only_reorg_repair_statuses_mark_a_reorg_repair() {
+#[tokio::test]
+async fn server_sent_unavailable_marks_a_reorg_repair_but_a_dead_endpoint_does_not() {
     let aborted = within_deadline_error(tonic::Status::aborted(
         "GetBlockRange: chain discontinuity during reorg repair",
     ));
     assert!(repairing_reorg(&aborted));
+    // ztreamer's wording is not part of the contract: any Unavailable it sends is transient.
     for message in [
         "chain reorganized while streaming blocks",
         "indexer is in deep reorg recovery",
         "canonical head source is stale",
+        "compact index is empty",
+        "too many concurrent tree-state requests; retry shortly",
+        "",
     ] {
         let unavailable = within_deadline_error(tonic::Status::unavailable(message));
         assert!(repairing_reorg(&unavailable), "{message}");
     }
-    let transport_unavailable =
-        within_deadline_error(tonic::Status::unavailable("transport error"));
-    assert!(!repairing_reorg(&transport_unavailable));
+    // tonic builds this status itself from the failed connection, with the transport error as
+    // its source, so an unreachable index still fails fast.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed = format!("http://{}", listener.local_addr().unwrap());
+    drop(listener);
+    let channel = tonic::transport::Endpoint::from_shared(closed)
+        .unwrap()
+        .connect_lazy();
+    let status = CompactTxStreamerClient::new(channel)
+        .get_latest_block(ChainSpec::default())
+        .await
+        .unwrap_err();
+    assert_eq!(status.code(), tonic::Code::Unavailable);
+    assert!(!is_indexer_unavailable(&status));
+    assert!(!repairing_reorg(&within_deadline_error(status)));
     let out_of_range = within_deadline_error(tonic::Status::out_of_range(
         "GetBlock: block 5 is newer than the latest block",
     ));
@@ -220,6 +236,60 @@ fn only_reorg_repair_statuses_mark_a_reorg_repair() {
     assert!(!repairing_reorg(&anyhow::anyhow!(
         "streaming compact blocks"
     )));
+}
+
+#[test]
+fn only_a_changed_chain_view_is_retried_with_a_fresh_target() {
+    use crate::bootstrap::ReadinessError;
+    let retried = [
+        anyhow::Error::from(ReadinessError::CheckpointChanged),
+        anyhow::Error::from(ReadinessError::CheckpointChanged)
+            .context("Zakura replaced block a at height 4 with b before lightwalletd indexed it"),
+        anyhow::Error::from(ReadinessError::RewindCheckpoint),
+        within_deadline_error(tonic::Status::unavailable("compact index is empty")),
+        within_deadline_error(tonic::Status::aborted("reorg repair")),
+    ];
+    for error in retried {
+        assert!(chain_view_changed(&error), "{error:#}");
+    }
+    let final_errors = [
+        anyhow::Error::from(ReadinessError::BelowBirthday),
+        anyhow::Error::from(ReadinessError::FundingPending),
+        anyhow::Error::from(ReconciliationDeadline),
+        anyhow::anyhow!("mined height is no longer canonical"),
+        within_deadline_error(tonic::Status::out_of_range("GetBlock")),
+    ];
+    for error in final_errors {
+        assert!(!chain_view_changed(&error), "{error:#}");
+    }
+}
+
+#[tokio::test]
+async fn an_indexed_tip_covers_the_target_only_on_zakuras_chain() {
+    let checkpoint = |height, tag: u8| ChainCheckpoint {
+        height,
+        hash: BlockHash([tag; 32]).to_string(),
+    };
+    let target = checkpoint(4, 4);
+    let covers = |tip: ChainCheckpoint, canonical: Option<u8>| {
+        let target = target.clone();
+        async move {
+            indexed_tip_covers(&tip, &target, |height| async move {
+                assert_eq!(height, 5);
+                Ok(canonical.map(|tag| BlockHash([tag; 32]).to_string()))
+            })
+            .await
+            .unwrap()
+        }
+    };
+    // the target itself, or a canonical tip above it.
+    assert!(covers(checkpoint(4, 4), None).await);
+    assert!(covers(checkpoint(5, 5), Some(5)).await);
+    // a replaced target, a lagging tip, an orphaned tip, and a tip Zakura rolled back.
+    assert!(!covers(checkpoint(4, 0xb4), None).await);
+    assert!(!covers(checkpoint(3, 3), None).await);
+    assert!(!covers(checkpoint(5, 0x55), Some(5)).await);
+    assert!(!covers(checkpoint(5, 5), None).await);
 }
 
 /// The error `within_deadline` returns for a lightwalletd status: the status wrapped in the

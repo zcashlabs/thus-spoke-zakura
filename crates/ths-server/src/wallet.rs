@@ -448,12 +448,7 @@ impl RealWallet {
                 .get_latest_block(ChainSpec::default())
                 .await?
                 .into_inner();
-            let hash = BlockHash::try_from_slice(&tip.hash)
-                .context("lightwalletd returned an invalid tip hash")?;
-            Ok::<_, anyhow::Error>(ChainCheckpoint {
-                height: tip.height,
-                hash: hash.to_string(),
-            })
+            crate::reconcile::indexed_checkpoint(&tip)
         };
         tokio::time::timeout(Duration::from_secs(5), query)
             .await
@@ -466,7 +461,9 @@ impl RealWallet {
     /// indexed tip and falls back to Zakura on `GetBlock`, so checking both ensures the indexer
     /// has caught up before scanning. `canonical_hash` reads Zakura's hash at a height (`None`
     /// once the chain is shorter), so the wait ends as soon as a reorg replaces `target` or a
-    /// rollback removes it instead of waiting for a block that will never be indexed.
+    /// rollback removes it instead of waiting for a block that will never be indexed. That
+    /// ending is a [`ReadinessError::CheckpointChanged`](crate::bootstrap::ReadinessError), so
+    /// the caller can retry against Zakura's new tip.
     pub async fn wait_for_block<F, Fut>(
         &self,
         target: &ChainCheckpoint,
@@ -478,65 +475,79 @@ impl RealWallet {
         Fut: std::future::Future<Output = Result<Option<String>>>,
     {
         let height = u32::try_from(target.height)?;
-        let mut served = None;
+        // Why the last poll did not match, reported if the wait times out.
+        let mut pending = "the index was not polled".to_owned();
         let wait = async {
             let mut client = CompactTxStreamerClient::connect(self.lightwalletd.clone()).await?;
             loop {
-                let latest = match client.get_latest_block(ChainSpec::default()).await {
+                let reason = match client.get_latest_block(ChainSpec::default()).await {
                     Ok(tip) => {
-                        let tip = tip.into_inner();
-                        let hash = BlockHash::try_from_slice(&tip.hash)
-                            .context("lightwalletd returned an invalid tip hash")?
-                            .to_string();
-                        Some((tip.height, hash))
+                        let tip = crate::reconcile::indexed_checkpoint(&tip.into_inner())?;
+                        if tip.height < target.height {
+                            format!("indexed tip is height {}, behind the target", tip.height)
+                        } else if !crate::reconcile::indexed_tip_covers(
+                            &tip,
+                            target,
+                            &canonical_hash,
+                        )
+                        .await?
+                        {
+                            format!(
+                                "indexed tip {} ({}) is not on Zakura's chain",
+                                tip.height, tip.hash
+                            )
+                        } else {
+                            let request = BlockId {
+                                height: target.height,
+                                hash: Vec::new(),
+                            };
+                            match client.get_block(request).await {
+                                Ok(block) => {
+                                    let served =
+                                        BlockHash::try_from_slice(&block.into_inner().hash)
+                                            .context("lightwalletd returned an invalid block hash")?
+                                            .to_string();
+                                    if served == target.hash {
+                                        return Ok::<_, anyhow::Error>(());
+                                    }
+                                    format!("block served at that height: {served}")
+                                }
+                                Err(status) if is_transient_indexer_status(&status) => format!(
+                                    "the index was temporarily unavailable: {}",
+                                    status.message()
+                                ),
+                                Err(status) => return Err(status.into()),
+                            }
+                        }
                     }
-                    Err(status) if is_transient_indexer_status(&status) => None,
+                    Err(status) if is_transient_indexer_status(&status) => format!(
+                        "the index was temporarily unavailable: {}",
+                        status.message()
+                    ),
                     Err(status) => return Err(status.into()),
                 };
-                let tip_covers_target = match &latest {
-                    Some((tip_height, tip_hash)) if *tip_height == target.height => {
-                        tip_hash == &target.hash
-                    }
-                    Some((tip_height, tip_hash)) if *tip_height > target.height => {
-                        canonical_hash(u32::try_from(*tip_height)?)
-                            .await?
-                            .as_deref()
-                            == Some(tip_hash.as_str())
-                    }
-                    _ => false,
-                };
-                let request = BlockId {
-                    height: target.height,
-                    hash: Vec::new(),
-                };
-                let indexed = if tip_covers_target {
-                    match client.get_block(request).await {
-                        Ok(block) => Some(
-                            BlockHash::try_from_slice(&block.into_inner().hash)
-                                .context("lightwalletd returned an invalid block hash")?
-                                .to_string(),
-                        ),
-                        Err(status) if is_transient_indexer_status(&status) => None,
-                        Err(status) => return Err(status.into()),
-                    }
-                } else {
-                    None
-                };
-                if indexed.as_deref() == Some(target.hash.as_str()) {
-                    return Ok::<_, anyhow::Error>(());
-                }
                 match canonical_hash(height).await? {
                     Some(canonical) if canonical == target.hash => {}
-                    Some(canonical) => anyhow::bail!(
-                        "Zakura replaced block {} at height {height} with {canonical} before lightwalletd indexed it",
-                        target.hash
-                    ),
-                    None => anyhow::bail!(
-                        "Zakura rolled back below height {height} before lightwalletd indexed block {}",
-                        target.hash
-                    ),
+                    Some(canonical) => {
+                        return Err(anyhow::Error::from(
+                            crate::bootstrap::ReadinessError::CheckpointChanged,
+                        )
+                        .context(format!(
+                            "Zakura replaced block {} at height {height} with {canonical} before lightwalletd indexed it",
+                            target.hash
+                        )));
+                    }
+                    None => {
+                        return Err(anyhow::Error::from(
+                            crate::bootstrap::ReadinessError::CheckpointChanged,
+                        )
+                        .context(format!(
+                            "Zakura rolled back below height {height} before lightwalletd indexed block {}",
+                            target.hash
+                        )));
+                    }
                 }
-                served = indexed;
+                pending = reason;
                 tokio::time::sleep(Duration::from_millis(250)).await;
             }
         };
@@ -544,9 +555,8 @@ impl RealWallet {
             Ok(result) => return result,
             Err(error) => error,
         };
-        let served = served.unwrap_or_else(|| "none".into());
         Err(error).with_context(|| format!(
-            "lightwalletd did not index Zakura block {} at height {height} within {} seconds (block served at that height: {served})",
+            "lightwalletd did not index Zakura block {} at height {height} within {} seconds ({pending})",
             target.hash,
             timeout.as_secs()
         ))
@@ -668,7 +678,7 @@ fn is_transient_indexer_status(status: &tonic::Status) -> bool {
     matches!(
         status.code(),
         tonic::Code::OutOfRange | tonic::Code::Aborted
-    ) || crate::reconcile::is_indexer_reorg_unavailable(status)
+    ) || crate::reconcile::is_indexer_unavailable(status)
 }
 
 const TREASURY_SHIELDING_JOURNAL_ID: &str = "private-treasury-shielding-v1";

@@ -528,7 +528,8 @@ wallet snapshot restore: unexpired local transactions can still reserve inputs.
 The server owns admitted work after client disconnection. An error or lost
 response can follow a partial chain change; inspect the current tip before
 retrying. Neither invalidation nor replacement mining is automatically retried.
-Transient lightwalletd read failures during reorg repair are retried within the
+Transient lightwalletd read failures during reorg repair, and an index tip that
+briefly lags Zakura or still reports a removed block, are retried within the
 wallet synchronization deadline, without repeating the chain mutation.
 
 ---

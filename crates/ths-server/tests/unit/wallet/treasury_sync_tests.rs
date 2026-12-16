@@ -250,6 +250,11 @@ async fn block_wait_stops_when_zakura_replaces_the_block() {
     .unwrap_err();
 
     assert!(error.to_string().contains("replaced block"), "{error:#}");
+    // the caller retries a changed checkpoint against Zakura's new tip.
+    assert!(matches!(
+        error.downcast_ref::<crate::bootstrap::ReadinessError>(),
+        Some(crate::bootstrap::ReadinessError::CheckpointChanged)
+    ));
     assert_eq!(requests.load(Ordering::SeqCst), 1);
 }
 
@@ -274,5 +279,38 @@ async fn block_wait_stops_when_zakura_rolls_back_below_the_height() {
     .unwrap_err();
 
     assert!(error.to_string().contains("rolled back below"), "{error:#}");
+    assert!(matches!(
+        error.downcast_ref::<crate::bootstrap::ReadinessError>(),
+        Some(crate::bootstrap::ReadinessError::CheckpointChanged)
+    ));
     assert_eq!(requests.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn block_wait_timeout_says_the_index_is_behind() {
+    // The index tip stays at height 1 while Zakura has the target at height 2. The timeout
+    // used to report "block served at that height: none", which hid that the index lagged.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (wallet, _dir, _requests) = lightwalletd_blocks(listener, vec![Some([1; 32])]);
+    let target = ChainCheckpoint {
+        height: 2,
+        hash: BlockHash([2; 32]).to_string(),
+    };
+
+    let error = wallet
+        .wait_for_block(&target, Duration::from_millis(600), |_| async {
+            Ok(Some(BlockHash([2; 32]).to_string()))
+        })
+        .await
+        .unwrap_err();
+
+    assert!(
+        format!("{error:#}").contains("(indexed tip is height 1, behind the target)"),
+        "{error:#}"
+    );
+    assert!(
+        error
+            .downcast_ref::<tokio::time::error::Elapsed>()
+            .is_some()
+    );
 }

@@ -31,40 +31,26 @@ impl AppState {
         }
         notify(self, "sync");
 
-        let result = async {
-            if let Some(height) = target_height {
-                let hash = crate::reconcile::within_deadline(
-                    deadline,
-                    "reading the mined block hash",
-                    self.0.rpc.block_hash(u32::try_from(height)?),
-                )
-                .await?;
-                self.0
-                    .wallet
-                    .wait_for_block(
-                        &ChainCheckpoint { height, hash },
-                        deadline.saturating_duration_since(Instant::now()),
-                        |height| self.0.rpc.canonical_hash(height),
-                    )
-                    .await?;
+        // Each attempt reads a fresh target, so a sync that met a reorg, a rollback, or an index
+        // that briefly lagged or reported an orphaned tip converges on Zakura's current chain.
+        // Nothing here mines, broadcasts, or writes a payment journal, so retrying repeats no
+        // chain mutation.
+        let result = loop {
+            let Err(error) = self.synchronize_attempt(target_height, deadline).await else {
+                break Ok(());
+            };
+            // Return the real cause rather than a bare deadline error once no retry fits.
+            if !crate::reconcile::chain_view_changed(&error)
+                || Instant::now() + crate::reconcile::REORG_REPAIR_POLL >= deadline
+            {
+                break Err(error);
             }
-            let target = crate::reconcile::within_deadline(
-                deadline,
-                "reading the reconciliation target",
-                self.0.rpc.checkpoint(),
-            )
-            .await?;
-            if let Some(height) = target_height {
-                anyhow::ensure!(
-                    target.height >= height,
-                    "mined height is no longer canonical"
-                );
-            }
-            crate::reconcile::sync_wallet(&self.0.wallet, &self.0.rpc, &target, deadline).await?;
-            self.refresh_wallet_snapshot_until(&target, Some(deadline))
-                .await
-        }
-        .await;
+            tracing::debug!(
+                error = %format_args!("{error:#}"),
+                "retrying wallet synchronization after the chain view changed"
+            );
+            tokio::time::sleep(crate::reconcile::REORG_REPAIR_POLL).await;
+        };
 
         if let Err(error) = &result {
             let mut snapshot = self.0.wallet_snapshot.write().await;
@@ -73,6 +59,42 @@ impl AppState {
             notify(self, "sync");
         }
         result
+    }
+
+    /// One sync against Zakura's current tip: wait until the index serves it, scan to it, and
+    /// publish the snapshot. `target_height`, the height a caller just mined or observed, must
+    /// still be on the chain; its loss is final rather than retried, so a rolled-back mined
+    /// height releases the wallet lock promptly.
+    async fn synchronize_attempt(
+        &self,
+        target_height: Option<u64>,
+        deadline: Instant,
+    ) -> anyhow::Result<()> {
+        let target = crate::reconcile::within_deadline(
+            deadline,
+            "reading the reconciliation target",
+            self.0.rpc.checkpoint(),
+        )
+        .await?;
+        if let Some(height) = target_height {
+            anyhow::ensure!(
+                target.height >= height,
+                "mined height is no longer canonical"
+            );
+        }
+        // Zakura's tip can be ahead of the index right after mining or a chain change, and a
+        // scan that starts then would end short of the target.
+        self.0
+            .wallet
+            .wait_for_block(
+                &target,
+                deadline.saturating_duration_since(Instant::now()),
+                |height| self.0.rpc.canonical_hash(height),
+            )
+            .await?;
+        crate::reconcile::sync_wallet(&self.0.wallet, &self.0.rpc, &target, deadline).await?;
+        self.refresh_wallet_snapshot_until(&target, Some(deadline))
+            .await
     }
 
     pub(crate) async fn synchronize_latest(&self) -> anyhow::Result<()> {
