@@ -468,6 +468,86 @@ fn listing_checks_container_ownership_and_reports_paused_stacks() {
 }
 
 #[test]
+fn a_legacy_lightwalletd_container_counts_towards_the_state() {
+    // An instance an earlier release started has its own lightwalletd container. If it died,
+    // the instance is not running, even though app and zakura are.
+    let statuses = |lightwalletd: Option<(Option<&str>, &str)>| {
+        let mut containers = vec![
+            ("app", Some("alpha"), "running"),
+            ("zakura", Some("alpha"), "running"),
+            ("init", Some("alpha"), "exited"),
+        ];
+        if let Some((owner, status)) = lightwalletd {
+            containers.push(("lightwalletd", owner, status));
+        }
+        let containers = service_statuses(&docker_holding(&containers), &name("alpha")).unwrap();
+        let rows: Vec<_> = containers
+            .iter()
+            .map(|c| (c.service, c.state.clone()))
+            .collect();
+        (environment_state(&containers), rows)
+    };
+
+    let (state, rows) = statuses(Some((Some("alpha"), "exited")));
+    assert_eq!(state, "degraded");
+    assert_eq!(
+        rows,
+        [
+            ("app", "running".to_owned()),
+            ("zakura", "running".to_owned()),
+            ("lightwalletd", "exited".to_owned()),
+            ("init", "exited".to_owned()),
+        ]
+    );
+    assert_eq!(statuses(Some((Some("alpha"), "running"))).0, "running");
+    assert_eq!(statuses(Some((Some("other"), "running"))).0, "conflict");
+    // a current instance keeps its three rows.
+    let (state, rows) = statuses(None);
+    assert_eq!(state, "running");
+    assert_eq!(
+        rows.iter().map(|(service, _)| *service).collect::<Vec<_>>(),
+        SERVICES
+    );
+}
+
+#[test]
+fn logs_show_a_legacy_lightwalletd_container_when_it_exists() {
+    let alpha = name("alpha");
+    let current = docker_holding(&[("zakura", Some("alpha"), "running")]);
+    assert_eq!(
+        log_service(&current, &alpha, "lightwalletd").unwrap(),
+        "zakura"
+    );
+    assert_eq!(log_service(&current, &alpha, "app").unwrap(), "app");
+    let legacy = docker_holding(&[
+        ("zakura", Some("alpha"), "running"),
+        ("lightwalletd", Some("alpha"), "exited"),
+    ]);
+    assert_eq!(
+        log_service(&legacy, &alpha, "lightwalletd").unwrap(),
+        "lightwalletd"
+    );
+    let foreign = docker_holding(&[("lightwalletd", Some("other"), "running")]);
+    assert!(log_service(&foreign, &alpha, "lightwalletd").is_err());
+}
+
+#[test]
+fn native_logs_show_a_legacy_lightwalletd_log_when_it_exists() {
+    let dir = tempfile::tempdir().unwrap();
+    let logs = dir.path();
+    assert_eq!(
+        native::native_log_path(logs, "lightwalletd"),
+        logs.join("zakura.log")
+    );
+    assert_eq!(native::native_log_path(logs, "app"), logs.join("app.log"));
+    fs::write(logs.join("lightwalletd.log"), "").unwrap();
+    assert_eq!(
+        native::native_log_path(logs, "lightwalletd"),
+        logs.join("lightwalletd.log")
+    );
+}
+
+#[test]
 fn docker_timestamps_parse_to_unix_seconds() {
     assert_eq!(parse_docker_time("1970-01-01T00:00:00Z"), Some(0));
     assert_eq!(

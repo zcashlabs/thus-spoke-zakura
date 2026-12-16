@@ -654,18 +654,13 @@ pub(super) fn start_container(
     Ok(())
 }
 
-pub(super) fn inspect_endpoints(prefix: &str) -> Result<Endpoints> {
-    inspect_endpoints_with(
-        &DockerCli,
-        &format!("{prefix}-app"),
-        &format!("{prefix}-zakura"),
-    )
-}
-
+/// `lightwalletd` is the container that publishes the lightwalletd port: the zakura container,
+/// or the separate lightwalletd container of an instance from an earlier release.
 pub(super) fn inspect_endpoints_with(
     docker: &impl DockerResourceCommands,
     app: &str,
     zakura: &str,
+    lightwalletd: &str,
 ) -> Result<Endpoints> {
     Ok(Endpoints {
         dashboard: format!(
@@ -678,7 +673,7 @@ pub(super) fn inspect_endpoints_with(
         ),
         lightwalletd: format!(
             "http://127.0.0.1:{}",
-            published_port_with(docker, zakura, "9067/tcp")?
+            published_port_with(docker, lightwalletd, "9067/tcp")?
         ),
         p2p: format!(
             "127.0.0.1:{}",

@@ -88,11 +88,12 @@ installation is enough. To prepare only Docker, install with
 template from which Docker starts a container; changing source files does not
 alter an image that already exists.
 
-![Five startup stages left to right: ths start, checking Docker and images, claiming the fixed loopback ports, starting Zakura then lightwalletd then the app, and funded readiness. HTTP serves local saved status during startup. Interruption or failure triggers bounded, instance-scoped cleanup; incomplete deletion retains lifecycle-recovery.json.](images/instance-lifecycle.svg)
+![Five startup stages left to right: ths start, checking Docker and images, claiming the fixed loopback ports, starting embedded Zakura plus ztreamer then the app, and funded readiness. HTTP serves local saved status during startup. Interruption or failure triggers bounded, instance-scoped cleanup; incomplete deletion retains lifecycle-recovery.json.](images/instance-lifecycle.svg)
 
 1. `ths start --docker` checks Docker and the required images.
-2. It removes leftovers for the selected instance name, then creates its
-   network, volumes, and containers. Other names are untouched.
+2. It removes leftovers for the selected instance name, including the separate
+   lightwalletd container of an instance from an earlier release, then creates
+   its network, volumes, and containers. Other names are untouched.
 3. An init container creates the seed, account records, wallet database, and
    Zakura Regtest configuration. Embedded Zakura + `ztreamer` starts, then the
    app.

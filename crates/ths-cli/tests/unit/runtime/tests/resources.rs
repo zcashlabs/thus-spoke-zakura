@@ -14,13 +14,22 @@ fn endpoint_inspection_uses_each_containers_actual_published_ports() {
             published.into(),
         );
     }
-    let endpoints = inspect_endpoints_with(&docker, "app-id", "zakura-id").unwrap();
+    let endpoints = inspect_endpoints_with(&docker, "app-id", "zakura-id", "zakura-id").unwrap();
     assert_eq!(endpoints.dashboard, "http://127.0.0.1:41001");
     assert_eq!(endpoints.rpc, "http://127.0.0.1:41002");
     assert_eq!(endpoints.p2p, "127.0.0.1:41003");
     assert_eq!(endpoints.lightwalletd, "http://127.0.0.1:41004");
+    // an instance from an earlier release publishes lightwalletd from its own container.
+    docker.extra_output.insert(
+        "inspect --format {{(index (index .NetworkSettings.Ports \"9067/tcp\") 0).HostPort}} lightwalletd-id".into(),
+        "41005".into(),
+    );
+    let endpoints =
+        inspect_endpoints_with(&docker, "app-id", "zakura-id", "lightwalletd-id").unwrap();
+    assert_eq!(endpoints.lightwalletd, "http://127.0.0.1:41005");
+    assert_eq!(endpoints.rpc, "http://127.0.0.1:41002");
     docker.extra_output.clear();
-    assert!(inspect_endpoints_with(&docker, "app-id", "zakura-id").is_err());
+    assert!(inspect_endpoints_with(&docker, "app-id", "zakura-id", "zakura-id").is_err());
 }
 
 #[test]

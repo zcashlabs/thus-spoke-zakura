@@ -244,8 +244,10 @@ ths pull
 Shows the named environment's service state and endpoints. Like `ths list`, it
 checks the app and Zakura (`ztreamer`) containers and reports `running`,
 `paused`, `degraded`, `stopped`, `conflict`, or `unknown`; the one-shot `init`
-container does not decide the overall state. It exits nonzero unless the state
-is `running`. It is not `/health` or a wallet-settlement check; use `ths wait`
+container does not decide the overall state. An instance started by an
+earlier release also lists its separate `lightwalletd` container, which counts
+towards the state, so a stopped one makes the instance `degraded`. It exits
+nonzero unless the state is `running`. It is not `/health` or a wallet-settlement check; use `ths wait`
 when a script needs the node, index, and wallet settled at one tip. JSON keeps
 the existing `name`, `running`, and `endpoints` fields and adds `state` and
 `containers`.
@@ -314,7 +316,8 @@ ths rpc --yes stop
 
 Prints or streams logs for a service in the named environment. Defaults to the
 `app` (dashboard/server) service; `lightwalletd` aliases the embedded `zakura`
-(`ztreamer`) service. Without `--tail` or `--head`, it prints
+(`ztreamer`) service, except on an instance started by an earlier release,
+where it shows that instance's own `lightwalletd` container or log. Without `--tail` or `--head`, it prints
 all available Docker logs. Counts must be positive. `--head` conflicts with
 `--tail` and `--follow`; `--tail` can be combined with `--follow`. Output remains
 log text even with the global `--json` flag. App lines are plain text, without

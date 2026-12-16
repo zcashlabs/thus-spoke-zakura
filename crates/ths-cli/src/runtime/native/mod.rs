@@ -419,14 +419,10 @@ impl Runtime {
         tail: Option<u64>,
         head: Option<u64>,
     ) -> Result<()> {
-        let log_service = match service.unwrap_or("app") {
-            "lightwalletd" => "zakura",
-            other => other,
-        };
-        let path = self
-            .instance_dir(name)
-            .join("logs")
-            .join(format!("{log_service}.log"));
+        let path = native_log_path(
+            &self.instance_dir(name).join("logs"),
+            service.unwrap_or("app"),
+        );
         let shutdown = Shutdown::install()?;
         let mut reader = BufReader::new(File::open(path)?);
         let mut text = String::new();
@@ -448,6 +444,17 @@ impl Runtime {
             thread::sleep(Duration::from_millis(100));
         }
         Ok(())
+    }
+}
+
+/// The log file `ths logs <service>` shows. lightwalletd's API is served by the zakura process,
+/// except in an instance from an earlier release, which ran lightwalletd with its own log.
+pub(super) fn native_log_path(logs: &Path, service: &str) -> PathBuf {
+    let legacy = logs.join("lightwalletd.log");
+    match service {
+        "lightwalletd" if legacy.exists() => legacy,
+        "lightwalletd" => logs.join("zakura.log"),
+        other => logs.join(format!("{other}.log")),
     }
 }
 

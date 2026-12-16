@@ -606,6 +606,7 @@ impl StartHost for DockerHost {
                 &docker.scoped(app_start, context.policy.startup_docker),
                 &app_container.id,
                 &zakura_id,
+                &zakura_id,
             )?
         } else {
             endpoints_for(&ports)

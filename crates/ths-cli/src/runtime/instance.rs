@@ -150,10 +150,7 @@ fn inspect_unrecorded_instance(
     name: &InstanceName,
     docker: &impl DockerResourceCommands,
 ) -> Result<Instance> {
-    let containers = SERVICES
-        .into_iter()
-        .map(|service| container_status(docker, name, service))
-        .collect::<Result<Vec<_>>>()?;
+    let containers = service_statuses(docker, name)?;
     let has_owned_service = containers
         .iter()
         .any(|container| !matches!(container.state.as_str(), "missing" | "foreign"));
@@ -164,7 +161,21 @@ fn inspect_unrecorded_instance(
         name: name.to_string(),
         backend: Backend::Docker,
         version: 1,
-        endpoints: inspect_endpoints(&prefix(name))?,
+        endpoints: {
+            let prefix = prefix(name);
+            // an earlier release served the lightwalletd port from its own container.
+            let lightwalletd = if containers.iter().any(|c| c.service == LEGACY_LIGHTWALLETD) {
+                format!("{prefix}-{LEGACY_LIGHTWALLETD}")
+            } else {
+                format!("{prefix}-zakura")
+            };
+            inspect_endpoints_with(
+                docker,
+                &format!("{prefix}-app"),
+                &format!("{prefix}-zakura"),
+                &lightwalletd,
+            )?
+        },
         created_at: None,
         session: None,
     })
@@ -855,15 +866,39 @@ impl<'a> From<&'a EnvironmentStatus> for StatusOutput<'a> {
 
 pub(super) const SERVICES: [&str; 3] = ["app", "zakura", "init"];
 
+/// The separate lightwalletd container of an instance started by a release before ztreamer
+/// served lightwalletd's API from the zakura container. Such an instance can still be running
+/// when the launcher is upgraded, or be left behind by a launcher that died.
+pub(super) const LEGACY_LIGHTWALLETD: &str = "lightwalletd";
+
+/// The status of each of an instance's containers. A legacy lightwalletd container is listed
+/// before `init`, and only while it exists, so it counts towards the instance's state without
+/// changing the rows of a current instance.
+pub(super) fn service_statuses(
+    docker: &impl DockerResourceCommands,
+    name: &InstanceName,
+) -> Result<Vec<ContainerStatus>> {
+    let mut containers = SERVICES
+        .into_iter()
+        .map(|service| container_status(docker, name, service))
+        .collect::<Result<Vec<_>>>()?;
+    let legacy = container_status(docker, name, LEGACY_LIGHTWALLETD)?;
+    if legacy.state != "missing" {
+        let init = containers
+            .iter()
+            .position(|c| c.service == "init")
+            .unwrap_or(containers.len());
+        containers.insert(init, legacy);
+    }
+    Ok(containers)
+}
+
 fn inspect_environment(
     instance: Instance,
     docker: &impl DockerResourceCommands,
 ) -> Result<EnvironmentStatus> {
     let name = instance.name.parse()?;
-    let containers = SERVICES
-        .into_iter()
-        .map(|service| container_status(docker, &name, service))
-        .collect::<Result<Vec<_>>>();
+    let containers = service_statuses(docker, &name);
     Ok(environment_status(instance, containers))
 }
 

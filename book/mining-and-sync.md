@@ -119,7 +119,7 @@ curl -fsS "$DASHBOARD_URL/api/v1/status"
 curl -fsS "$DASHBOARD_URL/api/v1/accounts"
 ```
 
-`ths status` reports the combined app, Zakura, and lightwalletd container state
+`ths status` reports the combined app and Zakura (`ztreamer`) container state
 and endpoints, not chain height or settlement. Use `ths wait` when a script
 needs the node, index, and wallet settled at one tip. In
 `GET /api/v1/status`, `node.blocks` is the node height and
