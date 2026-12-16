@@ -623,3 +623,30 @@ fn reporter_is_available_before_setup_and_emits_only_allowlisted_fields() {
             .contains("UNIQUE_TEST_SECRET_MARKER_MUST_NOT_ESCAPE")
     );
 }
+
+#[test]
+fn the_ztreamer_image_matches_the_launcher_and_ci_pins() {
+    // This fixture cannot import the launcher's constant, so check that the pins agree.
+    for (file, text) in [
+        (
+            "crates/ths-cli/src/runtime/images.rs",
+            include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../ths-cli/src/runtime/images.rs"
+            )),
+        ),
+        (
+            ".github/workflows/ci.yml",
+            include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../.github/workflows/ci.yml"
+            )),
+        ),
+    ] {
+        assert!(
+            text.contains(super::ZTREAMER_IMAGE),
+            "{file} does not pin {}",
+            super::ZTREAMER_IMAGE
+        );
+    }
+}

@@ -117,7 +117,7 @@ fn uncertain_service_creates_record_every_mounted_dependency() {
     impl DockerResourceCommands for LostCreateReply<'_> {
         fn output(&self, args: &[&str]) -> Result<String> {
             if args.first().copied() == Some("create") {
-                if args.contains(&ZAKURA_IMAGE) {
+                if args.contains(&ZTREAMER_IMAGE) {
                     for pair in [
                         ["-v", "ths-alpha-chain:/data"],
                         ["-e", "ZAKURA_STATE__CACHE_DIR=/data"],
@@ -361,7 +361,7 @@ impl DockerResourceCommands for CreateAppDocker<'_> {
                 "ths-alpha-app",
                 "--label",
                 "com.zakura.ths.instance=alpha",
-                ZAKURA_IMAGE,
+                ZTREAMER_IMAGE,
             ]
         {
             self.docker.record(args);
@@ -426,7 +426,7 @@ fn create_test_app(
             "ths-alpha-app",
             "--label",
             "com.zakura.ths.instance=alpha",
-            ZAKURA_IMAGE,
+            ZTREAMER_IMAGE,
         ],
     )
 }

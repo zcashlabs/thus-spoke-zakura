@@ -172,7 +172,7 @@ impl Runtime {
                 .arg(state.join("lightwalletd/index"))
                 .args([
                     "--index-map-size",
-                    "1073741824",
+                    ZTREAMER_INDEX_MAP_SIZE,
                     "--grpc-listen",
                     &format!("127.0.0.1:{}", ports[2]),
                     "--metrics-listen",

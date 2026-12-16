@@ -1,7 +1,12 @@
 use super::*;
 
 pub(super) const APP_IMAGE_REPOSITORY: &str = "ghcr.io/zcashlabs/thus-spoke-zakura-app";
-pub(super) const ZAKURA_IMAGE: &str = "ghcr.io/zcashlabs/ztreamer:sha-1213606@sha256:ad249e695d765d0253d79fc3141435b2021fe1b50d6423d3a6bd4616e8d63c0e";
+/// Zakura with ztreamer's embedded lightwalletd-compatible gRPC server. Its tag names the
+/// ztreamer commit that `native/runtime.json` pins for the native runtime.
+pub(super) const ZTREAMER_IMAGE: &str = "ghcr.io/zcashlabs/ztreamer:sha-1213606@sha256:ad249e695d765d0253d79fc3141435b2021fe1b50d6423d3a6bd4616e8d63c0e";
+/// The `--index-map-size` of ztreamer's index, in bytes (1 GiB), for both the Docker and the
+/// native runtime.
+pub(super) const ZTREAMER_INDEX_MAP_SIZE: &str = "1073741824";
 pub(super) fn app_image() -> String {
     format!("{APP_IMAGE_REPOSITORY}:{}", env!("CARGO_PKG_VERSION"))
 }
@@ -10,14 +15,14 @@ impl Runtime {
     pub fn build(&self, dev: bool) -> Result<()> {
         self.doctor(false)?;
         build_project_images(dev)?;
-        ensure_image(ZAKURA_IMAGE)?;
+        ensure_image(ZTREAMER_IMAGE)?;
         println!("Runtime images are ready.");
         Ok(())
     }
 
     pub fn pull(&self) -> Result<()> {
         self.doctor(false)?;
-        for image in [app_image(), ZAKURA_IMAGE.to_owned()] {
+        for image in [app_image(), ZTREAMER_IMAGE.to_owned()] {
             println!("Pulling {image}…");
             docker(["pull", &image])?;
         }
@@ -39,7 +44,7 @@ pub(super) fn pull_missing_images(docker: &LifecycleDocker<'_>) -> Result<()> {
         return Ok(());
     }
     let pull = docker.scoped(Deadline::after(IMAGE_PULL_CAP), IMAGE_PULL_CAP);
-    for image in [app_image(), ZAKURA_IMAGE.to_owned()] {
+    for image in [app_image(), ZTREAMER_IMAGE.to_owned()] {
         // Any other inspection failure is left to `startup_require_image`'s diagnosis.
         if docker
             .execute(
