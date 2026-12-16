@@ -365,7 +365,7 @@ impl StartHost for DockerHost {
             context.policy.readiness_docker,
             Cancellation::Ignore,
         );
-        ["app", "zakura", "lightwalletd"]
+        ["app", "zakura"]
             .map(|service| {
                 let container = format!("{}-{service}", prefix(name));
                 let logs = readiness::diagnostic_logs(&docker, &container)
