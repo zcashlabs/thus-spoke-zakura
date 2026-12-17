@@ -17,27 +17,28 @@ async fn a_scan_behind_the_tip_publishes_only_while_it_is_canonical() {
         hash: hash.into(),
     };
     let (target, tip) = (checkpoint(10, "a"), checkpoint(12, "c"));
-    let publishable = |scanned: Option<ChainCheckpoint>, canonical: &'static str| {
+    let publishable = |scanned: Option<ChainCheckpoint>, canonical: Option<&'static str>| {
         let (target, tip) = (target.clone(), tip.clone());
         async move {
             scan_is_publishable(scanned.as_ref(), &target, &tip, |_| async move {
-                Ok(canonical.to_owned())
+                Ok(canonical.map(str::to_owned))
             })
             .await
             .unwrap()
         }
     };
-    assert!(publishable(Some(checkpoint(12, "c")), "c").await);
+    assert!(publishable(Some(checkpoint(12, "c")), Some("c")).await);
     // mined past after reaching the target.
-    assert!(publishable(Some(checkpoint(10, "a")), "a").await);
-    assert!(publishable(Some(checkpoint(11, "b")), "b").await);
-    // reorganized.
-    assert!(!publishable(Some(checkpoint(10, "a")), "x").await);
+    assert!(publishable(Some(checkpoint(10, "a")), Some("a")).await);
+    assert!(publishable(Some(checkpoint(11, "b")), Some("b")).await);
+    // reorganized or rolled back below the scanned height.
+    assert!(!publishable(Some(checkpoint(10, "a")), Some("x")).await);
+    assert!(!publishable(Some(checkpoint(10, "a")), None).await);
     // short of the target.
-    assert!(!publishable(Some(checkpoint(9, "z")), "z").await);
-    assert!(!publishable(Some(checkpoint(12, "z")), "c").await);
-    assert!(!publishable(Some(checkpoint(13, "d")), "c").await);
-    assert!(!publishable(None, "c").await);
+    assert!(!publishable(Some(checkpoint(9, "z")), Some("z")).await);
+    assert!(!publishable(Some(checkpoint(12, "z")), Some("c")).await);
+    assert!(!publishable(Some(checkpoint(13, "d")), Some("c")).await);
+    assert!(!publishable(None, Some("c")).await);
     // the tip dropped below the target.
     assert!(
         !scan_is_publishable(
@@ -298,6 +299,14 @@ struct FakeChain {
     /// Replaces the node and the index with this chain on the first `GetSubtreeRoots` call,
     /// in the middle of a sync.
     switch_during_scan: Option<Chain>,
+    /// Replaces the node and the index with this chain on the first `GetBlockRange` call,
+    /// after `sync_pass` has validated the tip and updated `scan_queue`.
+    switch_on_block_range: Option<Chain>,
+    /// Replaces the node and the index with this chain on the first `getblockhash` call,
+    /// during `find_rewind`.
+    switch_on_block_hash: Option<Chain>,
+    /// Forces `GetBlockRange` to return `OutOfRange` even when the node still has the target.
+    fail_block_range_out_of_range: bool,
     generated: usize,
 }
 
@@ -417,6 +426,14 @@ fn answer(chain: &Mutex<FakeChain>, method: &str, request: &[u8]) -> Result<Vec<
             Ok(vec![compact_block(view, height)])
         }
         "GetBlockRange" => {
+            if chain.fail_block_range_out_of_range {
+                return Err(11);
+            }
+            if let Some(switched) = chain.switch_on_block_range.take() {
+                chain.node = switched.clone();
+                chain.index = vec![switched];
+                chain.latest_calls = 0;
+            }
             let range = decode_fields(request);
             let bound = |number| {
                 range
@@ -439,6 +456,9 @@ fn answer(chain: &Mutex<FakeChain>, method: &str, request: &[u8]) -> Result<Vec<
         "GetTreeState" => {
             let height = block_id_height(request);
             let view = chain.index_view();
+            if height as usize >= view.len() {
+                return Err(11);
+            }
             let mut state = Vec::new();
             put_bytes(&mut state, 1, b"regtest");
             put_uint(&mut state, 2, height);
@@ -527,13 +547,20 @@ fn serve_node(chain: Arc<Mutex<FakeChain>>) -> impl std::future::Future<Output =
                     "getblockchaininfo" => {
                         json!({"chain":"regtest","blocks":tip,"bestblockhash":tag_hash(chain.node[tip as usize])})
                     }
-                    "getblockhash" => match chain.node.get(params[0].as_u64().unwrap() as usize) {
-                        Some(tag) => json!(tag_hash(*tag)),
-                        None => {
-                            return Json(json!({"jsonrpc":"2.0","id":request["id"],"result":null,
-                                "error":{"code":-1,"message":"block height out of range"}}));
+                    "getblockhash" => {
+                        if let Some(switched) = chain.switch_on_block_hash.take() {
+                            chain.node = switched.clone();
+                            chain.index = vec![switched];
+                            chain.latest_calls = 0;
                         }
-                    },
+                        match chain.node.get(params[0].as_u64().unwrap() as usize) {
+                            Some(tag) => json!(tag_hash(*tag)),
+                            None => {
+                                return Json(json!({"jsonrpc":"2.0","id":request["id"],"result":null,
+                                    "error":{"code":-1,"message":"block height out of range"}}));
+                            }
+                        }
+                    }
                     "generate" => {
                         let tag = chain.node.len() as u8;
                         chain.node.push(tag);
@@ -774,4 +801,70 @@ async fn background_mining_generates_once_while_the_index_is_stale() {
 
     assert_eq!(chain.lock().unwrap().generated, 1);
     assert_eq!(scanned_tip(&state).await, canonical(4));
+}
+
+#[tokio::test]
+async fn sync_retargets_when_the_chain_shrinks_mid_scan() {
+    // After tip validation and `update_chain_tip(5)`, the chain rolls back to height 4 before
+    // `GetBlockRange`. The sync must reclassify `OutOfRange`, trim the stale `scan_queue`
+    // upper bound, and converge on height 4.
+    let (state, _chain, _dir) = state_scanned_to_3(FakeChain {
+        node: chain(5),
+        index: vec![chain(5)],
+        switch_on_block_range: Some(chain(4)),
+        ..Default::default()
+    })
+    .await;
+
+    state.synchronize_wallet(None).await.unwrap();
+
+    assert_eq!(scanned_tip(&state).await, canonical(4));
+    let status = state.wallet_sync_status().await;
+    assert_eq!(
+        (status.state, status.fully_scanned_height),
+        ("ready", Some(4))
+    );
+}
+
+#[tokio::test]
+async fn sync_retargets_when_the_chain_shrinks_during_rewind_check() {
+    // The chain rolls back from height 4 to height 2 while `find_rewind` validates height 3,
+    // returning RPC error -1. The sync must retarget to height 2 and rewind the wallet.
+    let (state, _chain, _dir) = state_scanned_to_3(FakeChain {
+        node: chain(4),
+        index: vec![chain(4)],
+        switch_on_block_hash: Some(chain(2)),
+        ..Default::default()
+    })
+    .await;
+
+    state.synchronize_wallet(None).await.unwrap();
+
+    assert_eq!(scanned_tip(&state).await, canonical(2));
+}
+
+#[tokio::test]
+async fn sync_does_not_retry_out_of_range_when_the_target_is_still_canonical() {
+    // A real `OutOfRange` bug while Zakura still has the target must fail promptly instead of
+    // spinning until the 120 s reconciliation deadline.
+    let (state, _chain, _dir) = state_scanned_to_3(FakeChain {
+        node: chain(5),
+        index: vec![chain(5)],
+        fail_block_range_out_of_range: true,
+        ..Default::default()
+    })
+    .await;
+
+    let error = tokio::time::timeout(Duration::from_secs(2), state.synchronize_wallet(None))
+        .await
+        .expect("OutOfRange against a canonical target was retried")
+        .unwrap_err();
+
+    assert_eq!(
+        error
+            .downcast_ref::<tonic::Status>()
+            .map(tonic::Status::code),
+        Some(tonic::Code::OutOfRange),
+        "{error:#}"
+    );
 }

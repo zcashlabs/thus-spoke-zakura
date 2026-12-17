@@ -151,12 +151,15 @@ async fn scan_is_publishable<F, Fut>(
 ) -> anyhow::Result<bool>
 where
     F: FnOnce(u32) -> Fut,
-    Fut: std::future::Future<Output = anyhow::Result<String>>,
+    Fut: std::future::Future<Output = anyhow::Result<Option<String>>>,
 {
     Ok(match scanned {
         Some(scanned) if scanned == observed => scanned.height >= target.height,
         Some(scanned) if (target.height..observed.height).contains(&scanned.height) => {
-            canonical_hash(u32::try_from(scanned.height)?).await? == scanned.hash
+            canonical_hash(u32::try_from(scanned.height)?)
+                .await?
+                .as_deref()
+                == Some(scanned.hash.as_str())
         }
         Some(_) => false,
         None => observed.height < u64::from(WALLET_BIRTHDAY_HEIGHT),
@@ -215,7 +218,7 @@ impl AppState {
             attempt.network(
                 Duration::from_secs(30),
                 "validating wallet snapshot checkpoint",
-                rpc.block_hash(height),
+                rpc.canonical_hash(height),
             )
         })
         .await?;

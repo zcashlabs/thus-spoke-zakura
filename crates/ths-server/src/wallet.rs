@@ -431,6 +431,15 @@ impl RealWallet {
         .await
     }
 
+    pub(crate) async fn chain_height(&self) -> Result<Option<u64>> {
+        self.with_db(|db| {
+            Ok(db
+                .chain_height()?
+                .map(|height| u64::from(u32::from(height))))
+        })
+        .await
+    }
+
     pub(crate) async fn scanned_checkpoint(&self) -> Result<Option<ChainCheckpoint>> {
         self.with_db(|db| {
             Ok(db.block_fully_scanned()?.map(|block| ChainCheckpoint {

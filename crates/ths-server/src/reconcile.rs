@@ -47,7 +47,19 @@ where
     F: FnMut(u32) -> Fut,
     Fut: Future<Output = Result<String>>,
 {
+    let chain_height = wallet.chain_height().await?;
     let Some(scanned) = wallet.max_scanned_checkpoint().await? else {
+        // A freshly initialized wallet has its birthday anchor at WALLET_BIRTHDAY_HEIGHT - 1
+        // with no scan_queue entries above it; only trim when a prior attempt queued heights
+        // at or above the birthday.
+        if chain_height
+            .is_some_and(|tip| tip > target.height && tip >= u64::from(WALLET_BIRTHDAY_HEIGHT))
+        {
+            if target.height < u64::from(WALLET_BIRTHDAY_HEIGHT - 1) {
+                return Err(crate::bootstrap::ReadinessError::BelowBirthday.into());
+            }
+            return Ok(Some(target.clone()));
+        }
         return Ok(None);
     };
     if target.height < u64::from(WALLET_BIRTHDAY_HEIGHT - 1) {
@@ -59,12 +71,19 @@ where
         let hash =
             within_deadline(deadline, "validating wallet block", canonical_hash(height)).await?;
         if wallet.block_hash(height).await?.as_ref() == Some(&hash) {
-            return Ok(
-                (u64::from(height) != scanned.height).then_some(ChainCheckpoint {
+            if u64::from(height) != scanned.height {
+                return Ok(Some(ChainCheckpoint {
                     height: u64::from(height),
                     hash,
-                }),
-            );
+                }));
+            }
+            // A previous attempt against a taller tip can leave scan_queue entries above
+            // `target.height`; `update_chain_tip` never shrinks the queue, so truncate to
+            // `target` to trim stale ranges without touching scanned blocks.
+            if chain_height.is_some_and(|tip| tip > target.height) {
+                return Ok(Some(target.clone()));
+            }
+            return Ok(None);
         }
         if height < WALLET_BIRTHDAY_HEIGHT {
             return Ok(Some(ChainCheckpoint {
@@ -77,6 +96,25 @@ where
 }
 
 pub async fn sync_wallet(
+    wallet: &RealWallet,
+    rpc: &NodeRpc,
+    target: &ChainCheckpoint,
+    deadline: Instant,
+) -> Result<()> {
+    match sync_wallet_inner(wallet, rpc, target, deadline).await {
+        Ok(()) => Ok(()),
+        Err(error) => Err(classify_target_loss(error, target, |height| {
+            within_deadline(
+                deadline,
+                "checking reconciliation target after height error",
+                rpc.canonical_hash(height),
+            )
+        })
+        .await),
+    }
+}
+
+async fn sync_wallet_inner(
     wallet: &RealWallet,
     rpc: &NodeRpc,
     target: &ChainCheckpoint,
@@ -171,6 +209,45 @@ pub(crate) fn chain_view_changed(error: &anyhow::Error) -> bool {
             )
         )
     }) || repairing_reorg(error)
+}
+
+fn is_height_out_of_range(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<tonic::Status>()
+            .is_some_and(|status| status.code() == tonic::Code::OutOfRange)
+            || cause
+                .downcast_ref::<crate::rpc::RpcError>()
+                .is_some_and(|rpc| rpc.code == -1)
+    })
+}
+
+/// Reclassifies height-out-of-range errors as `CheckpointChanged` only after confirming
+/// that Zakura no longer has `checkpoint`. Real protocol or query bugs against a still-
+/// canonical checkpoint keep their original error and fail fast.
+pub(crate) async fn classify_target_loss<F, Fut>(
+    error: anyhow::Error,
+    checkpoint: &ChainCheckpoint,
+    canonical_hash: F,
+) -> anyhow::Error
+where
+    F: FnOnce(u32) -> Fut,
+    Fut: Future<Output = Result<Option<String>>>,
+{
+    if !is_height_out_of_range(&error) {
+        return error;
+    }
+    let Ok(height) = u32::try_from(checkpoint.height) else {
+        return error;
+    };
+    match canonical_hash(height).await {
+        Ok(Some(hash)) if hash == checkpoint.hash => error,
+        Ok(_) => anyhow::Error::from(crate::bootstrap::ReadinessError::CheckpointChanged)
+            .context(format!("{error:#}")),
+        // Fail closed if Zakura cannot be reached or the deadline expired: keep the
+        // original error instead of treating an unverified failure as a chain change.
+        Err(_) => error,
+    }
 }
 
 /// The compact-block server returns transient `Aborted` (lightwalletd) or `Unavailable`
@@ -319,32 +396,46 @@ async fn sync_pass(
     }
     wallet.update_chain_tip(tip.height).await?;
 
-    for query in wallet.public_transparent_queries().await? {
-        refresh_transparent_outputs(wallet, client, query, deadline).await?;
-    }
+    let result = async {
+        for query in wallet.public_transparent_queries().await? {
+            refresh_transparent_outputs(wallet, client, query, deadline).await?;
+        }
 
-    let mut ranges = wallet.suggested_scan_ranges().await?;
-    loop {
-        match ranges.first() {
-            Some(range) if range.priority() == ScanPriority::Verify => {
-                if scan_range(wallet, rpc, client, range.clone(), deadline).await? {
-                    ranges = wallet.suggested_scan_ranges().await?;
-                } else {
-                    break;
+        let mut ranges = wallet.suggested_scan_ranges().await?;
+        loop {
+            match ranges.first() {
+                Some(range) if range.priority() == ScanPriority::Verify => {
+                    if scan_range(wallet, rpc, client, range.clone(), deadline).await? {
+                        ranges = wallet.suggested_scan_ranges().await?;
+                    } else {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+
+        for range in wallet.suggested_scan_ranges().await? {
+            for batch in split_range(range) {
+                if scan_range(wallet, rpc, client, batch, deadline).await? {
+                    return Ok(true);
                 }
             }
-            _ => break,
         }
+        Ok(false)
     }
-
-    for range in wallet.suggested_scan_ranges().await? {
-        for batch in split_range(range) {
-            if scan_range(wallet, rpc, client, batch, deadline).await? {
-                return Ok(true);
-            }
-        }
+    .await;
+    match result {
+        Ok(more) => Ok(more),
+        Err(error) => Err(classify_target_loss(error, &tip, |height| {
+            within_deadline(
+                deadline,
+                "checking indexed tip after height error",
+                rpc.canonical_hash(height),
+            )
+        })
+        .await),
     }
-    Ok(false)
 }
 
 async fn update_subtree_roots(

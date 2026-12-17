@@ -292,6 +292,178 @@ async fn an_indexed_tip_covers_the_target_only_on_zakuras_chain() {
     assert!(!covers(checkpoint(5, 5), None).await);
 }
 
+#[tokio::test]
+async fn classify_target_loss_retargets_only_when_zakura_lost_the_checkpoint() {
+    use crate::bootstrap::ReadinessError;
+    use crate::rpc::RpcError;
+
+    let target = ChainCheckpoint {
+        height: 5,
+        hash: BlockHash([5; 32]).to_string(),
+    };
+    let other_hash = BlockHash([0x55; 32]).to_string();
+    let rpc_error = |code: i64, message: &str| {
+        let error: RpcError =
+            serde_json::from_value(serde_json::json!({"code": code, "message": message})).unwrap();
+        anyhow::Error::from(error).context("validating wallet block")
+    };
+
+    // OutOfRange + chain shrank below target -> CheckpointChanged, preserving original text.
+    let shrunk = classify_target_loss(
+        within_deadline_error(tonic::Status::out_of_range("block 5 out of range")),
+        &target,
+        |height| async move {
+            assert_eq!(height, 5);
+            Ok(None)
+        },
+    )
+    .await;
+    assert!(chain_view_changed(&shrunk));
+    assert!(matches!(
+        shrunk.downcast_ref::<ReadinessError>(),
+        Some(ReadinessError::CheckpointChanged)
+    ));
+    assert!(format!("{shrunk:#}").contains("block 5 out of range"));
+
+    // OutOfRange + block replaced at target height -> CheckpointChanged.
+    let replaced = classify_target_loss(
+        within_deadline_error(tonic::Status::out_of_range("block 5 out of range")),
+        &target,
+        |_| {
+            let other = other_hash.clone();
+            async move { Ok(Some(other)) }
+        },
+    )
+    .await;
+    assert!(chain_view_changed(&replaced));
+    assert!(matches!(
+        replaced.downcast_ref::<ReadinessError>(),
+        Some(ReadinessError::CheckpointChanged)
+    ));
+
+    // OutOfRange while target is still canonical -> kept as-is (fails fast).
+    let canonical = classify_target_loss(
+        within_deadline_error(tonic::Status::out_of_range("block 5 out of range")),
+        &target,
+        |_| {
+            let hash = target.hash.clone();
+            async move { Ok(Some(hash)) }
+        },
+    )
+    .await;
+    assert!(!chain_view_changed(&canonical));
+    assert!(canonical.downcast_ref::<ReadinessError>().is_none());
+
+    // RPC -1 + chain shrank -> CheckpointChanged.
+    let rpc_shrunk = classify_target_loss(
+        rpc_error(-1, "block height out of range"),
+        &target,
+        |_| async { Ok(None) },
+    )
+    .await;
+    assert!(chain_view_changed(&rpc_shrunk));
+    assert!(matches!(
+        rpc_shrunk.downcast_ref::<ReadinessError>(),
+        Some(ReadinessError::CheckpointChanged)
+    ));
+    assert!(format!("{rpc_shrunk:#}").contains("block height out of range"));
+
+    // RPC -1 while target is still canonical -> not reclassified.
+    let rpc_canonical =
+        classify_target_loss(rpc_error(-1, "block height out of range"), &target, |_| {
+            let hash = target.hash.clone();
+            async move { Ok(Some(hash)) }
+        })
+        .await;
+    assert!(!chain_view_changed(&rpc_canonical));
+
+    // Unrelated RPC or gRPC errors never probe Zakura and are not reclassified.
+    for error in [
+        rpc_error(-5, "no information available about transaction"),
+        within_deadline_error(tonic::Status::invalid_argument("bad range")),
+    ] {
+        let result = classify_target_loss(error, &target, |_| async {
+            panic!("canonical_hash must not be called for unrelated errors")
+        })
+        .await;
+        assert!(!chain_view_changed(&result));
+    }
+
+    // Fail closed when Zakura cannot be reached to verify the checkpoint.
+    let unverified = classify_target_loss(
+        within_deadline_error(tonic::Status::out_of_range("block 5 out of range")),
+        &target,
+        |_| async { Err(anyhow::anyhow!("transport failed")) },
+    )
+    .await;
+    assert!(!chain_view_changed(&unverified));
+}
+
+#[tokio::test]
+async fn find_rewind_trims_a_scan_queue_above_the_target() {
+    let checkpoint = |height: u64| ChainCheckpoint {
+        height,
+        hash: BlockHash([height as u8; 32]).to_string(),
+    };
+
+    // Case 1: wallet scanned to 3, then a failed attempt against height 5 populated scan_queue
+    // up to 5; retrying against height 4 must request a truncate to 4 so the queue shrinks.
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("server.db")).unwrap();
+    store.initialize().unwrap();
+    let wallet = RealWallet::open(dir.path(), &store.seed().unwrap()).unwrap();
+    wallet.update_chain_tip(3).await.unwrap();
+    let blocks = (2..=3)
+        .map(|height| CompactBlock {
+            height,
+            hash: vec![height as u8; 32],
+            prev_hash: vec![(height - 1) as u8; 32],
+            chain_metadata: Some(Default::default()),
+            ..Default::default()
+        })
+        .collect();
+    wallet
+        .scan_batch(
+            ScanRange::from_parts(2.into()..4.into(), ScanPriority::Historic),
+            blocks,
+            ChainState::empty(1.into(), BlockHash([1; 32])),
+        )
+        .await
+        .unwrap();
+    wallet.update_chain_tip(5).await.unwrap();
+    assert_eq!(
+        find_rewind(
+            &wallet,
+            &checkpoint(4),
+            Instant::now() + Duration::from_secs(1),
+            |height| async move { Ok(BlockHash([height as u8; 32]).to_string()) },
+        )
+        .await
+        .unwrap(),
+        Some(checkpoint(4))
+    );
+
+    // Case 2: unscanned wallet whose scan_queue already reached 5; retrying against height 4
+    // must also truncate to 4.
+    let unscanned_dir = tempfile::tempdir().unwrap();
+    let unscanned_store = Store::open(unscanned_dir.path().join("server.db")).unwrap();
+    unscanned_store.initialize().unwrap();
+    let unscanned =
+        RealWallet::open(unscanned_dir.path(), &unscanned_store.seed().unwrap()).unwrap();
+    unscanned.update_chain_tip(5).await.unwrap();
+    assert_eq!(
+        find_rewind(
+            &unscanned,
+            &checkpoint(4),
+            Instant::now() + Duration::from_secs(1),
+            |_| async { unreachable!() },
+        )
+        .await
+        .unwrap(),
+        Some(checkpoint(4))
+    );
+}
+
 /// The error `within_deadline` returns for a lightwalletd status: the status wrapped in the
 /// call's label, as `sync_pass` sees it.
 fn within_deadline_error(status: tonic::Status) -> anyhow::Error {
