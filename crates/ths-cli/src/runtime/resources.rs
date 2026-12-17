@@ -438,6 +438,9 @@ pub(super) fn ensure_zakura(
             &format!("{prefix}-config:/config:ro"),
             "-e",
             "ZAKURA_STATE__CACHE_DIR=/data",
+            // ztreamerd emits ANSI color codes without a TTY unless NO_COLOR is set.
+            "-e",
+            "NO_COLOR=1",
             ZTREAMER_IMAGE,
             "--zakura-config",
             "/config/zakurad.toml",

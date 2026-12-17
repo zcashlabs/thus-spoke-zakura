@@ -320,9 +320,9 @@ Prints or streams logs for a service in the named environment. Defaults to the
 where it shows that instance's own `lightwalletd` container or log. Without `--tail` or `--head`, it prints
 all available Docker logs. Counts must be positive. `--head` conflicts with
 `--tail` and `--follow`; `--tail` can be combined with `--follow`. Output remains
-log text even with the global `--json` flag. App lines are plain text, without
-terminal color codes. If the reader closes the pipe, the command stops without an
-error.
+log text even with the global `--json` flag. App and node lines are plain text,
+without terminal color codes. If the reader closes the pipe, the command stops
+without an error.
 
 ```console
 ths logs                       # available logs from the app service

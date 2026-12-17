@@ -467,6 +467,8 @@ fn service_command(binary: &Path, state: &Path) -> Command {
         .env("HOME", state)
         .env("TMPDIR", state.join("tmp"))
         .env("LANG", "C")
+        // ztreamerd emits ANSI color codes without a TTY unless NO_COLOR is set.
+        .env("NO_COLOR", "1")
         .stdin(Stdio::null());
     command
 }

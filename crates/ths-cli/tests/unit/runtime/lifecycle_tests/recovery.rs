@@ -121,6 +121,7 @@ fn uncertain_service_creates_record_every_mounted_dependency() {
                     for pair in [
                         ["-v", "ths-alpha-chain:/data"],
                         ["-e", "ZAKURA_STATE__CACHE_DIR=/data"],
+                        ["-e", "NO_COLOR=1"],
                     ] {
                         assert!(
                             args.windows(2).any(|arguments| arguments == pair),

@@ -115,6 +115,7 @@ fn main() {
     for key in ["HTTP_PROXY", "HTTPS_PROXY", "THS_BACKEND", "ZEBRA_CONFIG"] {
         assert!(env::var_os(key).is_none());
     }
+    assert_eq!(env::var("NO_COLOR").as_deref(), Ok("1"));
     let (address, body) = match service.as_str() {
         "ztreamerd" | "foreign-node" => {
             let ports = fs::read_to_string("ports").unwrap();
