@@ -7,12 +7,12 @@ source changes neither a running instance nor an already-built image or
 bundle. A source launcher has no installed bundle, so this appendix uses
 Docker first; [Native runtime](#native-runtime-no-docker) builds a bundle.
 
-![The web and server sources build the app image, the lightwalletd Dockerfile builds the lightwalletd image, and Zakura is pinned and pulled. ths start refuses to run until all three exist. Editing source changes neither a running container nor an existing image.](images/source-to-runtime.svg)
+![The web and server sources build the app image, and the embedded ztreamer image is pinned and pulled. ths start --docker refuses to run until both exist. Editing source changes neither a running container nor an existing image.](images/source-to-runtime.svg)
 
 1. `web/` and `crates/ths-server/` go into the app image. The app serves
    both the built React dashboard and HTTP API.
-2. The build command also prepares the lightwalletd runtime image and ensures
-   the pinned Zakura image is present.
+2. The build command also ensures the pinned `ztreamer` image (which embeds
+   Zakura and the lightwalletd-compatible gRPC server) is present.
 3. `start` creates a fresh instance from those images. A source edit needs
    another image build and a new instance before the normal dashboard shows it.
 
@@ -65,8 +65,8 @@ use `cargo run -p thus-spoke-zakura -- --name alice wait --timeout 180`.
 
 ## Native runtime (no Docker)
 
-The Rust launcher runs Zakura, lightwalletd, and ths-server as local processes
-by default.
+The Rust launcher runs `ztreamerd` (with embedded Zakura) and `ths-server` as
+local processes by default.
 The installed native bundle contains compatible pinned binaries and the built
 web dashboard; Python and Docker are not runtime dependencies. Native support
 covers macOS and Linux on x86_64 and aarch64. macOS uses its system
@@ -75,7 +75,7 @@ covers macOS and Linux on x86_64 and aarch64. macOS uses its system
 For source development, build a matching bundle using the release packaging
 instructions in [RELEASING.md](../RELEASING.md). Pass the bundle directory with
 `--runtime-dir` or `THS_RUNTIME_DIR`. The directory must contain `manifest.json`,
-`bin/zakurad`, `bin/lightwalletd`, `bin/ths-server`, and `web/index.html`.
+`bin/ztreamerd`, `bin/ths-server`, and `web/index.html`.
 The launcher checks the manifest's platform, launcher version and component pins
 before creating an instance. Rebuild ths-server and the dashboard when changing
 those sources, then recreate the bundle.
@@ -96,7 +96,7 @@ Each start reserves a fresh name under the usual launcher ownership lock and
 creates private instance state. `start` reserves the fixed default ports, or
 those `--port-offset` shifts, and fails if one is taken; `--free-ports` and
 `run` reserve unused ones instead. Ports stay reserved on loopback during initialization. The node uses the legacy TCP peer stack, disabling its separate
-QUIC listener; lightwalletd metrics bind to `127.0.0.1:0`. Services receive a
+QUIC listener; `ztreamerd` metrics bind to `127.0.0.1:0`. Services receive a
 minimal environment, with no inherited proxies, backend addresses or config.
 The native initializer emits loopback addresses directly from typed port/path
 options. After each port handoff, the launcher verifies that the actual child
@@ -264,8 +264,7 @@ ignored cases, then run one at a time:
 ```console
 cargo test --locked --profile dev-runtime -p ths-server --test activity_recovery --no-run
 cargo test --locked --profile dev-runtime -p ths-server --test activity_recovery
-docker pull zakuracore/zakura:1.7.0
-docker build -f docker/lightwalletd.Dockerfile -t ths-recovery-lightwalletd:local .
+docker pull ghcr.io/zcashlabs/ztreamer:sha-1213606@sha256:ad249e695d765d0253d79fc3141435b2021fe1b50d6423d3a6bd4616e8d63c0e
 cargo test --locked --profile dev-runtime -p ths-server --test activity_recovery -- --ignored --list
 cargo test --locked --profile dev-runtime -p ths-server --test activity_recovery -- --ignored --exact broadcast_recovers_after_auto_mine_failure
 cargo test --locked --profile dev-runtime -p ths-server --test activity_recovery -- --ignored --exact reorg_and_rollback_preserve_canonical_wallet_and_payment_state

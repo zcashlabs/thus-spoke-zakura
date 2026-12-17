@@ -31,7 +31,7 @@ jobs:
         run: |
           version="$RELEASE_TAG"
           version="${version#v}"
-          for image in thus-spoke-zakura-app thus-spoke-zakura-lightwalletd; do
+          for image in thus-spoke-zakura-app; do
             docker buildx imagetools inspect "ghcr.io/zcashlabs/$image:$version"
             docker buildx imagetools create \
               --tag "ghcr.io/zcashlabs/$image:latest" \

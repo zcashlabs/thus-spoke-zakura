@@ -153,10 +153,8 @@ jobs:
         run: cargo test --locked --profile dev-runtime -p ths-server --test activity_recovery --no-run
       - name: Run Docker-free recovery helper tests
         run: cargo test --locked --profile dev-runtime -p ths-server --test activity_recovery
-      - name: Pull pinned Zakura node image
-        run: docker pull zakuracore/zakura:1.7.0
-      - name: Build pinned lightwalletd image
-        run: docker build -f docker/lightwalletd.Dockerfile -t ths-recovery-lightwalletd:local .
+      - name: Pull pinned ztreamer image
+        run: docker pull ghcr.io/zcashlabs/ztreamer:sha-1213606@sha256:ad249e695d765d0253d79fc3141435b2021fe1b50d6423d3a6bd4616e8d63c0e
       - name: Run live activity recovery regressions
         run: |
           cargo test --locked --profile dev-runtime -p ths-server --test activity_recovery -- --ignored --exact reorg_and_rollback_preserve_canonical_wallet_and_payment_state

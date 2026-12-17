@@ -4,10 +4,9 @@
 
 The canonical `zcashlabs/thus-spoke-zakura` repository must be public. In the
 repository Actions settings, permit GitHub Actions to create releases and write
-packages. After their first publication, make both GHCR packages public:
+packages. After its first publication, make the GHCR package public:
 
 - `ghcr.io/zcashlabs/thus-spoke-zakura-app`
-- `ghcr.io/zcashlabs/thus-spoke-zakura-lightwalletd`
 
 Keep tag protection or a ruleset for `v*`, and require the normal CI checks on
 `main`. These visibility and protection settings are intentionally manual;
@@ -24,8 +23,8 @@ workflows must not weaken repository policy.
    exactly match the Cargo version.
 4. Inspect the generated draft release. Confirm all four launcher archives,
    all four `ths-runtime-<target>.tar.gz` archives, and the installer are listed
-   in `SHA256SUMS`, and inspect both versioned multi-architecture
-   image manifests.
+   in `SHA256SUMS`, and inspect the versioned multi-architecture app image
+   manifest.
 5. Verify an artifact attestation when desired:
 
    ```console
@@ -82,16 +81,16 @@ macOS artifacts are not Developer ID signed or notarized. Checksums and GitHub
 build attestations do not establish Gatekeeper acceptance; distribution signing
 and clean-Mac download testing remain separate release work.
 
-`native/runtime.json` pins the Zakura and lightwalletd source commits.
-`tools/build_native.sh NEW_OUTPUT_DIR` builds them, `ths-server`, and the web
-dashboard, then packages a native runtime for the host architecture. Builds
-need Rust 1.98, Node 24, Go 1.25, a C/C++ toolchain, CMake, and protobuf tools.
+`native/runtime.json` pins the `ztreamer` source commit (which embeds Zakura).
+`tools/build_native.sh NEW_OUTPUT_DIR` builds `ztreamerd`, `ths-server`, and the
+web dashboard, then packages a native runtime for the host architecture. Builds
+need Rust 1.98, Node 24, a C/C++ toolchain, CMake, and protobuf tools (`protoc`).
 The release matrix builds and smoke-tests real wallet operations on Intel and
 ARM macOS and Linux. `tools/package_native.mjs` can also package existing local
 binaries; it requires a new output directory and includes upstream licenses.
 
-Each archive has one `ths-runtime/` directory containing `bin/zakurad`,
-`bin/lightwalletd`, `bin/ths-server`, `web/`, `licenses/`, and `manifest.json`.
+Each archive has one `ths-runtime/` directory containing `bin/ztreamerd`,
+`bin/ths-server`, `web/`, `licenses/`, and `manifest.json`.
 The launcher rejects a different THS version, target, or component pin. The
 installer verifies checksums and archive paths, installs the immutable runtime
 beside `ths`, and replaces the launcher last. A modified same-version runtime
@@ -118,8 +117,7 @@ The launcher always selects these exact tags using its compiled Cargo version:
 
 ```text
 ghcr.io/zcashlabs/thus-spoke-zakura-app:<version>
-ghcr.io/zcashlabs/thus-spoke-zakura-lightwalletd:<version>
-zakuracore/zakura:1.7.0
+ghcr.io/zcashlabs/ztreamer:sha-1213606@sha256:ad249e695d765d0253d79fc3141435b2021fe1b50d6423d3a6bd4616e8d63c0e
 ```
 
 `ths pull` fetches that set. `start` has no network-side image

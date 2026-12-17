@@ -103,7 +103,7 @@ fn main() {
         }
         return;
     }
-    if service == "zakurad" && mode == "foreign-listener" {
+    if service == "ztreamerd" && mode == "foreign-listener" {
         Command::new(env::current_exe().unwrap())
             .args(["foreign-node", "normal"])
             .spawn()
@@ -115,12 +115,17 @@ fn main() {
     for key in ["HTTP_PROXY", "HTTPS_PROXY", "THS_BACKEND", "ZEBRA_CONFIG"] {
         assert!(env::var_os(key).is_none());
     }
+    assert_eq!(env::var("NO_COLOR").as_deref(), Ok("1"));
     let (address, body) = match service.as_str() {
-        "zakurad" | "foreign-node" => {
+        "ztreamerd" | "foreign-node" => {
             let ports = fs::read_to_string("ports").unwrap();
             let ports: Vec<_> = ports.split_whitespace().collect();
             let p2p = TcpListener::bind(format!("127.0.0.1:{}", ports[1])).unwrap();
             thread::spawn(move || for _ in p2p.incoming() {});
+            if service == "ztreamerd" {
+                let grpc = TcpListener::bind(argument(&args, "--grpc-listen")).unwrap();
+                thread::spawn(move || for _ in grpc.incoming() {});
+            }
             let genesis = if mode == "wrong-genesis" {
                 "foreign"
             } else {
@@ -131,7 +136,6 @@ fn main() {
                 format!("{{\"result\":\"{genesis}\",\"error\":null}}"),
             )
         }
-        "lightwalletd" => (argument(&args, "--grpc-bind-addr"), "{}".into()),
         _ => {
             let name = if mode == "wrong-identity" {
                 "foreign".into()
