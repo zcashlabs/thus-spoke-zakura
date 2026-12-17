@@ -1978,3 +1978,57 @@ async fn account_filters_include_unmined_batch_recipients() {
     store.fail(&batch.id, "insufficient funds").unwrap();
     assert_listed_for("failed").await;
 }
+
+#[tokio::test]
+async fn activity_feed_carries_each_payment_of_a_batch() {
+    let (state, _dir) = state_with_local_wallet();
+    let store = &state.0.store;
+    let output = |to_account, amount_zatoshi, memo: Option<&str>| ActivityOutput {
+        to_account: Some(to_account),
+        to_address: None,
+        destination_pool: "ironwood".to_owned(),
+        amount_zatoshi,
+        memo: memo.map(str::to_owned),
+    };
+    let batch = store
+        .claim_batch_transfer(
+            1,
+            "ironwood",
+            &[
+                output(2, 10_000_000, Some("rent")),
+                output(3, 20_000_000, None),
+            ],
+            "batch-outputs",
+        )
+        .unwrap();
+
+    let (status, activity) = api_get(&state, "/api/v1/activity?limit=30").await;
+
+    assert_eq!(status, StatusCode::OK);
+    let entry = activity
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["id"] == batch.id.as_str())
+        .unwrap();
+    assert_eq!(entry["amount_zatoshi"], 30_000_000);
+    assert_eq!(
+        entry["outputs"],
+        json!([
+            {
+                "to_account": 2,
+                "to_address": null,
+                "destination_pool": "ironwood",
+                "amount_zatoshi": 10_000_000,
+                "memo": "rent",
+            },
+            {
+                "to_account": 3,
+                "to_address": null,
+                "destination_pool": "ironwood",
+                "amount_zatoshi": 20_000_000,
+                "memo": null,
+            },
+        ])
+    );
+}
