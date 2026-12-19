@@ -52,9 +52,12 @@ pub(crate) async fn blocks(
     State(state): State<AppState>,
     ApiQuery(query): ApiQuery<BlocksQuery>,
 ) -> ApiResult<Json<Value>> {
+    let limit = query.limit.unwrap_or(20).min(50) as u64;
+    if limit == 0 {
+        return Err(ApiError::bad_request("limit must be greater than 0"));
+    }
     let info = state.0.rpc.chain_info().await?;
     let end = query.before.unwrap_or(info.blocks).min(info.blocks);
-    let limit = query.limit.unwrap_or(20).clamp(1, 50) as u64;
     let start = end.saturating_sub(limit.saturating_sub(1));
     let mut page = Vec::new();
     for height in (start..=end).rev() {
