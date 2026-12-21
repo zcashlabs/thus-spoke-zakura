@@ -290,7 +290,7 @@ fn parse_errors_use_the_same_language_as_handler_checks() {
         ),
         (
             "Failed to deserialize the JSON body into the target type: pool: invalid type: integer `1`, expected a string at line 1 column 24",
-            "pool must be transparent or ironwood",
+            "pool must be transparent, ironwood or pq_transparent",
         ),
         (
             "Failed to deserialize the JSON body into the target type: missing field `pool` at line 1 column 72",
@@ -346,11 +346,11 @@ fn parse_errors_use_the_same_language_as_handler_checks() {
         ),
         (
             "Failed to deserialize the JSON body into the target type: source_pool: invalid type: integer `1`, expected a string at line 1 column 40",
-            "source_pool must be transparent or ironwood",
+            "source_pool must be transparent, ironwood or pq_transparent",
         ),
         (
             "Failed to deserialize the JSON body into the target type: destination_pool: invalid type: null, expected a string at line 1 column 60",
-            "destination_pool must be transparent or ironwood",
+            "destination_pool must be transparent, ironwood or pq_transparent",
         ),
         (
             "Failed to deserialize the JSON body into the target type: idempotency_key: invalid type: integer `1`, expected a string at line 1 column 80",

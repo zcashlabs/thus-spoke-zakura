@@ -76,6 +76,7 @@ use crate::{network::regtest_network, rpc::ChainCheckpoint};
 mod history;
 mod journal;
 mod payments;
+mod pq;
 mod recovery;
 mod submission;
 mod transparent_history;
@@ -147,6 +148,7 @@ pub struct RealWallet {
     account_ids: Vec<AccountUuid>,
     lightwalletd: String,
     wallet_path: std::path::PathBuf,
+    seed: Arc<SecretVec<u8>>,
 }
 
 struct MemoryBlockCache(BTreeMap<u32, CompactBlock>);
@@ -201,6 +203,7 @@ impl RealWallet {
                 Box::new(PreparedPaymentsMigration),
                 Box::new(recovery::TreasuryCursorMigration),
                 Box::new(transparent_history::TransparentHistoryMigration),
+                Box::new(pq::PqPaymentsMigration),
             ])
             .init_or_migrate(&mut db)
             .map_err(|e| anyhow::anyhow!("initializing wallet database: {e}"))?;
@@ -245,6 +248,7 @@ impl RealWallet {
             account_ids,
             lightwalletd,
             wallet_path,
+            seed: Arc::new(secret),
         })
     }
 
@@ -571,6 +575,10 @@ impl RealWallet {
         for (account, (transparent, ironwood)) in accounts.iter_mut().zip(balances) {
             account.transparent_zatoshi = transparent;
             account.ironwood_zatoshi = ironwood;
+        }
+        for (account, pq) in accounts.iter_mut().zip(self.pq_accounts().await?) {
+            account.pq_transparent_address = pq.address;
+            account.pq_transparent_zatoshi = pq.balance_zatoshi;
         }
         Ok(())
     }

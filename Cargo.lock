@@ -2475,6 +2475,8 @@ dependencies = [
  "zakura-client-sqlite",
  "zakura-keys",
  "zakura-orchard",
+ "zakura-pczt",
+ "zakura-pq-keys",
  "zakura-primitives",
  "zakura-proofs",
  "zakura-protocol",

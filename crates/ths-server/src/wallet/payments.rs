@@ -196,7 +196,7 @@ impl RealWallet {
             // The standard address helper permits every shielded pool. A fixed
             // send must restrict inputs to the same source pool as its quote.
             "ironwood" => SpendPolicy::shielded_pools([ShieldedPool::Ironwood]),
-            _ => bail!("source pool must be transparent or ironwood"),
+            _ => bail!("source pool must be transparent, ironwood or pq_transparent"),
         };
         let request = TransactionRequest::new(
             payments
@@ -274,7 +274,7 @@ impl RealWallet {
         Ok((account_index, account_id, params, recipient))
     }
 
-    fn source_account(
+    pub(super) fn source_account(
         account_ids: &[AccountUuid],
         from_account: u8,
     ) -> Result<(u8, AccountUuid, LocalNetwork)> {
@@ -381,6 +381,29 @@ impl RealWallet {
         T: Send + 'static,
         F: FnOnce(PreparedPayment) -> Result<T> + Send + 'static,
     {
+        if source_pool == "pq_transparent"
+            || payments
+                .iter()
+                .any(|payment| pq::is_pq_destination(&payment.destination))
+        {
+            let [payment] = &payments[..] else {
+                bail!("a post-quantum transparent payment pays exactly one recipient");
+            };
+            if payment.memo.is_some() {
+                return Err(PaymentError::TransparentMemo.into());
+            }
+            let prepared = self
+                .prepare_pq_payment(
+                    activity_id,
+                    replacement_txid,
+                    from_account,
+                    source_pool,
+                    &payment.destination,
+                    payment.amount_zatoshi,
+                )
+                .await?;
+            return record(prepared);
+        }
         let activity_id = activity_id.map(str::to_owned);
         let replacement_txid = replacement_txid.map(str::to_owned);
         let seed_hex = seed_hex.to_owned();
@@ -489,6 +512,9 @@ impl RealWallet {
         source_pool: &str,
         destination: &str,
     ) -> Result<SendQuote> {
+        if source_pool == "pq_transparent" || pq::is_pq_destination(destination) {
+            return self.pq_quote(from_account, source_pool, destination).await;
+        }
         let (_, account_id, params, recipient) =
             Self::send_input(&self.account_ids, from_account, destination)?;
         let source_pool = source_pool.to_owned();
@@ -633,7 +659,7 @@ impl RealWallet {
                 Ok(_) => bail!("a send of the entire balance proposed cleanly"),
             }
         } else {
-            bail!("source pool must be transparent or ironwood")
+            bail!("source pool must be transparent, ironwood or pq_transparent")
         }
     }
 }

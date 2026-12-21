@@ -890,3 +890,47 @@ fn run_rejects_unknown_options_before_the_command() {
         );
     }
 }
+
+#[test]
+fn sends_accept_the_post_quantum_transparent_pool() {
+    let cli = Cli::try_parse_from([
+        "ths",
+        "wallet",
+        "send",
+        "--from",
+        "2",
+        "--to",
+        "3",
+        "--amount",
+        "0.3",
+        "--source-pool",
+        "pq_transparent",
+        "--destination-pool",
+        "ironwood",
+    ])
+    .unwrap();
+    let Some(Command::Wallet {
+        action: WalletCommand::Send(args),
+    }) = cli.command
+    else {
+        panic!("expected ths wallet send");
+    };
+    assert_eq!(args.source_pool, Pool::PqTransparent);
+    assert_eq!(args.source_pool.as_str(), "pq_transparent");
+    assert!(
+        Cli::try_parse_from([
+            "ths",
+            "wallet",
+            "send",
+            "--from",
+            "1",
+            "--to",
+            "2",
+            "--amount",
+            "1",
+            "--source-pool",
+            "bonsai"
+        ])
+        .is_err()
+    );
+}

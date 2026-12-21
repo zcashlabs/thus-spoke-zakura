@@ -264,7 +264,10 @@ fn resolve_uri_payment(store: &Store, payment: &Payment) -> ApiResult<PaymentUri
 fn development_account_for(store: &Store, address: &str) -> anyhow::Result<Option<u8>> {
     for id in 1..=USER_ACCOUNT_COUNT {
         let account = store.account(id)?;
-        if account.unified_address == address || account.transparent_address == address {
+        if account.unified_address == address
+            || account.transparent_address == address
+            || account.pq_transparent_address.as_deref() == Some(address)
+        {
             return Ok(Some(id));
         }
     }
@@ -336,11 +339,9 @@ pub(crate) async fn send_quote(
     // The fee depends only on the destination's receiver kinds, which every
     // account shares, so the source account's own address quotes the same fee.
     let destination = state.0.store.account(req.from_account)?;
-    let address = if req.destination_pool == "transparent" {
-        destination.transparent_address
-    } else {
-        destination.unified_address
-    };
+    let address = destination
+        .address_for_pool(&req.destination_pool)
+        .map_err(|error| ApiError::bad_request(format!("{error:#}")))?;
     let mut quote = state
         .0
         .wallet
@@ -442,6 +443,7 @@ pub(crate) async fn parse_faucet_address(
 fn faucet_destination_pool(address: &Address) -> Option<&'static str> {
     match address {
         Address::Transparent(_) => Some("transparent"),
+        Address::Unified(unified) if is_pq_only(unified) => Some("pq_transparent"),
         Address::Unified(unified) if unified.has_orchard() => Some("ironwood"),
         Address::Unified(unified) if unified.has_sapling() => None,
         Address::Unified(unified) if unified.has_transparent() => Some("transparent"),
@@ -473,6 +475,9 @@ fn internal_faucet_destination(
         }
         if account.unified_address == address {
             return Ok(Some((account.id, "ironwood")));
+        }
+        if account.pq_transparent_address.as_deref() == Some(address) {
+            return Ok(Some((account.id, "pq_transparent")));
         }
     }
     Ok(None)
@@ -540,6 +545,10 @@ fn stored_address_faucet(
     let (address, pool) = match activity.destination_pool.as_str() {
         "transparent" => (account.transparent_address, "transparent"),
         "ironwood" => (account.unified_address, "ironwood"),
+        "pq_transparent" => (
+            account.address_for_pool("pq_transparent")?,
+            "pq_transparent",
+        ),
         pool => anyhow::bail!("faucet has unsupported destination pool {pool}"),
     };
     faucet_address_response(address, pool, activity).map(Some)
@@ -660,14 +669,14 @@ fn require_non_dust_amount(amount_zatoshi: u64, transparent: bool) -> ApiResult<
 
 fn require_pool(pool: &str, field: &str) -> ApiResult<()> {
     match pool {
-        "transparent" | "ironwood" => Ok(()),
+        "transparent" | "ironwood" | "pq_transparent" => Ok(()),
         // NU6.3 is active from block 1, so the Orchard pool can neither receive
         // nor hold funds on this chain.
         "orchard" => Err(ApiError::bad_request(format!(
             "{field} orchard is unavailable: NU6.3 is active and Orchard no longer accepts deposits; use ironwood"
         ))),
         _ => Err(ApiError::bad_request(format!(
-            "{field} must be transparent or ironwood"
+            "{field} must be transparent, ironwood or pq_transparent"
         ))),
     }
 }
@@ -758,9 +767,16 @@ fn require_faucet_address(value: &str) -> ApiResult<Address> {
 
 /// Returns the pool a payment to `value` lands in. Ironwood shares the Orchard
 /// receiver, so a unified address needs one to receive shielded funds.
+/// A `tu` address whose only payable receiver is post-quantum (NU8, ZIP 273). One
+/// that also has an Orchard receiver is paid into Ironwood, which senders prefer.
+fn is_pq_only(address: &zcash_keys::address::UnifiedAddress) -> bool {
+    address.has_pq_transparent() && !address.has_orchard() && !address.has_sapling()
+}
+
 fn require_send_address(value: &str) -> ApiResult<&'static str> {
     match Address::decode(&regtest_network(), value) {
         Some(Address::Unified(address)) if address.has_orchard() => Ok("ironwood"),
+        Some(Address::Unified(address)) if is_pq_only(&address) => Ok("pq_transparent"),
         Some(Address::Transparent(_)) => Ok("transparent"),
         Some(Address::Unified(_)) => Err(ApiError::bad_request(
             "unified destination must include an Ironwood receiver",

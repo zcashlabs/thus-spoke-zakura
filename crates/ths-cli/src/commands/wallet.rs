@@ -6,11 +6,14 @@ use crate::{
     runtime::{InstanceName, Runtime},
 };
 
-/// Regtest unified addresses start with `u` and transparent ones with `t`. The
-/// server validates the address itself and rejects one that cannot receive into
-/// the chosen pool, so only the pool is inferred here.
+/// Regtest unified addresses start with `u`, post-quantum transparent ones with
+/// `tu` (ZIP 316 Revision 2), and transparent ones with `t`. The server validates
+/// the address itself and rejects one that cannot receive into the chosen pool, so
+/// only the pool is inferred here.
 fn address_pool(address: &str) -> Pool {
-    if address.starts_with('t') {
+    if address.starts_with("tu") {
+        Pool::PqTransparent
+    } else if address.starts_with('t') {
         Pool::Transparent
     } else {
         Pool::Ironwood
@@ -21,7 +24,7 @@ fn check_send(args: &SendArgs) -> Result<()> {
     if args.to == Some(args.from) && args.source_pool == args.destination_pool {
         bail!("choose a different --to account or a different --destination-pool");
     }
-    if args.memo.is_some() && args.destination_pool == Pool::Transparent {
+    if args.memo.is_some() && args.destination_pool != Pool::Ironwood {
         if args.to_address.is_some() {
             bail!(
                 "--memo requires an address that can receive Ironwood; transparent outputs cannot carry a memo"

@@ -158,3 +158,50 @@ fn existing_store_exports_user_viewing_keys_without_migration() {
     let reopened = Store::open(&path).unwrap();
     assert!(users == reopened.user_accounts().unwrap());
 }
+
+#[test]
+fn post_quantum_addresses_are_recorded_once_and_read_back() {
+    let store = Store::open(":memory:").unwrap();
+    store.initialize().unwrap();
+    assert_eq!(store.account(2).unwrap().pq_transparent_address, None);
+    store
+        .record_pq_transparent_address(2, "turegtest1account2")
+        .unwrap();
+    // The wallet reports the same issued address on every snapshot.
+    store
+        .record_pq_transparent_address(2, "turegtest1account2")
+        .unwrap();
+    assert_eq!(
+        store.account(2).unwrap().pq_transparent_address.as_deref(),
+        Some("turegtest1account2")
+    );
+    assert_eq!(
+        store.accounts().unwrap()[1]
+            .pq_transparent_address
+            .as_deref(),
+        Some("turegtest1account2")
+    );
+    assert_eq!(store.account(3).unwrap().pq_transparent_address, None);
+    let error = store
+        .record_pq_transparent_address(2, "turegtest1other")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("already has post-quantum transparent address"),
+        "{error}"
+    );
+    let account = store.account(2).unwrap();
+    assert_eq!(
+        account.address_for_pool("pq_transparent").unwrap(),
+        "turegtest1account2"
+    );
+    assert!(
+        store
+            .account(3)
+            .unwrap()
+            .address_for_pool("pq_transparent")
+            .unwrap_err()
+            .to_string()
+            .contains("has no post-quantum transparent address yet")
+    );
+}

@@ -138,6 +138,7 @@ async fn canonical_balances_ignore_unmined_effects_without_deleting_them() {
         account_ids: vec![st.test_account().unwrap().id()],
         lightwalletd: String::new(),
         wallet_path: path.clone(),
+        seed: Arc::new(SecretVec::new(vec![0; 32])),
     };
     let store = crate::db::Store::open(dir.path().join("ths.db")).unwrap();
     store.initialize().unwrap();
@@ -805,6 +806,7 @@ fn file_wallet(
         account_ids,
         lightwalletd: String::new(),
         wallet_path: path,
+        seed: Arc::new(SecretVec::new(vec![0; 32])),
     }
 }
 

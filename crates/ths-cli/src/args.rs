@@ -422,6 +422,9 @@ impl CompletionShell {
 pub(crate) enum Pool {
     Ironwood,
     Transparent,
+    /// NU8 post-quantum transparent coins, locked to a Bonsai key.
+    #[value(name = "pq_transparent")]
+    PqTransparent,
 }
 
 impl Pool {
@@ -429,6 +432,7 @@ impl Pool {
         match self {
             Pool::Ironwood => "ironwood",
             Pool::Transparent => "transparent",
+            Pool::PqTransparent => "pq_transparent",
         }
     }
 }

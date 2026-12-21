@@ -206,6 +206,8 @@ async fn insufficient_funds_discovers_only_the_needed_mature_reward_and_retries(
         unified_full_viewing_key: None,
         transparent_zatoshi: 0,
         ironwood_zatoshi: 0,
+        pq_transparent_address: None,
+        pq_transparent_zatoshi: 0,
     };
 
     let prepared = prepare_with_replenishment(
@@ -252,6 +254,8 @@ fn treasury_account() -> Account {
         unified_full_viewing_key: None,
         transparent_zatoshi: 0,
         ironwood_zatoshi: 100_010_000,
+        pq_transparent_address: None,
+        pq_transparent_zatoshi: 0,
     }
 }
 

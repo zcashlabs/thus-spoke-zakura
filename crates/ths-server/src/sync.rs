@@ -180,6 +180,13 @@ impl AppState {
         };
         let mut accounts = self.0.store.accounts()?;
         self.0.wallet.apply_balances(&mut accounts).await?;
+        for account in &accounts {
+            if let Some(address) = &account.pq_transparent_address {
+                self.0
+                    .store
+                    .record_pq_transparent_address(account.id, address)?;
+            }
+        }
         let scanned = self.0.wallet.scanned_checkpoint().await?;
         let rpc = &self.0.rpc;
         let observed = attempt

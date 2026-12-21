@@ -161,6 +161,12 @@ pub async fn sync_wallet(
     }
     enhance_transactions(wallet, &mut client, deadline).await?;
     transparent_history::synchronize(wallet, rpc, &mut client, deadline).await?;
+    within_deadline(
+        deadline,
+        "discovering post-quantum transparent coins",
+        wallet.sync_pq_transparent(),
+    )
+    .await?;
     check_deadline(deadline)
 }
 

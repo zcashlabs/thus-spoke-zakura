@@ -677,6 +677,11 @@ fn external_faucet_pool(address: &str) -> &'static str {
     match Address::decode(&regtest_network(), address) {
         Some(Address::Transparent(_)) => "transparent",
         Some(Address::Unified(unified)) if unified.has_orchard() => "ironwood",
+        Some(Address::Unified(unified))
+            if unified.has_pq_transparent() && !unified.has_sapling() =>
+        {
+            "pq_transparent"
+        }
         Some(Address::Unified(unified)) if unified.has_transparent() && !unified.has_sapling() => {
             "transparent"
         }

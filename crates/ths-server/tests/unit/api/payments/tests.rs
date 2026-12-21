@@ -999,11 +999,11 @@ async fn send_quote_rejects_unknown_pools_as_bad_requests() {
     for (body, message) in [
         (
             json!({"from_account": 1, "source_pool": "sapling", "destination_pool": "ironwood"}),
-            "source_pool must be transparent or ironwood",
+            "source_pool must be transparent, ironwood or pq_transparent",
         ),
         (
             json!({"from_account": 1, "source_pool": "ironwood", "destination_pool": "sapling"}),
-            "destination_pool must be transparent or ironwood",
+            "destination_pool must be transparent, ironwood or pq_transparent",
         ),
     ] {
         let response = app

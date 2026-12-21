@@ -128,6 +128,49 @@ async fn decodes_a_v7_coinbase_with_its_coinbase_bundle() {
     );
 }
 
+/// A v7 payment Zakura 1.10.2 mined on an NU8 Regtest chain: one Bonsai-signed
+/// post-quantum input pays 0.2 ZEC to a t-address and returns 0.4989 ZEC of change to
+/// the spent post-quantum key, for a 50,000-zatoshi fee.
+const PQ_TRANSPARENT_V7: &str = include_str!("../../../support/fixtures/pq_transparent_v7.hex");
+
+#[tokio::test]
+async fn decodes_post_quantum_inputs_outputs_and_the_stated_fee() {
+    let (state, _dir) = state_with_local_wallet();
+    let (status, decoded) = post_decode(state, PQ_TRANSPARENT_V7.trim()).await;
+
+    assert_eq!(status, StatusCode::OK, "{decoded}");
+    assert_eq!(
+        decoded["txid"],
+        "681d00baedf5f85b655a39561d1ed844f3274ec8c64e3e5b3874edd3ee3d0d3c"
+    );
+    assert_eq!(decoded["version"], 7);
+    assert_eq!(decoded["branch_id"], "0x42e13092");
+    assert_eq!(decoded["transparent_inputs"], json!([]));
+    assert_eq!(
+        decoded["transparent_outputs"],
+        json!([{"value_zatoshi": 20_000_000, "script_pubkey": "76a91426ede1ee8ab85c629eb9353ba8b0c3e437675af188ac"}])
+    );
+    assert_eq!(
+        decoded["pq_transparent_inputs"],
+        json!([{"txid": "4749a956b65e528ea81a9b02bb79c5803ae4adbc1a6e330cf53f794ab3cb82e6", "vout": 0}])
+    );
+    // A post-quantum output's index continues after the legacy outputs (ZIP 273).
+    assert_eq!(
+        decoded["pq_transparent_outputs"],
+        json!([{
+            "vout": 1,
+            "value_zatoshi": 49_890_000,
+            "format": 0,
+            "scheme": 1,
+            "commitment": "90582eb31c07749dc3e5cf5fa0e0aa8d84801c32e0f06001a16437a82226b272",
+        }])
+    );
+    assert_eq!(
+        decoded["v7"],
+        json!({"fee_zatoshi": 50_000, "nsm_zatoshi": 0, "coinbase": null})
+    );
+}
+
 #[tokio::test]
 async fn earlier_versions_report_no_v7_fields() {
     let (state, _dir) = state_with_local_wallet();
