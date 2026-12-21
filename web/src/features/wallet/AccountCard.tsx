@@ -36,7 +36,7 @@ export function AccountCard({ account, index = 0 }: { account: Account; index?: 
         />
       </header>
 
-      <dl className="my-4 grid grid-cols-2 gap-3">
+      <dl className="my-4 grid grid-cols-3 gap-3">
         <div>
           <dt className="text-accent text-[11px] font-bold tracking-[0.1em] uppercase">Ironwood</dt>
           <dd className="mt-0.5">
@@ -53,6 +53,20 @@ export function AccountCard({ account, index = 0 }: { account: Account; index?: 
           <dd className="mt-0.5">
             <ZecAmount
               zatoshi={account.transparent_zatoshi}
+              className="text-ink text-[13px] font-bold"
+            />
+          </dd>
+        </div>
+        <div className="border-line border-l pl-3">
+          <dt
+            className="text-ink-muted text-[11px] font-bold tracking-[0.1em] uppercase"
+            title="Post-quantum transparent (NU8, Bonsai)"
+          >
+            PQ
+          </dt>
+          <dd className="mt-0.5">
+            <ZecAmount
+              zatoshi={account.pq_transparent_zatoshi}
               className="text-ink text-[13px] font-bold"
             />
           </dd>

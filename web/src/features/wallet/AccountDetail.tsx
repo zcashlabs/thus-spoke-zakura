@@ -58,6 +58,15 @@ export function AccountDetail() {
                   copyLabel: 'transparent address',
                   value: account.transparent_address,
                 },
+                ...(account.pq_transparent_address
+                  ? [
+                      {
+                        label: 'PQ transparent (Bonsai) address',
+                        copyLabel: 'post-quantum transparent address',
+                        value: account.pq_transparent_address,
+                      },
+                    ]
+                  : []),
                 ...(account.unified_full_viewing_key
                   ? [
                       {
@@ -82,7 +91,8 @@ export function AccountDetail() {
             </dl>
             <PanelNote>
               These identities belong to this local development account. Its unified address has no
-              public chain-history page.
+              public chain-history page. The post-quantum (NU8) address appears once NU8 is active
+              and receives transparent coins that only a Bonsai signature can spend.
             </PanelNote>
           </Panel>
           <Link

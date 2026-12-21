@@ -6,7 +6,7 @@ import { Dialog } from '@/components/ui/Dialog';
 import { Button } from '@/components/ui/Button';
 import { Field } from '@/components/ui/Field';
 import { useToast } from '@/components/ui/toast-context';
-import { api, errorMessage, type Account, type PaymentUri } from '@/lib/api';
+import { api, errorMessage, type Account, type PaymentUri, type Pool } from '@/lib/api';
 import { shortHash } from '@/lib/format';
 import { formatZec, formatZecAmount } from '@/lib/money';
 import {
@@ -30,7 +30,7 @@ import {
 import { controlStyles } from '@/components/ui/control-styles';
 import { cn } from '@/lib/cn';
 import { SelectField } from './fields';
-import { POOL_OPTIONS, accountOptions } from './field-options';
+import { POOL_OPTIONS, accountOptions, poolBalance } from './field-options';
 import { PaymentWarning } from './PaymentStatus';
 
 /** Anchor blocks one Max press mines, matching `MAX_ANCHOR_BLOCKS` in the CLI. */
@@ -55,7 +55,7 @@ export function SendDialog({
   const paymentUriRevision = useRef(0);
   const verifiedAddress = useRef<{
     address: string;
-    destination_pool: 'ironwood' | 'transparent';
+    destination_pool: Pool;
   } | null>(null);
   const [paymentUriNeedsApply, setPaymentUriNeedsApply] = useState(false);
   const {
@@ -206,11 +206,13 @@ export function SendDialog({
 
   // The server validates the full address before a new payment. The prefix
   // selects the quote pool while the address is being entered.
-  const addressPool = /^t/.test(toAddress.trim())
-    ? 'transparent'
-    : /^uregtest1/.test(toAddress.trim())
-      ? 'ironwood'
-      : undefined;
+  const addressPool = /^turegtest1/.test(toAddress.trim())
+    ? 'pq_transparent'
+    : /^t/.test(toAddress.trim())
+      ? 'transparent'
+      : /^uregtest1/.test(toAddress.trim())
+        ? 'ironwood'
+        : undefined;
   useEffect(() => {
     if (toAccount === ADDRESS_DESTINATION && addressPool && destinationPool !== addressPool) {
       form.setValue('destination_pool', addressPool, {
@@ -229,12 +231,7 @@ export function SendDialog({
   }, [memoEnabled, form]);
 
   const source = accounts.find((account) => account.id === Number(fromAccount));
-  const available =
-    source === undefined
-      ? 0n
-      : sourcePool === 'ironwood'
-        ? source.ironwood_zatoshi
-        : source.transparent_zatoshi;
+  const available = source === undefined ? 0n : poolBalance(source, sourcePool);
 
   // The quote is a dry-run proposal, so its fee reflects real input selection.
   const quote = useSendQuote({
@@ -627,11 +624,9 @@ export function SendDialog({
             <Field label="Destination pool" hint="Chosen from the address.">
               {() => (
                 <p className="text-ink-muted py-2 text-[13px]">
-                  {addressPool === 'transparent'
-                    ? 'Transparent (public)'
-                    : addressPool === 'ironwood'
-                      ? 'Ironwood (shielded)'
-                      : 'Enter a Regtest address'}
+                  {(addressPool &&
+                    POOL_OPTIONS.find((option) => option.value === addressPool)?.label) ??
+                    'Enter a Regtest address'}
                 </p>
               )}
             </Field>
@@ -649,7 +644,7 @@ export function SendDialog({
         {toAccount === ADDRESS_DESTINATION && (
           <Field
             label="Destination address"
-            hint="A unified (Ironwood) or transparent Regtest address."
+            hint="A unified (Ironwood), post-quantum (turegtest) or transparent Regtest address."
             error={form.formState.errors.to_address?.message}
           >
             {(aria) => (

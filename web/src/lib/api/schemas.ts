@@ -21,7 +21,8 @@ const signedZatoshi = z
   .int()
   .transform((value) => BigInt(value));
 
-export const poolSchema = z.enum(['transparent', 'ironwood']);
+/** `pq_transparent` holds NU8 post-quantum transparent coins, locked to a Bonsai key. */
+export const poolSchema = z.enum(['transparent', 'ironwood', 'pq_transparent']);
 export type Pool = z.infer<typeof poolSchema>;
 
 export const accountSchema = z.object({
@@ -32,6 +33,13 @@ export const accountSchema = z.object({
   unified_full_viewing_key: z.string().optional(),
   transparent_zatoshi: zatoshi,
   ironwood_zatoshi: zatoshi,
+  /**
+   * The NU8 post-quantum transparent (Bonsai) `tu` address. Null until NU8 is
+   * active and the wallet has discovered the account's key; absent on servers
+   * without NU8 support.
+   */
+  pq_transparent_address: z.string().nullable().default(null),
+  pq_transparent_zatoshi: zatoshi.default(0n),
 });
 export type Account = z.infer<typeof accountSchema>;
 

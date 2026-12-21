@@ -111,7 +111,8 @@ export function WalletPage() {
   const { openRequest, openSend } = useWalletActions();
 
   const total = (accounts.data ?? []).reduce(
-    (sum, account) => sum + account.ironwood_zatoshi + account.transparent_zatoshi,
+    (sum, account) =>
+      sum + account.ironwood_zatoshi + account.transparent_zatoshi + account.pq_transparent_zatoshi,
     0n,
   );
 
