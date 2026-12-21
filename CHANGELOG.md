@@ -20,6 +20,12 @@ For earlier releases, see [GitHub Releases](https://github.com/zcashlabs/thus-sp
   transparent inputs by size. `POST /api/v1/transactions/decode` reads v7
   transactions, including their post-quantum inputs and outputs, explicit fee
   and NSM amount.
+- **Post-quantum transparent (Bonsai) payments:** Once NU8 is active, each
+  account shows a `turegtest` post-quantum address and its
+  `pq_transparent_zatoshi` balance. The `pq_transparent` pool works in the
+  faucet, sends and quotes from the API, CLI and dashboard: Ironwood to a
+  post-quantum address, and post-quantum coins to Ironwood, transparent or
+  post-quantum addresses.
 
 ## v0.5.1
 

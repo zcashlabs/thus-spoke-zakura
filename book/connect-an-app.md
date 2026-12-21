@@ -106,9 +106,11 @@ check the Network page and logs. In a healthy ready instance, the example
 prints only user Accounts 1–5. `100000000` zatoshi is 1 ZEC.
 
 `GET /api/v1/accounts` carries more than balances. Each account object also
-has `name`, `unified_address`, `transparent_address`, and
-`unified_full_viewing_key`. The addresses are what you pay from outside the
-dashboard; the viewing key lets an external wallet read the Ironwood memos
+has `name`, `unified_address`, `transparent_address`,
+`unified_full_viewing_key`, and, once NU8 is active, the post-quantum
+`pq_transparent_address` with its `pq_transparent_zatoshi` balance (see
+[post-quantum transparent payments](accounts-and-balances.md#post-quantum-transparent-payments-nu8)).
+The addresses are what you pay from outside the dashboard; the viewing key lets an external wallet read the Ironwood memos
 sent to that account. Inside this environment, the Explorer's
 **Decrypt actions** button and
 [`GET /api/v1/transactions/{txid}/wallet`](#read-what-the-wallet-recorded-about-a-transaction)

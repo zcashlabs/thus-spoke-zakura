@@ -614,9 +614,11 @@ Pass `--json` for machine-readable output.
 ### `ths wallet balances`
 
 Prints accounts 1–5 with their transparent and Ironwood balances in ZEC and the
-addresses that receive them. With `--json`, balances are integer zatoshi and
-the array contains `id`, both addresses, `transparent_zatoshi`, and
-`ironwood_zatoshi`. The command first requires `wallet_sync.state: ready`;
+addresses that receive them, and, once NU8 is active, a `PQ (Bonsai)` line with
+the post-quantum transparent balance and `turegtest` address. With `--json`,
+balances are integer zatoshi and the array contains `id`, the addresses,
+`transparent_zatoshi`, `ironwood_zatoshi`, `pq_transparent_address` (absent
+before NU8), and `pq_transparent_zatoshi`. The command first requires `wallet_sync.state: ready`;
 syncing or failed scans exit nonzero instead of printing stale balances.
 This is not a full settlement test: use `ths wait` if node/index/wallet
 alignment is required.
@@ -735,10 +737,11 @@ the dashboard's **Send ZEC** dialog uses for its **Max** button
 
 - `--from <N>` (required): account index, 1–5. The treasury account cannot be
   quoted.
-- `--source-pool <ironwood|transparent>` (required): pool the send would spend
-  from.
-- `--destination-pool <ironwood|transparent>` (required): pool the send would
-  pay into. Both pools are required because the fee depends on the route.
+- `--source-pool <ironwood|transparent|pq_transparent>` (required): pool the
+  send would spend from.
+- `--destination-pool <ironwood|transparent|pq_transparent>` (required): pool
+  the send would pay into. Both pools are required because the fee depends on
+  the route. See [post-quantum transparent payments](accounts-and-balances.md#post-quantum-transparent-payments-nu8).
 
 ```console
 ths wallet quote --from 1 --source-pool ironwood --destination-pool ironwood
@@ -793,7 +796,9 @@ Funds one or more accounts from the treasury faucet in a single command.
   transaction for the full `--amount`.
 - `--amount <ZEC>`: amount to send to **each** account (default `1`, maximum
   `5`, matching the dashboard faucet's per-request limit).
-- `--pool <ironwood|transparent>`: which balance to fund (default `ironwood`).
+- `--pool <ironwood|transparent|pq_transparent>`: which balance to fund
+  (default `ironwood`). `pq_transparent` pays the account's post-quantum
+  address from the treasury's Ironwood funds.
 
 ```console
 # Fund accounts 1, 2, 3, and 5 with 3 ZEC each (shielded)
@@ -844,10 +849,11 @@ the dashboard's **Send ZEC** dialog and uses the same endpoint
   Spendable source funds must cover an explicit
   amount plus the fee; use the quote's `max_zatoshi` as the ceiling, rather
   than the displayed balance. See [`ths wallet quote`](#ths-wallet-quote---from-n---source-pool-pool---destination-pool-pool).
-- `--source-pool <ironwood|transparent>`: pool to spend from (default
-  `ironwood`).
-- `--destination-pool <ironwood|transparent>`: pool the destination account
-  receives into (default `ironwood`).
+- `--source-pool <ironwood|transparent|pq_transparent>`: pool to spend from
+  (default `ironwood`).
+- `--destination-pool <ironwood|transparent|pq_transparent>`: pool the
+  destination account receives into (default `ironwood`). A `--to-address`
+  that starts with `tu` is paid as a post-quantum transparent address.
 - `--memo <TEXT>`: optional memo for the recipient. See [Memos](#memos).
 
 ```console
