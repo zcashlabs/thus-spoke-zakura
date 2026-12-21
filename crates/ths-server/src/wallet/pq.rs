@@ -219,9 +219,9 @@ impl RealWallet {
                 // An index that stays behind leaves discovery to the next synchronization,
                 // and the snapshot keeps the post-quantum values it last published.
                 for account_id in account_ids {
-                    if sync_account(db, &mut client, account_id, &seed, target)
-                        .await
-                        .is_err()
+                    if sync_account_when_indexed(db, &mut client, account_id, &seed, target)
+                        .await?
+                        .is_none()
                     {
                         tracing::warn!(
                             account = %account_id.expose_uuid(),
@@ -484,7 +484,28 @@ async fn try_sync_account(
     }
 }
 
-/// [`try_sync_account`] for a payment, which needs discovery at the current tip.
+/// [`try_sync_account`], waiting up to [`INDEX_CATCH_UP`] for lightwalletd to index
+/// the wallet's tip. Returns `None` if it still has not.
+async fn sync_account_when_indexed(
+    db: &mut Db,
+    client: &mut CompactTxStreamerClient<Channel>,
+    account_id: AccountUuid,
+    seed: &SecretVec<u8>,
+    target: BlockHeight,
+) -> Result<Option<zcash_client_backend::proto::service::BlockId>> {
+    let deadline = tokio::time::Instant::now() + INDEX_CATCH_UP;
+    loop {
+        if let Some(tip) = try_sync_account(db, client, account_id, seed, target).await? {
+            return Ok(Some(tip));
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Ok(None);
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+/// Discovery for a payment, which needs it at the current tip.
 async fn sync_account(
     db: &mut Db,
     client: &mut CompactTxStreamerClient<Channel>,
@@ -492,17 +513,9 @@ async fn sync_account(
     seed: &SecretVec<u8>,
     target: BlockHeight,
 ) -> Result<zcash_client_backend::proto::service::BlockId> {
-    let deadline = tokio::time::Instant::now() + INDEX_CATCH_UP;
-    loop {
-        if let Some(tip) = try_sync_account(db, client, account_id, seed, target).await? {
-            return Ok(tip);
-        }
-        anyhow::ensure!(
-            tokio::time::Instant::now() < deadline,
-            "lightwalletd has not indexed the wallet's tip; retry once it catches up"
-        );
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
+    sync_account_when_indexed(db, client, account_id, seed, target)
+        .await?
+        .context("lightwalletd has not indexed the wallet's tip; retry once it catches up")
 }
 
 #[allow(clippy::too_many_arguments)]

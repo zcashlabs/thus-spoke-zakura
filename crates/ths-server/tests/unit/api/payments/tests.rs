@@ -2327,3 +2327,50 @@ async fn post_quantum_payments_wait_for_the_accounts_address_at_admission() {
             .is_none()
     );
 }
+
+#[tokio::test]
+async fn payment_uris_with_a_post_quantum_part_pay_one_recipient() {
+    let (state, _dir) = offline_state();
+    state
+        .0
+        .store
+        .record_pq_transparent_address(2, ACCOUNT_2_PQ)
+        .unwrap();
+    let account_3 = state.0.store.account(3).unwrap().unified_address;
+    let batch =
+        format!("zcash:?address={ACCOUNT_2_PQ}&amount=0.1&address.1={account_3}&amount.1=0.2");
+    for source_pool in ["ironwood", "pq_transparent"] {
+        let (status, response) = api_request(
+            &state,
+            "POST",
+            "/api/v1/send",
+            json!({"from_account": 1, "source_pool": source_pool, "uri": batch,
+                "idempotency_key": format!("pq-batch-{source_pool}")}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
+        assert_eq!(
+            response["error"]["message"],
+            "a post-quantum transparent payment pays exactly one recipient"
+        );
+    }
+    // A single post-quantum recipient still needs the sender's post-quantum address.
+    let (status, response) = api_request(
+        &state,
+        "POST",
+        "/api/v1/send",
+        json!({"from_account": 1, "source_pool": "ironwood",
+            "uri": format!("zcash:{ACCOUNT_2_PQ}?amount=0.1"),
+            "idempotency_key": "pq-single-uri-before-sync"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
+    assert!(
+        response["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Account 1 has no post-quantum transparent address yet"),
+        "{response}"
+    );
+    assert!(state.0.store.activities(10).unwrap().is_empty());
+}

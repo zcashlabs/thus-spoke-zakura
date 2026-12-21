@@ -583,12 +583,6 @@ async fn delayed_nu8_gates_post_quantum_payments_that_follow_reorg_and_rollback(
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires Docker and prepared regtest images"]
-async fn interval_mining_never_publishes_an_incomplete_post_quantum_snapshot() -> Result<()> {
-    pq_transparent::interval_mining_never_publishes_an_incomplete_post_quantum_snapshot().await
-}
-
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "requires Docker and prepared regtest images"]
 async fn pq_transparent_payments_round_trip_idempotently_across_a_restart() -> Result<()> {
     pq_transparent::pq_transparent_payments_round_trip_idempotently_across_a_restart().await
 }

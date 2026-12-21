@@ -131,6 +131,15 @@ fn send_uri(store: &Store, req: &SendRequest, uri: &str) -> ApiResult<PaymentRes
     let outputs = send_uri_outputs(store, req.from_account, &req.source_pool, uri)?;
     let pending = match outputs.as_slice() {
         [output] => {
+            if store.activity_for_key(&req.idempotency_key)?.is_none() {
+                require_pq_ready(
+                    store,
+                    Some(req.from_account),
+                    &req.source_pool,
+                    output.to_account,
+                    &output.destination_pool,
+                )?;
+            }
             let recipient = match (output.to_account, output.to_address.as_deref()) {
                 (Some(id), _) => Recipient::Account(id),
                 (None, Some(address)) => Recipient::Address(address),
@@ -245,6 +254,17 @@ fn send_uri_outputs(
             })
         })
         .collect::<ApiResult<Vec<_>>>()?;
+    // The SDK builds a post-quantum payment for exactly one recipient.
+    if outputs.len() > 1
+        && (source_pool == "pq_transparent"
+            || outputs
+                .iter()
+                .any(|output| output.destination_pool == "pq_transparent"))
+    {
+        return Err(ApiError::bad_request(
+            "a post-quantum transparent payment pays exactly one recipient",
+        ));
+    }
     outputs.sort();
     Ok(outputs)
 }
