@@ -68,9 +68,26 @@ export function summariseShielding(tx: Transaction): ShieldingSummary {
 export type FeeDisclosure =
   { kind: 'known'; zatoshi: bigint } | { kind: 'unknown'; reason: string } | { kind: 'coinbase' };
 
-/** The fee is the transparent input total minus outputs plus each pool's signed value balance. */
+/** The ZIP 248 bundle type of the fee bundle, whose delta is the negated fee (ZIP 2002). */
+const FEE_BUNDLE_TYPE = 5;
+
+/**
+ * A v7 transaction states its fee; for earlier versions it is the transparent
+ * input total minus outputs plus each pool's signed value balance.
+ */
 export function transactionFee(tx: Transaction): FeeDisclosure {
-  if (tx.vin.some((input) => input.coinbase !== undefined)) return { kind: 'coinbase' };
+  if (tx.coinbase !== undefined || tx.vin.some((input) => input.coinbase !== undefined)) {
+    return { kind: 'coinbase' };
+  }
+  const explicit = tx.valuePoolDeltas?.find(
+    (delta) => delta.bundleType === FEE_BUNDLE_TYPE && delta.bundleVariant === 0,
+  );
+  if (explicit !== undefined && Number.isSafeInteger(explicit.valueZat)) {
+    return { kind: 'known', zatoshi: -BigInt(explicit.valueZat) };
+  }
+  if (tx.pqvin?.length) {
+    return { kind: 'unknown', reason: 'A post-quantum input value is unavailable.' };
+  }
   if (tx.vjoinsplit?.length) {
     return { kind: 'unknown', reason: 'Legacy JoinSplit values are not available in this view.' };
   }

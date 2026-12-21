@@ -186,6 +186,8 @@ export const statusSchema = z.object({
   wallet_sync: walletSyncSchema.optional(),
   // Optional so a dashboard built before #450 still loads; absent on older servers.
   nu7_activation_height: z.number().int().nonnegative().optional(),
+  // Null when the chain never activates NU8; absent on servers without NU8 support.
+  nu8_activation_height: z.number().int().nonnegative().nullable().optional(),
 });
 export type Status = z.infer<typeof statusSchema>;
 
@@ -275,6 +277,25 @@ const txOutputsSchema = z
     message: 'transaction output indices must be unique',
   });
 
+/** A post-quantum transparent input of a v7 transaction (NU8). */
+export const pqInputSchema = z.looseObject({
+  txid: z.string(),
+  vout: z.number().int().nonnegative(),
+});
+export type PqInput = z.infer<typeof pqInputSchema>;
+
+/**
+ * A post-quantum transparent output. It has no script, only a commitment to
+ * the script that may spend it; `n` continues after the legacy outputs.
+ */
+export const pqOutputSchema = z.looseObject({
+  n: z.number().int().nonnegative(),
+  valueZat: z.number().int().optional(),
+  parameterSet: z.string().optional(),
+  commitment: z.string().optional(),
+});
+export type PqOutput = z.infer<typeof pqOutputSchema>;
+
 export const transactionSchema = z.looseObject({
   txid: z.string(),
   transparent_inputs_complete: z.boolean().optional(),
@@ -311,6 +332,27 @@ export const transactionSchema = z.looseObject({
     })
     .optional(),
   valueBalanceZat: z.number().optional(),
+  /** Post-quantum transparent inputs and outputs (NU8), absent when there are none. */
+  pqvin: z.array(pqInputSchema).optional(),
+  pqvout: z.array(pqOutputSchema).optional(),
+  /**
+   * A v7 coinbase (NU8) has no transparent inputs; its coinbase bundle marks it
+   * instead.
+   */
+  coinbase: z.looseObject({ blockHeight: z.number().int().optional() }).optional(),
+  /**
+   * Each v7 bundle's net change to the transparent transaction value pool.
+   * Bundle type 5 is the fee bundle (ZIP 2002): its delta is the negated fee.
+   */
+  valuePoolDeltas: z
+    .array(
+      z.looseObject({
+        bundleType: z.number().int(),
+        bundleVariant: z.number().int(),
+        valueZat: z.number().int(),
+      }),
+    )
+    .optional(),
   version: z.number().optional(),
   versiongroupid: z.string().optional(),
   expiryheight: z.number().int().optional(),

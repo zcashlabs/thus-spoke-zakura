@@ -143,6 +143,25 @@ describe('transactionFee', () => {
     });
   });
 
+  it('treats a v7 coinbase, which has no transparent inputs, as coinbase', () => {
+    expect(
+      transactionFee({ ...base, coinbase: { blockHeight: 2 }, vout: [output(208_333_333)] }),
+    ).toEqual({ kind: 'coinbase' });
+  });
+
+  it('reads the stated fee of a v7 transaction from its fee bundle', () => {
+    expect(
+      transactionFee({
+        ...base,
+        pqvin: [{ txid: 'b'.repeat(64), vout: 1 }],
+        valuePoolDeltas: [
+          { bundleType: 0, bundleVariant: 0, valueZat: 20_000 },
+          { bundleType: 5, bundleVariant: 0, valueZat: -20_000 },
+        ],
+      }),
+    ).toEqual({ kind: 'known', zatoshi: 20_000n });
+  });
+
   it('handles coinbase explicitly', () => {
     expect(
       transactionFee({ ...base, vin: [{ coinbase: '03' }], vout: [output(100_000_000)] }),
