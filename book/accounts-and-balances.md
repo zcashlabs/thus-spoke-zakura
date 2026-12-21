@@ -168,6 +168,10 @@ route. The server's signing request (a version 3 PCZT) never leaves the
 server, and the same idempotency keys and retries apply as for every other
 payment.
 
+Before NU8 is active, or until the wallet has discovered an account's key, a
+request that spends or pays a `pq_transparent` pool is refused with `400`. A
+post-quantum output must be at least 57 zatoshi.
+
 The current limits:
 
 - A PQ payment pays exactly one recipient and carries no memo.
@@ -176,6 +180,8 @@ The current limits:
 - Each account has one PQ address. Every payment to it is publicly linked to
   the others.
 - k-of-n post-quantum threshold (multisig) addresses (ZIP 48) are not offered.
+- An expired PQ payment keeps its coins reserved through the SDK's rewind
+  window, so its replacement can fail for lack of funds until then.
 
 ## Where faucet funds come from
 

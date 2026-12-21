@@ -454,3 +454,141 @@ pub(super) async fn delayed_nu8_activation_switches_branch_and_mines_a_v7_coinba
     let cleanup = fixture.shutdown().await;
     preserve_scenario_failure(scenario, cleanup)
 }
+
+pub(super) async fn delayed_nu8_gates_post_quantum_payments_that_follow_reorg_and_rollback()
+-> Result<()> {
+    use super::pq_transparent::{accounts, pay, pq_addresses, pq_balance, wait_pq_balance};
+    const ZEC: u64 = 100_000_000;
+    let mut fixture = RegtestStack::new(PathBuf::from(env!("CARGO_BIN_EXE_ths-server")))?;
+    fixture.configure_nu8_activation_height(NU8_HEIGHT as u32);
+    let scenario = async {
+        fixture.start().await?;
+        let client = Client::new();
+        let ready = tip_height(&chain(&client, &fixture).await?)?;
+        wait_settled_at(&client, &fixture, ready).await?;
+        let before = accounts(&client, &fixture).await?;
+        anyhow::ensure!(
+            before
+                .iter()
+                .all(|account| account["pq_transparent_address"].is_null()),
+            "accounts show post-quantum addresses before NU8: {before:?}"
+        );
+        let refused = client
+            .post(format!("{}/api/v1/faucet", fixture.api_url()))
+            .json(
+                &json!({"account_id": 2, "pool": "pq_transparent", "amount_zatoshi": ZEC,
+                "idempotency_key": "pq-faucet-before-nu8"}),
+            )
+            .send()
+            .await?;
+        anyhow::ensure!(
+            refused.status() == reqwest::StatusCode::BAD_REQUEST,
+            "a post-quantum faucet before NU8 was not refused at admission: {}",
+            refused.status()
+        );
+
+        mine_to(&client, &fixture, NU8_HEIGHT).await?;
+        wait_settled_at(&client, &fixture, NU8_HEIGHT).await?;
+        pq_addresses(&client, &fixture).await?;
+        let key = "pq-faucet-across-reorg";
+        let funded = pay(
+            &client,
+            &fixture,
+            "/api/v1/faucet",
+            json!({"account_id": 2, "pool": "pq_transparent", "amount_zatoshi": ZEC,
+                "idempotency_key": key}),
+        )
+        .await?;
+        let funded_height = block_height(
+            &client,
+            &fixture,
+            funded["block_hash"]
+                .as_str()
+                .context("faucet omitted its block")?,
+        )
+        .await?;
+        wait_pq_balance(&client, &fixture, 2, |balance| balance == ZEC).await?;
+
+        // Replace the funding block and keep its transactions: the v7 payment is mined
+        // again in the replacement, so it confirms once more and the coin is still there.
+        let tip = tip_height(&chain(&client, &fixture).await?)?;
+        let depth = tip - funded_height + 1;
+        let reorg: serde_json::Value = request_json(
+            &client,
+            fixture.api_url(),
+            "/api/v1/reorg",
+            Some(&json!({"depth": depth, "keep_txs": true})),
+            SEND_TIMEOUT,
+        )
+        .await
+        .context("reorganizing the post-quantum funding block")?;
+        wait_settled_at(&client, &fixture, tip).await?;
+        let funding = |client: &Client| {
+            let client = client.clone();
+            let url = format!(
+                "{}/api/v1/activity?idempotency_key={key}",
+                fixture.api_url()
+            );
+            async move {
+                let activity: Vec<serde_json::Value> = client.get(url).send().await?.json().await?;
+                anyhow::ensure!(
+                    activity.len() == 1,
+                    "funding has {} records",
+                    activity.len()
+                );
+                Ok::<_, anyhow::Error>(activity[0].clone())
+            }
+        };
+        let deadline = Instant::now() + SEND_TIMEOUT;
+        loop {
+            let record = funding(&client).await?;
+            let balance = pq_balance(&accounts(&client, &fixture).await?, 2)?;
+            if record["status"] == "confirmed"
+                && record["txid"] == funded["txid"]
+                && record["block_hash"] != funded["block_hash"]
+                && balance == ZEC
+            {
+                break;
+            }
+            anyhow::ensure!(
+                Instant::now() < deadline,
+                "post-quantum funding did not reconfirm once after the reorg ({reorg}): \
+                 {record}, balance {balance}"
+            );
+            tokio::time::sleep(RECOVERY_POLL_INTERVAL).await;
+        }
+
+        // A rollback drops the block and its transaction: the record turns unconfirmed
+        // and the canonical post-quantum balance returns to zero.
+        request_json::<serde_json::Value>(
+            &client,
+            fixture.api_url(),
+            "/api/v1/rollback",
+            Some(&json!({"depth": depth})),
+            SEND_TIMEOUT,
+        )
+        .await
+        .context("rolling back the post-quantum funding block")?;
+        wait_settled_at(&client, &fixture, funded_height - 1).await?;
+        let deadline = Instant::now() + SEND_TIMEOUT;
+        loop {
+            let record = funding(&client).await?;
+            let balance = pq_balance(&accounts(&client, &fixture).await?, 2)?;
+            if record["status"] == "unconfirmed" && balance == 0 {
+                break;
+            }
+            anyhow::ensure!(
+                Instant::now() < deadline,
+                "the rollback did not return post-quantum funding to canonical: \
+                 {record}, balance {balance}"
+            );
+            tokio::time::sleep(RECOVERY_POLL_INTERVAL).await;
+        }
+        assert_one_startup_funding(&client, &fixture).await?;
+        fixture.assert_running().await?;
+        Ok(())
+    }
+    .await;
+    let cleanup = fixture.shutdown().await;
+    preserve_scenario_failure(scenario, cleanup)
+}

@@ -28,7 +28,10 @@ fn nu8_network() -> LocalNetwork {
     }
 }
 
-async fn accounts(client: &Client, fixture: &RegtestStack) -> Result<Vec<serde_json::Value>> {
+pub(super) async fn accounts(
+    client: &Client,
+    fixture: &RegtestStack,
+) -> Result<Vec<serde_json::Value>> {
     request_json(
         client,
         fixture.api_url(),
@@ -39,7 +42,7 @@ async fn accounts(client: &Client, fixture: &RegtestStack) -> Result<Vec<serde_j
     .await
 }
 
-fn pq_balance(accounts: &[serde_json::Value], id: u8) -> Result<u64> {
+pub(super) fn pq_balance(accounts: &[serde_json::Value], id: u8) -> Result<u64> {
     accounts
         .iter()
         .find(|account| account["id"] == id)
@@ -49,7 +52,7 @@ fn pq_balance(accounts: &[serde_json::Value], id: u8) -> Result<u64> {
 
 /// Waits until every user account shows its post-quantum address, which the wallet
 /// issues once discovery of its Bonsai key completes.
-async fn pq_addresses(client: &Client, fixture: &RegtestStack) -> Result<Vec<String>> {
+pub(super) async fn pq_addresses(client: &Client, fixture: &RegtestStack) -> Result<Vec<String>> {
     let deadline = Instant::now() + SEND_TIMEOUT;
     loop {
         let addresses: Option<Vec<String>> = accounts(client, fixture)
@@ -80,7 +83,7 @@ async fn pq_addresses(client: &Client, fixture: &RegtestStack) -> Result<Vec<Str
 }
 
 /// Waits for the wallet snapshot to show `expected` post-quantum zatoshi for `id`.
-async fn wait_pq_balance(
+pub(super) async fn wait_pq_balance(
     client: &Client,
     fixture: &RegtestStack,
     id: u8,
@@ -100,7 +103,7 @@ async fn wait_pq_balance(
     }
 }
 
-async fn pay(
+pub(super) async fn pay(
     client: &Client,
     fixture: &RegtestStack,
     path: &str,
@@ -387,6 +390,51 @@ pub(super) async fn interrupted_pq_preparation_does_not_hold_the_next_payments_c
             version(&client, &fixture, txid).await? == 7,
             "the post-interruption payment is not a v7 transaction"
         );
+        fixture.assert_running().await?;
+        Ok(())
+    }
+    .await;
+    let cleanup = fixture.shutdown().await;
+    preserve_scenario_failure(scenario, cleanup)
+}
+
+/// With a block every second, lightwalletd often trails the wallet's tip, and
+/// post-quantum discovery waits a pass for it. The published snapshot keeps the
+/// last complete post-quantum values meanwhile instead of showing none.
+pub(super) async fn interval_mining_never_publishes_an_incomplete_post_quantum_snapshot()
+-> Result<()> {
+    let mut fixture = RegtestStack::new(PathBuf::from(env!("CARGO_BIN_EXE_ths-server")))?;
+    fixture.configure_mining("interval", Some(1));
+    let scenario = async {
+        fixture.start().await?;
+        let client = Client::new();
+        let addresses = pq_addresses(&client, &fixture).await?;
+        pay(
+            &client,
+            &fixture,
+            "/api/v1/faucet",
+            json!({"account_id": 2, "pool": "pq_transparent", "amount_zatoshi": ZEC,
+                "idempotency_key": "pq-faucet-interval-mining"}),
+        )
+        .await?;
+        wait_pq_balance(&client, &fixture, 2, |balance| balance == ZEC).await?;
+        for _ in 0..120 {
+            let accounts = accounts(&client, &fixture).await?;
+            let shown: Vec<_> = accounts
+                .iter()
+                .map(|account| {
+                    account["pq_transparent_address"]
+                        .as_str()
+                        .map(str::to_owned)
+                })
+                .collect();
+            anyhow::ensure!(
+                pq_balance(&accounts, 2)? == ZEC
+                    && shown == addresses.iter().cloned().map(Some).collect::<Vec<_>>(),
+                "a snapshot dropped post-quantum values: {accounts:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
         fixture.assert_running().await?;
         Ok(())
     }

@@ -577,7 +577,12 @@ impl RealWallet {
             account.ironwood_zatoshi = ironwood;
         }
         for (account, pq) in accounts.iter_mut().zip(self.pq_accounts().await?) {
-            account.pq_transparent_address = pq.address;
+            let Some(pq) = pq else {
+                continue;
+            };
+            if pq.address.is_some() {
+                account.pq_transparent_address = pq.address;
+            }
             account.pq_transparent_zatoshi = pq.balance_zatoshi;
         }
         Ok(())

@@ -76,18 +76,30 @@ pub(crate) fn is_pq_destination(destination: &str) -> bool {
     )
 }
 
-fn pq_error(error: SqliteClientError) -> anyhow::Error {
-    match error {
+/// The SDK refuses an underfunded post-quantum payment without naming amounts. The
+/// treasury shields as many rewards as the deficit needs, so the requirement adds a
+/// fee allowance: a Bonsai input alone costs about ten logical actions (ZIP 317
+/// revision 3), and shielding more than needed is harmless.
+const PQ_FEE_ALLOWANCE_ZATOSHI: u64 = 100_000;
+
+fn is_insufficient(error: &SqliteClientError) -> bool {
+    matches!(
+        error,
         SqliteClientError::PqTransparent(
             PqTransparentWalletError::InsufficientFunds
-            | PqTransparentWalletError::Payment(PqPaymentError::InsufficientFunds),
-        ) => anyhow::Error::new(PaymentError::InsufficientFunds {
-            available: 0,
-            required: 0,
-        }),
+                | PqTransparentWalletError::Payment(PqPaymentError::InsufficientFunds)
+        )
+    )
+}
+
+fn pq_error(error: SqliteClientError) -> anyhow::Error {
+    match error {
         SqliteClientError::PqTransparent(PqTransparentWalletError::Payment(
             PqPaymentError::Dust,
-        )) => anyhow::anyhow!("transparent outputs must be at least 54 zatoshi"),
+        )) => anyhow::anyhow!(
+            "the payment would create an output below its dust threshold (54 zatoshi for \
+             transparent and 57 for post-quantum outputs)"
+        ),
         SqliteClientError::PqTransparent(
             PqTransparentWalletError::Inactive
             | PqTransparentWalletError::Payment(PqPaymentError::Inactive),
@@ -204,12 +216,17 @@ impl RealWallet {
                     return Ok(());
                 };
                 let mut client = CompactTxStreamerClient::connect(lightwalletd).await?;
-                // An index that is behind leaves discovery to the next synchronization.
+                // An index that stays behind leaves discovery to the next synchronization,
+                // and the snapshot keeps the post-quantum values it last published.
                 for account_id in account_ids {
-                    if try_sync_account(db, &mut client, account_id, &seed, target)
-                        .await?
-                        .is_none()
+                    if sync_account(db, &mut client, account_id, &seed, target)
+                        .await
+                        .is_err()
                     {
+                        tracing::warn!(
+                            account = %account_id.expose_uuid(),
+                            "post-quantum discovery waits for lightwalletd to index the wallet's tip"
+                        );
                         break;
                     }
                 }
@@ -219,12 +236,14 @@ impl RealWallet {
         .await
     }
 
-    /// Each account's PQ transparent address and balance, in account order.
-    pub(crate) async fn pq_accounts(&self) -> Result<Vec<PqAccount>> {
+    /// Each account's PQ transparent address and balance, in account order: zero
+    /// before NU8, and `None` while discovery is incomplete, when the last
+    /// published values still stand.
+    pub(crate) async fn pq_accounts(&self) -> Result<Vec<Option<PqAccount>>> {
         let account_ids = self.account_ids.clone();
         self.with_db(move |db| {
             if nu8_active_at_target(db)?.is_none() {
-                return Ok(vec![PqAccount::default(); account_ids.len()]);
+                return Ok(vec![Some(PqAccount::default()); account_ids.len()]);
             }
             account_ids
                 .into_iter()
@@ -233,7 +252,7 @@ impl RealWallet {
                         .pq_transparent_balance(account_id, ConfirmationsPolicy::MIN)
                         .map_err(pq_error)?
                     else {
-                        return Ok(PqAccount::default());
+                        return Ok(None);
                     };
                     let address = match db
                         .issue_pq_transparent_receiver(account_id)
@@ -244,10 +263,10 @@ impl RealWallet {
                         }
                         _ => None,
                     };
-                    Ok(PqAccount {
+                    Ok(Some(PqAccount {
                         address,
                         balance_zatoshi: balance.total().into_u64(),
-                    })
+                    }))
                 })
                 .collect()
         })
@@ -498,6 +517,15 @@ fn propose(
     amount: PaymentAmount,
 ) -> Result<(Uuid, QuotedPayment)> {
     let rule = FeeRule::standard();
+    let underfunded = |db: &mut Db, error: SqliteClientError| -> anyhow::Error {
+        if !is_insufficient(&error) {
+            return pq_error(error);
+        }
+        match insufficient_funds(db, account_id, source_pool, amount) {
+            Ok(error) => error,
+            Err(error) => error,
+        }
+    };
     match source_pool {
         "ironwood" => {
             let recipient = Destination::from_payment_address(params, target, destination)
@@ -512,7 +540,7 @@ fn propose(
                 ConfirmationsPolicy::MIN,
                 &rule,
             )
-            .map_err(pq_error)
+            .map_err(|error| underfunded(db, error))
         }
         "pq_transparent" => {
             let recipient = match Destination::from_payment_address(params, target, destination)
@@ -545,10 +573,56 @@ fn propose(
                 ConfirmationsPolicy::MIN,
                 &rule,
             )
-            .map_err(pq_error)
+            .map_err(|error| underfunded(db, error))
         }
         _ => bail!("post-quantum transparent payments spend the ironwood or pq_transparent pool"),
     }
+}
+
+/// Names the deficit of an underfunded payment, or, for Ironwood mined at the tip that
+/// one more block would make spendable, the height the payment waits for, exactly as
+/// an ordinary Ironwood payment reports it.
+fn insufficient_funds(
+    db: &mut Db,
+    account_id: AccountUuid,
+    source_pool: &str,
+    amount: PaymentAmount,
+) -> Result<anyhow::Error> {
+    let requested = match amount {
+        PaymentAmount::Exact(value) => value.into_u64(),
+        PaymentAmount::Max => 0,
+    };
+    let required = requested.saturating_add(PQ_FEE_ALLOWANCE_ZATOSHI);
+    let available = if source_pool == "pq_transparent" {
+        match db
+            .pq_transparent_balance(account_id, ConfirmationsPolicy::MIN)
+            .map_err(pq_error)?
+        {
+            PqTransparentBalanceStatus::Complete(balance) => balance.spendable_value.into_u64(),
+            _ => 0,
+        }
+    } else {
+        let available = db
+            .get_wallet_summary(ConfirmationsPolicy::MIN)?
+            .and_then(|summary| {
+                summary
+                    .account_balances()
+                    .get(&account_id)
+                    .map(|balance| balance.ironwood_balance().spendable_value().into_u64())
+            })
+            .unwrap_or(0);
+        if let Some(height) =
+            RealWallet::pending_anchor_height(db, account_id, available, required, None)?
+        {
+            return Ok(PaymentError::AnchorPending { height }.into());
+        }
+        available
+    };
+    Ok(PaymentError::InsufficientFunds {
+        available,
+        required: required.max(available.saturating_add(1)),
+    }
+    .into())
 }
 
 struct SignedPayment {

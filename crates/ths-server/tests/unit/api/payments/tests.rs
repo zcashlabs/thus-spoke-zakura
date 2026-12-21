@@ -2232,3 +2232,98 @@ async fn payment_post(state: &AppState, uri: &str, body: &Value) -> (StatusCode,
         .unwrap();
     (status, location, serde_json::from_slice(&bytes).unwrap())
 }
+
+/// Account 2's post-quantum address on every instance, which derives it from the
+/// fixed seed once NU8 is active.
+const ACCOUNT_2_PQ: &str = "turegtest1evpclpej9aqufdyc9v37pwc0ftmkpkamkp7f8zf7g92warv40j9mt2mcpd8h7al0dqa44ysvgm28xcms6u79phx3";
+
+#[test]
+fn post_quantum_addresses_resolve_to_the_pq_transparent_pool() {
+    assert_eq!(
+        require_send_address(ACCOUNT_2_PQ).unwrap(),
+        "pq_transparent"
+    );
+    let address = Address::decode(&regtest_network(), ACCOUNT_2_PQ).unwrap();
+    assert_eq!(faucet_destination_pool(&address), Some("pq_transparent"));
+    assert_eq!(
+        crate::api::status::external_faucet_pool_for_tests(ACCOUNT_2_PQ),
+        "pq_transparent"
+    );
+    assert!(parse_memo(Some("hi"), "pq_transparent").is_err());
+    assert!(require_non_dust_amount(56, "pq_transparent").is_err());
+    assert!(require_non_dust_amount(57, "pq_transparent").is_ok());
+    assert!(require_non_dust_amount(54, "transparent").is_ok());
+}
+
+#[test]
+fn a_recorded_post_quantum_address_names_its_account_and_pool() {
+    let (state, _dir) = state_with_local_wallet();
+    assert_eq!(
+        development_account_for(&state.0.store, ACCOUNT_2_PQ).unwrap(),
+        None
+    );
+    state
+        .0
+        .store
+        .record_pq_transparent_address(2, ACCOUNT_2_PQ)
+        .unwrap();
+    assert_eq!(
+        development_account_for(&state.0.store, ACCOUNT_2_PQ).unwrap(),
+        Some(2)
+    );
+    assert_eq!(
+        internal_faucet_destination(&state.0.store, ACCOUNT_2_PQ).unwrap(),
+        Some((2, "pq_transparent"))
+    );
+}
+
+#[tokio::test]
+async fn post_quantum_payments_wait_for_the_accounts_address_at_admission() {
+    let (state, _dir) = offline_state();
+    let error = |response: &Value| {
+        response["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .to_owned()
+    };
+    for (path, body) in [
+        (
+            "/api/v1/send",
+            json!({"from_account": 1, "to_account": 2, "source_pool": "ironwood",
+                "destination_pool": "pq_transparent", "amount_zatoshi": 100_000,
+                "idempotency_key": "pq-before-nu8-send"}),
+        ),
+        (
+            "/api/v1/send",
+            json!({"from_account": 2, "to_account": 3, "source_pool": "pq_transparent",
+                "destination_pool": "ironwood", "amount_zatoshi": 100_000,
+                "idempotency_key": "pq-before-nu8-spend"}),
+        ),
+        (
+            "/api/v1/faucet",
+            json!({"account_id": 2, "pool": "pq_transparent", "amount_zatoshi": 100_000,
+                "idempotency_key": "pq-before-nu8-faucet"}),
+        ),
+        (
+            "/api/v1/faucet/address",
+            json!({"address": ACCOUNT_2_PQ, "amount_zatoshi": 100_000,
+                "idempotency_key": "pq-before-nu8-address"}),
+        ),
+    ] {
+        let (status, response) = api_request(&state, "POST", path, body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {response}");
+        assert!(
+            error(&response).contains("has no post-quantum transparent address yet"),
+            "{path}: {response}"
+        );
+    }
+    assert!(state.0.store.activities(10).unwrap().is_empty());
+    assert!(
+        state
+            .0
+            .store
+            .address_faucet_for_key("pq-before-nu8-address")
+            .unwrap()
+            .is_none()
+    );
+}

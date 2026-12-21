@@ -167,5 +167,6 @@ jobs:
           cargo test --locked --profile dev-runtime -p ths-server --test activity_recovery -- --ignored --exact queued_external_faucet_retry_survives_lost_response_and_restart
           cargo test --locked --profile dev-runtime -p ths-server --test activity_recovery -- --ignored --exact external_ironwood_memo_is_recovered_by_receiving_wallet_sync
           cargo test --locked --profile dev-runtime -p ths-server --test activity_recovery -- --ignored --exact delayed_nu8_activation_switches_branch_and_mines_a_v7_coinbase
+          cargo test --locked --profile dev-runtime -p ths-server --test activity_recovery -- --ignored --exact delayed_nu8_gates_post_quantum_payments_that_follow_reorg_and_rollback
           cargo test --locked --profile dev-runtime -p ths-server --test activity_recovery -- --ignored --exact pq_transparent_payments_round_trip_idempotently_across_a_restart
           cargo test --locked --profile dev-runtime -p ths-server --test activity_recovery -- --ignored --exact interrupted_pq_preparation_does_not_hold_the_next_payments_coins

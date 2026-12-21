@@ -46,7 +46,7 @@ fn format_zec(zatoshi: u64) -> String {
 
 /// Database capabilities the send proposal paths share; a single bound keeps
 /// `propose_send` and `quote` from drifting apart.
-trait ProposalDb:
+pub(super) trait ProposalDb:
     WalletWrite
     + InputSource<Error = <Self as WalletRead>::Error, NoteRef: Copy + Eq + Ord + std::fmt::Display>
     + WalletRead<
@@ -86,7 +86,7 @@ pub struct SendPayment {
 }
 
 impl RealWallet {
-    fn pending_anchor_height<DbT>(
+    pub(super) fn pending_anchor_height<DbT>(
         db: &DbT,
         account_id: <DbT as InputSource>::AccountId,
         available: u64,
