@@ -285,22 +285,29 @@ const txOutputsSchema = z
     message: 'transaction output indices must be unique',
   });
 
-/** A post-quantum transparent input of a v7 transaction (NU8). */
+/**
+ * A post-quantum transparent input of a v7 transaction (NU8). The explorer
+ * copies the spent output's value and address when it can resolve it.
+ */
 export const pqInputSchema = z.looseObject({
   txid: z.string(),
   vout: z.number().int().nonnegative(),
+  valueZat: z.number().int().optional(),
+  address: z.string().optional(),
 });
 export type PqInput = z.infer<typeof pqInputSchema>;
 
 /**
  * A post-quantum transparent output. It has no script, only a commitment to
- * the script that may spend it; `n` continues after the legacy outputs.
+ * the script that may spend it; `n` continues after the legacy outputs. The
+ * explorer adds the `tu` address that a Bonsai commitment encodes.
  */
 export const pqOutputSchema = z.looseObject({
   n: z.number().int().nonnegative(),
   valueZat: z.number().int().optional(),
   parameterSet: z.string().optional(),
   commitment: z.string().optional(),
+  address: z.string().optional(),
 });
 export type PqOutput = z.infer<typeof pqOutputSchema>;
 

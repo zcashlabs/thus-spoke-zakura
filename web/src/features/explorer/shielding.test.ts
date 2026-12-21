@@ -110,6 +110,20 @@ describe('summariseShielding', () => {
   });
 });
 
+describe('post-quantum parts', () => {
+  it('treats a post-quantum spend into Ironwood as partly transparent', () => {
+    const summary = summariseShielding({
+      ...base,
+      ironwood: { actions: [{}, {}], valueBalanceZat: -30_000_000 },
+      pqvin: [{ txid: 'b'.repeat(64), vout: 0 }],
+      pqvout: [{ n: 0, valueZat: 69_940_000 }],
+    });
+    expect(summary.shieldedOnly).toBe(false);
+    expect(summary.fullyShielded).toBe(false);
+    expect(summary.mixed).toBe(true);
+  });
+});
+
 describe('transactionFee', () => {
   it('calculates a shielded-only fee from complete pool balances', () => {
     expect(

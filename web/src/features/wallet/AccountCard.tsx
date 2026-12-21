@@ -36,7 +36,7 @@ export function AccountCard({ account, index = 0 }: { account: Account; index?: 
         />
       </header>
 
-      <dl className="my-4 grid grid-cols-3 gap-3">
+      <dl className="my-4 grid grid-cols-2 gap-3">
         <div>
           <dt className="text-accent text-[11px] font-bold tracking-[0.1em] uppercase">Ironwood</dt>
           <dd className="mt-0.5">
@@ -57,12 +57,12 @@ export function AccountCard({ account, index = 0 }: { account: Account; index?: 
             />
           </dd>
         </div>
-        <div className="border-line border-l pl-3">
+        <div className="border-line col-span-2 border-t pt-2">
           <dt
             className="text-ink-muted text-[11px] font-bold tracking-[0.1em] uppercase"
-            title="Post-quantum transparent (NU8, Bonsai)"
+            title="Post-quantum transparent coins (NU8), locked to a Bonsai key"
           >
-            PQ
+            PQ transparent
           </dt>
           <dd className="mt-0.5">
             <ZecAmount

@@ -34,7 +34,12 @@ export function summariseShielding(tx: Transaction): ShieldingSummary {
   const saplingOutputs = tx.vShieldedOutput.length;
 
   const shieldedPresent = shieldedActions > 0 || saplingSpends > 0 || saplingOutputs > 0;
-  const transparentPresent = transparentInputs > 0 || transparentOutputs > 0;
+  // Post-quantum (NU8) inputs and outputs are as public as transparent ones.
+  const transparentPresent =
+    transparentInputs > 0 ||
+    transparentOutputs > 0 ||
+    (tx.pqvin?.length ?? 0) > 0 ||
+    (tx.pqvout?.length ?? 0) > 0;
   const publicValues: ShieldingSummary['publicValues'] = [];
   if (ironwoodActions > 0 || tx.ironwood?.valueBalanceZat) {
     publicValues.push({ pool: 'Ironwood', zatoshi: tx.ironwood?.valueBalanceZat ?? null });

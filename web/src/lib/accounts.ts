@@ -12,7 +12,9 @@ export function accountForAddress(accounts: Account[] | undefined, address: stri
   return accounts?.find(
     (account) =>
       isUserAccount(account) &&
-      (account.unified_address === address || account.transparent_address === address),
+      (account.unified_address === address ||
+        account.transparent_address === address ||
+        account.pq_transparent_address === address),
   );
 }
 

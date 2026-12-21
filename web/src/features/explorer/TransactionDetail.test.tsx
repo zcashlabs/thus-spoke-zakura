@@ -95,6 +95,47 @@ describe('TransactionDetail', () => {
     expect(screen.getByText('1 ZEC')).toBeInTheDocument();
   });
 
+  it('lists post-quantum inputs and outputs with their addresses and the stated fee', async () => {
+    const pqAddress = 'turegtest1pqaccountaddressfortransactiondetailtest';
+    renderTx({
+      txid: TXID,
+      version: 7,
+      vin: [],
+      vout: [
+        {
+          n: 0,
+          valueZat: 20_000_000,
+          scriptPubKey: { addresses: ['tmBnC1iW276Njs86Lfp7y7qwUit55wG5bDm'] },
+        },
+      ],
+      pqvin: [{ txid: PREV_TXID, vout: 1, valueZat: 70_000_000, address: pqAddress }],
+      pqvout: [
+        {
+          n: 1,
+          valueZat: 49_950_000,
+          parameterSet: 'bonsai',
+          commitment: '90'.repeat(32),
+          address: pqAddress,
+        },
+      ],
+      valuePoolDeltas: [
+        { bundleType: 0, bundleVariant: 0, valueZat: 50_000 },
+        { bundleType: 5, bundleVariant: 0, valueZat: -50_000 },
+      ],
+      vShieldedSpend: [],
+      vShieldedOutput: [],
+    });
+
+    await waitFor(() =>
+      expect(screen.getByText('1 post-quantum transparent input')).toBeInTheDocument(),
+    );
+    expect(screen.getByText('1 post-quantum transparent output')).toBeInTheDocument();
+    expect(screen.getAllByText(pqAddress)).toHaveLength(2);
+    expect(screen.getByText('0.7 ZEC')).toBeInTheDocument();
+    expect(screen.getByText('0.4995 ZEC')).toBeInTheDocument();
+    expect(screen.getByText('0.0005 ZEC (50,000 zatoshi)')).toBeInTheDocument();
+  });
+
   it('renders two inputs spending different outputs of the same previous transaction', async () => {
     // Both rows render their content regardless of key collisions, so only a
     // console warning actually catches a regression back to keying on txid
