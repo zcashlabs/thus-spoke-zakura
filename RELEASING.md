@@ -85,7 +85,7 @@ and clean-Mac download testing remain separate release work.
 `native/runtime.json` pins the Zakura and lightwalletd source commits.
 `tools/build_native.sh NEW_OUTPUT_DIR` builds them, `ths-server`, and the web
 dashboard, then packages a native runtime for the host architecture. Builds
-need Rust 1.98, Node 24, Go 1.25, a C/C++ toolchain, CMake, and protobuf tools.
+need Rust 1.98, Node 24, Go 1.26, a C/C++ toolchain, CMake, and protobuf tools.
 The release matrix builds and smoke-tests real wallet operations on Intel and
 ARM macOS and Linux. `tools/package_native.mjs` can also package existing local
 binaries; it requires a new output directory and includes upstream licenses.
@@ -119,7 +119,7 @@ The launcher always selects these exact tags using its compiled Cargo version:
 ```text
 ghcr.io/zcashlabs/thus-spoke-zakura-app:<version>
 ghcr.io/zcashlabs/thus-spoke-zakura-lightwalletd:<version>
-zakuracore/zakura:1.7.0
+zakuracore/zakura:1.10.2
 ```
 
 `ths pull` fetches that set. `start` has no network-side image

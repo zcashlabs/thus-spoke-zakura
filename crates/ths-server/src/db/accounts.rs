@@ -43,8 +43,11 @@ impl Store {
         let network = regtest_network();
         for account in &mut accounts {
             if (1..=USER_ACCOUNT_COUNT).contains(&account.id) {
-                account.unified_full_viewing_key =
-                    Some(derived_full_viewing_key(&seed, account.id)?.encode(&network));
+                account.unified_full_viewing_key = Some(
+                    derived_full_viewing_key(&seed, account.id)?
+                        .encode(&network)
+                        .map_err(|error| anyhow::anyhow!("encoding viewing key: {error:?}"))?,
+                );
             }
         }
         Ok(accounts)

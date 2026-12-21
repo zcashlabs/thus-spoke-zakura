@@ -9,7 +9,7 @@ impl Runtime {
         json: bool,
         port_offset: Option<u16>,
         mining: MiningConfig,
-        nu7_activation_height: u32,
+        heights: ActivationHeights,
     ) -> Result<()> {
         if let Some(offset) = port_offset {
             host_ports(offset)?;
@@ -55,7 +55,7 @@ impl Runtime {
             json,
             port_offset,
             mining,
-            nu7_activation_height,
+            heights,
             &DockerHost,
             &shutdown,
             &context,
@@ -336,7 +336,7 @@ pub(super) trait StartHost {
         shutdown: &Shutdown,
         port_offset: Option<u16>,
         mining: MiningConfig,
-        nu7_activation_height: u32,
+        heights: ActivationHeights,
         context: &LifecycleContext,
         journal: &mut recovery::RecoveryJournal,
     ) -> Result<AllocatedInstance>;
@@ -458,7 +458,7 @@ impl StartHost for DockerHost {
         shutdown: &Shutdown,
         port_offset: Option<u16>,
         mining: MiningConfig,
-        nu7_activation_height: u32,
+        heights: ActivationHeights,
         context: &LifecycleContext,
         journal: &mut recovery::RecoveryJournal,
     ) -> Result<AllocatedInstance> {
@@ -504,7 +504,7 @@ impl StartHost for DockerHost {
         let init_budget = context.startup_deadline(context.policy.startup_docker);
         let init_docker = docker.scoped(init_budget, context.policy.startup_docker);
         if owned_resource(&init_docker, "container", &init_name, name)?.is_none() {
-            let init_args = init_container_args(&prefix, name, nu7_activation_height);
+            let init_args = init_container_args(&prefix, name, heights);
             let init_args: Vec<&str> = init_args.iter().map(String::as_str).collect();
             let init_id = create_container(
                 &init_name,
@@ -729,7 +729,7 @@ impl Runtime {
             no_open,
             json,
             port_offset,
-            DEFAULT_NU7_ACTIVATION_HEIGHT,
+            ActivationHeights::DEFAULT,
             host,
             shutdown,
             &context,
@@ -744,7 +744,7 @@ impl Runtime {
         no_open: bool,
         json: bool,
         port_offset: u16,
-        nu7_activation_height: u32,
+        heights: ActivationHeights,
         host: &dyn StartHost,
         shutdown: &Shutdown,
         context: &LifecycleContext,
@@ -757,7 +757,7 @@ impl Runtime {
             json,
             Some(port_offset),
             MiningConfig::default(),
-            nu7_activation_height,
+            heights,
             host,
             shutdown,
             context,
@@ -789,7 +789,7 @@ impl Runtime {
         json: bool,
         port_offset: Option<u16>,
         mining: MiningConfig,
-        nu7_activation_height: u32,
+        heights: ActivationHeights,
         host: &dyn StartHost,
         shutdown: &Shutdown,
         context: &LifecycleContext,
@@ -819,7 +819,7 @@ impl Runtime {
                 shutdown,
                 port_offset,
                 mining,
-                nu7_activation_height,
+                heights,
                 context,
                 &mut journal,
             )?;

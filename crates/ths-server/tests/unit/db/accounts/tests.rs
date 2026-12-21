@@ -100,7 +100,8 @@ fn existing_store_exports_user_viewing_keys_without_migration() {
         let expected = UnifiedSpendingKey::from_seed(&network, &seed, index)
             .unwrap()
             .to_unified_full_viewing_key()
-            .encode(&network);
+            .encode(&network)
+            .unwrap();
         assert!(encoded == expected);
         assert!(distinct.insert(encoded.to_owned()));
         assert_eq!(account.transparent_zatoshi, 123);

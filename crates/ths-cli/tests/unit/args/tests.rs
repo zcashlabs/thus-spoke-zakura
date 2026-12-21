@@ -270,6 +270,37 @@ fn start_selects_the_nu7_activation_height_and_defaults_to_one() {
 }
 
 #[test]
+fn start_selects_the_nu8_activation_height_and_defaults_to_the_nu7_height() {
+    let cli = Cli::try_parse_from(["ths", "start", "--nu7-height", "150"]).unwrap();
+    assert!(matches!(
+        cli.command,
+        Some(Command::Start {
+            nu7_height: 150,
+            nu8_height: None,
+            ..
+        })
+    ));
+
+    let cli = Cli::try_parse_from(["ths", "start", "--nu8-height", "200"]).unwrap();
+    assert!(matches!(
+        cli.command,
+        Some(Command::Start {
+            nu7_height: 1,
+            nu8_height: Some(200),
+            ..
+        })
+    ));
+
+    assert!(Cli::try_parse_from(["ths", "start", "--nu8-height", "0"]).is_err());
+    assert!(Cli::try_parse_from(["ths", "start", "--nu8-height", "later"]).is_err());
+    // The launcher refuses NU8 before NU7 before it allocates anything.
+    let error = crate::runtime::ActivationHeights::new(150, Some(149))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("--nu8-height 149 must not be below the NU7 activation height 150"));
+}
+
+#[test]
 fn parses_log_line_selection() {
     let cli = Cli::try_parse_from(["ths", "logs"]).unwrap();
     assert!(matches!(

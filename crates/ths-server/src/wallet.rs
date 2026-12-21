@@ -161,11 +161,11 @@ impl BlockSource for MemoryBlockCache {
         mut f: F,
     ) -> Result<(), error::Error<E, Self::Error>>
     where
-        F: FnMut(CompactBlock) -> Result<(), error::Error<E, Self::Error>>,
+        F: FnMut(&CompactBlock) -> Result<(), error::Error<E, Self::Error>>,
     {
         let from = from.map(u32::from).unwrap_or(0);
         for block in self.0.range(from..).take(limit.unwrap_or(usize::MAX)) {
-            f(block.1.clone())?;
+            f(block.1)?;
         }
         Ok(())
     }

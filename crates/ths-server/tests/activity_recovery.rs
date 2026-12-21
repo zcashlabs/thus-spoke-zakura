@@ -569,6 +569,12 @@ async fn delayed_nu7_activation_survives_restart_rollback_and_reorg_without_dupl
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires Docker and prepared regtest images"]
+async fn delayed_nu8_activation_switches_branch_and_mines_a_v7_coinbase() -> Result<()> {
+    nu7::delayed_nu8_activation_switches_branch_and_mines_a_v7_coinbase().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires Docker and prepared regtest images"]
 async fn startup_outage_serves_stored_status_and_recovers() -> Result<()> {
     recovery::startup_outage_serves_stored_status_and_recovers().await
 }

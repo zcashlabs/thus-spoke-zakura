@@ -51,10 +51,11 @@ addresses and amounts are public chain data. Ironwood value lives in shielded
 **notes**. The wallet learns which notes belong to it by scanning compact
 blocks; the public explorer cannot identify their recipient or read a memo.
 
-This Regtest chain activates NU6.3 at height 1, and NU7 at height 1 unless the
-instance was started with [`--nu7-height`](cli.md#ths-ths-start). The API offers transparent and
-Ironwood pools; it rejects `orchard` because Orchard no longer accepts deposits
-under NU6.3. Ironwood is this chain's shielded pool;
+This Regtest chain activates NU6.3 at height 1, and NU7 and NU8 at height 1
+unless the instance was started with [`--nu7-height`](cli.md#ths-ths-start) or
+`--nu8-height`. The API offers transparent and Ironwood pools; it rejects
+`orchard` because Orchard no longer accepts deposits under NU6.3. Ironwood is
+this chain's shielded pool;
 
 ![Mining pays every block reward to hidden Account 6's transparent balance; shielding a matured reward moves it to Account 6's Ironwood balance, which is the pool every faucet payment spends from into accounts 1 to 5.](images/account-pools.svg)
 

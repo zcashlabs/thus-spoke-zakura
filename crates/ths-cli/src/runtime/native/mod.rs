@@ -41,7 +41,7 @@ impl Runtime {
         json: bool,
         port_offset: Option<u16>,
         mining: MiningConfig,
-        nu7_activation_height: u32,
+        heights: ActivationHeights,
         application: Option<&[OsString]>,
     ) -> Result<u8> {
         // Like Docker, `start` reserves the fixed default ports unless the caller asks for
@@ -142,8 +142,7 @@ impl Runtime {
                 .arg(state.join("wallet"))
                 .arg("--config-dir")
                 .arg(state.join("config"))
-                .arg("--nu7-height")
-                .arg(nu7_activation_height.to_string())
+                .args(heights.init_args())
                 .arg("--native-chain-dir")
                 .arg(state.join("chain"))
                 .arg("--native-rpc-port")

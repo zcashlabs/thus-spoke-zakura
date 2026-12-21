@@ -78,6 +78,11 @@ fn main() {
     let mode = &args[2];
     if service == "ths-server" && args[3] == "init" {
         fs::write("nu7-height", argument(&args, "--nu7-height")).unwrap();
+        let nu8 = args
+            .windows(2)
+            .find(|pair| pair[0] == "--nu8-height")
+            .map_or_else(|| "default".to_owned(), |pair| pair[1].clone());
+        fs::write("nu8-height", nu8).unwrap();
         fs::write(
             "ports",
             format!(

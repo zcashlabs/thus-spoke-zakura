@@ -39,19 +39,14 @@ pub(super) fn development_credentials(store: &Store) -> Result<String> {
 const LOCKBOX_MARKER_ADDRESS: &str = "t26YoyZ1iPgiMEWL4zGUm74eVWfhyDMXzY2";
 
 #[cfg(test)]
-pub(super) fn zakura_config(miner: &str, nu7_activation_height: u32) -> String {
-    configured_zakura(
-        miner,
-        &crate::args::NativeInit::default(),
-        nu7_activation_height,
-    )
-    .unwrap()
+pub(super) fn zakura_config(miner: &str, heights: crate::network::ActivationHeights) -> String {
+    configured_zakura(miner, &crate::args::NativeInit::default(), heights).unwrap()
 }
 
 pub(super) fn configured_zakura(
     miner: &str,
     native: &crate::args::NativeInit,
-    nu7_activation_height: u32,
+    heights: crate::network::ActivationHeights,
 ) -> Result<String> {
     let (p2p, rpc, cache, stack) = if let Some(chain) = &native.native_chain_dir {
         anyhow::ensure!(
@@ -84,10 +79,16 @@ pub(super) fn configured_zakura(
             "",
         )
     };
-    // Keep these heights in sync with `crate::network::regtest_network_with_nu7()`.
+    // Keep these heights in sync with `crate::network::regtest_network_with()`.
     // Zakura moves every unlisted upgrade after Canopy to the next listed height,
     // so NU5 through NU6.3 must stay explicit for Ironwood to remain active at
-    // height 1 when NU7 activates later.
+    // height 1 when NU7 activates later. An unlisted NU8, the last upgrade,
+    // never activates.
+    let nu7_activation_height = heights.nu7;
+    let nu8 = heights
+        .nu8
+        .map(|height| format!("\"NU8\" = {height}\n"))
+        .unwrap_or_default();
     Ok(format!(
         r#"[network]
 {stack}network = "Regtest"
@@ -101,7 +102,7 @@ lockbox_disbursements = [{{ address = "{LOCKBOX_MARKER_ADDRESS}", amount = 0 }}]
 "NU6.2" = 1
 "NU6.3" = 1
 "NU7" = {nu7_activation_height}
-
+{nu8}
 [rpc]
 listen_addr = "{rpc}"
 enable_cookie_auth = false

@@ -13,6 +13,10 @@ use std::sync::{
 };
 use tower::ServiceExt;
 
+/// The v7 coinbase Zakura 1.10.2 mined at height 2 of an NU8 Regtest chain,
+/// paying 2.08333333 ZEC to `tmLPctKo9j49rtCSKpwEBpLBeykiTGomGQs`.
+const V7_COINBASE: &str = "0700008020a387879230e14202000000020000eb1595f3ffffffff010015ea6a0c0000000002000026000115ea6a0c000000001976a914751e76e8199196d454941c45d1b3a323f1433bd688ac00000100350200000015ea6a0c000000000026f09f8cb83a20913acd27213e46d1a9cf2ef66fe9e1d81fedbbe9a000e910d641ef599bddc5cd0000";
+
 const V6_TRANSACTION: &str = "0600008098b684d85b16a53701000000020000000100000000000000000000000000000000000000000000000000000000000000000000000000ffffffff0150c3000000000000015100000000";
 
 async fn post_decode(state: AppState, hex: &str) -> (StatusCode, Value) {
@@ -87,6 +91,50 @@ async fn decodes_unbroadcast_transaction_without_touching_wallet_or_node() {
     assert_eq!(requests.load(Ordering::SeqCst), 0);
     let after = state.0.store.account(1).unwrap();
     assert_eq!(before, after);
+}
+
+#[tokio::test]
+async fn decodes_a_v7_coinbase_with_its_coinbase_bundle() {
+    let (state, _dir) = state_with_local_wallet();
+    let (status, decoded) = post_decode(state, V7_COINBASE).await;
+
+    assert_eq!(status, StatusCode::OK, "{decoded}");
+    assert_eq!(
+        decoded["txid"],
+        "cba783feb1c04a26b002fd5c49f8a41cc1c5dc3d46c03689dc381425c93c1db5"
+    );
+    assert_eq!(decoded["version"], 7);
+    assert_eq!(decoded["branch_id"], "0x42e13092");
+    assert_eq!(decoded["expiry_height"], 2);
+    // A v7 coinbase spends nothing, so it has no transparent inputs at all.
+    assert_eq!(decoded["transparent_inputs"], json!([]));
+    assert_eq!(
+        decoded["transparent_outputs"],
+        json!([{"value_zatoshi": 208_333_333_u64, "script_pubkey": "76a914751e76e8199196d454941c45d1b3a323f1433bd688ac"}])
+    );
+    assert_eq!(decoded["pq_transparent_inputs"], json!([]));
+    assert_eq!(decoded["pq_transparent_outputs"], json!([]));
+    assert_eq!(
+        decoded["v7"],
+        json!({
+            "fee_zatoshi": null,
+            "nsm_zatoshi": 0,
+            "coinbase": {
+                "block_height": 2,
+                "block_subsidy_zatoshi": 208_333_333_u64,
+                "lockbox_deposits": [],
+            },
+        })
+    );
+}
+
+#[tokio::test]
+async fn earlier_versions_report_no_v7_fields() {
+    let (state, _dir) = state_with_local_wallet();
+    let (status, decoded) = post_decode(state, V6_TRANSACTION).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(decoded["v7"], Value::Null);
+    assert_eq!(decoded["pq_transparent_outputs"], json!([]));
 }
 
 #[tokio::test]

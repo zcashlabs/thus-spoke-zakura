@@ -241,7 +241,7 @@ impl Runtime {
                 shutdown,
                 None,
                 MiningConfig::default(),
-                DEFAULT_NU7_ACTIVATION_HEIGHT,
+                ActivationHeights::DEFAULT,
                 context,
                 &mut journal,
             )?;

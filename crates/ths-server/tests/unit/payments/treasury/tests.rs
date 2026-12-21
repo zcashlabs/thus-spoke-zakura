@@ -363,3 +363,23 @@ async fn treasury_anchor_block_is_mined_when_only_height_mining_runs() {
     assert_eq!(prepared.txid, "recovered-txid");
     assert_eq!(runtime.height.load(Ordering::SeqCst), 3);
 }
+
+/// From NU8 Zakura mines a v7 coinbase, which has no transparent inputs. The
+/// treasury must still find its reward outputs in it.
+#[test]
+fn coinbase_candidate_finds_the_treasury_reward_in_a_v7_coinbase() {
+    let raw = "0700008020a387879230e14202000000020000eb1595f3ffffffff010015ea6a0c0000000002000026000115ea6a0c000000001976a914751e76e8199196d454941c45d1b3a323f1433bd688ac00000100350200000015ea6a0c000000000026f09f8cb83a20913acd27213e46d1a9cf2ef66fe9e1d81fedbbe9a000e910d641ef599bddc5cd0000";
+    let txid = "cba783feb1c04a26b002fd5c49f8a41cc1c5dc3d46c03689dc381425c93c1db5";
+    let block = serde_json::json!({"height": 2, "tx": [{"txid": txid, "hex": raw}]});
+
+    let candidate = coinbase_candidate(&block, "tmLPctKo9j49rtCSKpwEBpLBeykiTGomGQs")
+        .unwrap()
+        .expect("the v7 coinbase pays the treasury");
+    assert_eq!(candidate.txid, txid);
+    assert_eq!(candidate.output_indexes, [0]);
+    assert!(
+        coinbase_candidate(&block, "tmKsU5kudKZ9vZbAzwLBBReicFG6hFk4hyM")
+            .unwrap()
+            .is_none()
+    );
+}

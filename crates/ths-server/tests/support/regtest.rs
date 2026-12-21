@@ -303,6 +303,7 @@ pub struct RegtestStack {
     mining_mode: Option<&'static str>,
     block_time: Option<u64>,
     nu7_activation_height: Option<u32>,
+    nu8_activation_height: Option<u32>,
     start_attempted: bool,
     shutdown_complete: bool,
     cleanup_errors: Vec<String>,
@@ -358,6 +359,7 @@ impl RegtestStack {
             mining_mode: None,
             block_time: None,
             nu7_activation_height: None,
+            nu8_activation_height: None,
             start_attempted: false,
             shutdown_complete: false,
             cleanup_errors: Vec::new(),
@@ -382,6 +384,13 @@ impl RegtestStack {
     /// instance, as `ths start --nu7-height` does for a launched one.
     pub fn configure_nu7_activation_height(&mut self, height: u32) -> &mut Self {
         self.nu7_activation_height = Some(height);
+        self
+    }
+
+    /// Initializes the server with NU8 at `height` instead of the NU7 height, as
+    /// `ths start --nu8-height` does for a launched instance.
+    pub fn configure_nu8_activation_height(&mut self, height: u32) -> &mut Self {
+        self.nu8_activation_height = Some(height);
         self
     }
 
@@ -412,6 +421,9 @@ impl RegtestStack {
         ];
         if let Some(height) = self.nu7_activation_height {
             init.extend(["--nu7-height".into(), height.to_string()]);
+        }
+        if let Some(height) = self.nu8_activation_height {
+            init.extend(["--nu8-height".into(), height.to_string()]);
         }
         self.server_checked(init, INIT_TIMEOUT, "initializing the isolated server data")
             .await?;
@@ -479,7 +491,7 @@ impl RegtestStack {
                 "GID=0".into(),
                 "--publish".into(),
                 "127.0.0.1::18232".into(),
-                "zakuracore/zakura:1.7.0".into(),
+                "zakuracore/zakura:1.10.2".into(),
                 "zakurad".into(),
                 "start".into(),
             ],

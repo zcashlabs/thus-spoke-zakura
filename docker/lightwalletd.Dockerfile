@@ -1,5 +1,5 @@
-FROM golang:1.25-bookworm AS build
-ARG LIGHTWALLETD_COMMIT=d79cd1100575ff909d70e00d5514a4092df94934
+FROM golang:1.26-bookworm AS build
+ARG LIGHTWALLETD_COMMIT=b29ac5601d822012cbabff05ad0bb7e337187a6d
 RUN git clone https://github.com/zcash/lightwalletd.git /src && cd /src && git checkout "$LIGHTWALLETD_COMMIT"
 WORKDIR /src
 RUN CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o /lightwalletd ./

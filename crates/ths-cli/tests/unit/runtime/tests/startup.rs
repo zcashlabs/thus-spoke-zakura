@@ -1308,7 +1308,7 @@ fn an_owner_marks_its_own_teardown_as_stopping() {
 }
 
 #[test]
-fn start_creates_the_instance_with_the_selected_nu7_activation_height() {
+fn start_creates_the_instance_with_the_selected_activation_heights() {
     let runtime = runtime_for_tests();
     let alpha = name("alpha");
     let (mut host, _events) = RecordingHost::new();
@@ -1316,8 +1316,10 @@ fn start_creates_the_instance_with_the_selected_nu7_activation_height() {
     let (_sender, shutdown) = Shutdown::channel();
     let context = LifecycleContext::new(LifecyclePolicy::default());
 
-    let failed = runtime.start_with_policy(&alpha, true, false, 0, 150, &host, &shutdown, &context);
+    let heights = ActivationHeights::new(150, Some(200)).unwrap();
+    let failed =
+        runtime.start_with_policy(&alpha, true, false, 0, heights, &host, &shutdown, &context);
 
     assert!(failed.is_err());
-    assert_eq!(*host.allocated_nu7_heights.lock().unwrap(), [150]);
+    assert_eq!(*host.allocated_heights.lock().unwrap(), [heights]);
 }

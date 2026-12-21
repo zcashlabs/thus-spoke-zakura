@@ -369,10 +369,11 @@ async fn payment_admission_rejects_transparent_dust_before_claiming() {
 
 #[tokio::test]
 async fn address_faucet_rejects_dust_for_unified_transparent_fallbacks() {
-    // Regtest UAs containing unknown typecode 4 ([1; 32]) and P2PKH/P2SH ([2; 20]).
+    // Regtest UAs containing unknown typecode 5 ([1; 32]) and P2PKH/P2SH ([2; 20]).
+    // Typecode 4 is the NU8 post-quantum receiver, which may not sit beside P2PKH.
     let addresses = [
-        "uregtest1zclnxv0zjpp8sljklmdlnfg8v0tlskqzvd53y7ywm4clm3zrdj5nasgynnwtyenxgvn9eunzz06qp27gxczny2jjswtjdq2vy6hfh5s4efzlxd0mmedqm5xj0z",
-        "uregtest18g4234glzemc98nhmnz6lxvacy70fx6960rycsh0mm2mu6v8shfxzqqxlaq95d4l0c0fsrtj5v9r8c0cz3w034lw3z4pwlyvz6pkx5fgfx2vrwwufmhqydmu6z",
+        "uregtest12mk3v7g8gjy5ypeg9cydsenltah84wyklz0a5atgjlrx4gs5qdl6sp4wtv7jz25022a4cnh6ql90f62z2ykfrrp0d6uhv45racpvq9yn3f295rmhp8ksq8248z",
+        "uregtest1tqv3ugeagsn8t778d5lsxn3vuxfx4nwlj0gea0d7med0cgekcdmfmfnme8esm4rts8gv4vah2778s22k0ke8mj5p2clltp6fcx7atl07w29vf5ll226sdvhjta",
     ];
     for address in addresses {
         let (state, _dir) = offline_state();
@@ -408,10 +409,10 @@ async fn address_faucet_rejects_dust_for_unified_transparent_fallbacks() {
 
 #[tokio::test]
 async fn address_faucet_reports_the_pool_for_a_transparent_only_unified_address() {
-    // Regtest UA with unknown typecode 4 ([1; 32]) and a P2PKH receiver ([2; 20]);
+    // Regtest UA with unknown typecode 5 ([1; 32]) and a P2PKH receiver ([2; 20]);
     // the same fixture `address_faucet_rejects_dust_for_unified_transparent_fallbacks`
     // confirms decodes with only a transparent receiver.
-    let address = "uregtest1zclnxv0zjpp8sljklmdlnfg8v0tlskqzvd53y7ywm4clm3zrdj5nasgynnwtyenxgvn9eunzz06qp27gxczny2jjswtjdq2vy6hfh5s4efzlxd0mmedqm5xj0z";
+    let address = "uregtest12mk3v7g8gjy5ypeg9cydsenltah84wyklz0a5atgjlrx4gs5qdl6sp4wtv7jz25022a4cnh6ql90f62z2ykfrrp0d6uhv45racpvq9yn3f295rmhp8ksq8248z";
     let (state, _dir) = offline_state();
     let body = json!({"address": address, "amount_zatoshi": 100_000,
         "idempotency_key": "transparent-fallback-pool"});
@@ -432,7 +433,7 @@ async fn parse_faucet_address_accepts_what_the_send_rule_rejects() {
     let (state, _dir) = state_with_local_wallet();
     // require_send_address rejects a unified address without an Orchard
     // receiver; the faucet's own rule accepts it (confirmed above).
-    let transparent_only_unified = "uregtest1zclnxv0zjpp8sljklmdlnfg8v0tlskqzvd53y7ywm4clm3zrdj5nasgynnwtyenxgvn9eunzz06qp27gxczny2jjswtjdq2vy6hfh5s4efzlxd0mmedqm5xj0z";
+    let transparent_only_unified = "uregtest12mk3v7g8gjy5ypeg9cydsenltah84wyklz0a5atgjlrx4gs5qdl6sp4wtv7jz25022a4cnh6ql90f62z2ykfrrp0d6uhv45racpvq9yn3f295rmhp8ksq8248z";
     assert!(require_send_address(transparent_only_unified).is_err());
     let (status, response) = api_request(
         &state,
@@ -1133,7 +1134,7 @@ async fn address_faucet_status_reads_internal_and_external_records() {
     let (state, _dir) = state_with_local_wallet();
     let store = &state.0.store;
     let external = store
-        .claim_address_faucet("uregtest1zclnxv0zjpp8sljklmdlnfg8v0tlskqzvd53y7ywm4clm3zrdj5nasgynnwtyenxgvn9eunzz06qp27gxczny2jjswtjdq2vy6hfh5s4efzlxd0mmedqm5xj0z", 50, "status-external")
+        .claim_address_faucet("uregtest12mk3v7g8gjy5ypeg9cydsenltah84wyklz0a5atgjlrx4gs5qdl6sp4wtv7jz25022a4cnh6ql90f62z2ykfrrp0d6uhv45racpvq9yn3f295rmhp8ksq8248z", 50, "status-external")
         .unwrap();
     store
         .record_address_error(&external.id, "preparing", "", "treasury is syncing")
@@ -1186,7 +1187,7 @@ async fn address_faucet_status_reads_internal_and_external_records() {
     for (key, expected) in [
         (
             "status-external",
-            json!({"address": "uregtest1zclnxv0zjpp8sljklmdlnfg8v0tlskqzvd53y7ywm4clm3zrdj5nasgynnwtyenxgvn9eunzz06qp27gxczny2jjswtjdq2vy6hfh5s4efzlxd0mmedqm5xj0z", "destination_pool": "transparent", "amount_zatoshi": 50, "txid": "", "block_hash": null, "status": "preparing", "last_error": "treasury is syncing"}),
+            json!({"address": "uregtest12mk3v7g8gjy5ypeg9cydsenltah84wyklz0a5atgjlrx4gs5qdl6sp4wtv7jz25022a4cnh6ql90f62z2ykfrrp0d6uhv45racpvq9yn3f295rmhp8ksq8248z", "destination_pool": "transparent", "amount_zatoshi": 50, "txid": "", "block_hash": null, "status": "preparing", "last_error": "treasury is syncing"}),
         ),
         (
             "status-transparent",

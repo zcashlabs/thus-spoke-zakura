@@ -133,15 +133,25 @@ height. Payments built before then use the NU6.3 branch ID; the block at the
 chosen height is the first NU7 block, and rollbacks and reorgs may cross it in
 either direction.
 
-The height is fixed for the life of the instance: it is stored with the
+`start --nu8-height <HEIGHT>` chooses the block at which **NU8** activates
+(default: the NU7 height, so `1` unless `--nu7-height` moves it). It cannot be
+below the NU7 height. NU8 brings version 7 transactions (ZIP 248),
+post-quantum transparent outputs signed with Bonsai (ZIPs 273 and 274), ZIP
+317 revision 3 fees, and stops new value entering Sapling (ZIP 219). From NU8
+the node builds a version 7 coinbase; the wallet keeps payments that need no
+version 7 feature on version 6, now signed for the NU8 branch. Before the chosen height the instance
+runs under NU7 rules, so a later height lets you test the upgrade boundary.
+
+The heights are fixed for the life of the instance: they are stored with the
 instance's wallet data, kept when the app restarts, and reported as
-`nu7_activation_height` in `GET /api/v1/status`. To use another height, start a
-new instance. This applies to both backends. `ths run` always activates NU7 at
-height 1.
+`nu7_activation_height` and `nu8_activation_height` in `GET /api/v1/status`.
+To use other heights, start a new instance. This applies to both backends.
+`ths run` always activates NU7 and NU8 at height 1.
 
 ```console
-ths start --nu7-height 150      # ready under NU6.3; mine to 150 to activate NU7
-ths start --docker --nu7-height 150
+ths start --nu7-height 150      # ready under NU6.3; mine to 150 to activate NU7 and NU8
+ths start --nu8-height 150      # NU7 at 1; mine to 150 to activate NU8
+ths start --docker --nu7-height 150 --nu8-height 200
 ```
 
 ### `ths wait [--timeout <SECONDS>]`
@@ -429,7 +439,7 @@ ths stop                 # repeat with --name for each instance you intend to de
 ths uninstall
 docker image rm ghcr.io/zcashlabs/thus-spoke-zakura-app:0.3.0 \
                 ghcr.io/zcashlabs/thus-spoke-zakura-lightwalletd:0.3.0 \
-                zakuracore/zakura:1.7.0
+                zakuracore/zakura:1.10.2
 ```
 
 Inspect `$THS_CONFIG_DIR` separately before deleting configuration. Retained
@@ -1089,6 +1099,7 @@ compinit
 | `ths start --mine-on-mempool` | Mempool mining: mine when the mempool holds new transactions |
 | `ths start --no-auto-mine` | Manual mining: nothing is mined until `ths mine` |
 | `ths start --nu7-height <HEIGHT>` | Activate NU7 at `HEIGHT` instead of block 1, fixed for the instance |
+| `ths start --nu8-height <HEIGHT>` | Activate NU8 at `HEIGHT` instead of the NU7 height, fixed for the instance |
 | `ths wait [--timeout]` | Wait for existing node/index/wallet settlement |
 | `ths run [--docker] [--timeout] -- <command>` | Run a child in a fresh settled instance, then clean up |
 | `ths build [--dev]` | Build runtime images from source |

@@ -1,6 +1,6 @@
 use super::*;
 use crate::db::TREASURY_ACCOUNT_ID;
-use crate::network::DEFAULT_NU7_ACTIVATION_HEIGHT;
+use crate::network::{ActivationHeights, DEFAULT_ACTIVATION_HEIGHTS};
 
 #[test]
 fn configures_the_hidden_treasury_as_miner() {
@@ -11,16 +11,16 @@ fn configures_the_hidden_treasury_as_miner() {
         .account(TREASURY_ACCOUNT_ID)
         .unwrap()
         .transparent_address;
-    let config = zakura_config(&treasury, DEFAULT_NU7_ACTIVATION_HEIGHT);
+    let config = zakura_config(&treasury, DEFAULT_ACTIVATION_HEIGHTS);
     assert!(config.contains(&format!("miner_address = \"{treasury}\"")));
     assert!(!config.contains(&format!("miner_address = \"{user}\"")));
 }
 
 #[test]
 fn activates_ironwood_with_a_lockbox_marker() {
-    let config = zakura_config("tm-miner", DEFAULT_NU7_ACTIVATION_HEIGHT);
+    let config = zakura_config("tm-miner", DEFAULT_ACTIVATION_HEIGHTS);
     assert!(config.contains(
-        "[network.testnet_parameters.activation_heights]\n\"NU5\" = 1\n\"NU6\" = 1\n\"NU6.1\" = 1\n\"NU6.2\" = 1\n\"NU6.3\" = 1\n\"NU7\" = 1\n"
+        "[network.testnet_parameters.activation_heights]\n\"NU5\" = 1\n\"NU6\" = 1\n\"NU6.1\" = 1\n\"NU6.2\" = 1\n\"NU6.3\" = 1\n\"NU7\" = 1\n\"NU8\" = 1\n"
     ));
     assert!(config.contains(&format!(
         "lockbox_disbursements = [{{ address = \"{LOCKBOX_MARKER_ADDRESS}\", amount = 0 }}]"
@@ -34,10 +34,11 @@ fn activates_ironwood_with_a_lockbox_marker() {
     assert_eq!(network.nu6_2, network.nu6);
     assert_eq!(network.nu6_3, network.nu6);
     assert_eq!(network.nu7, network.nu6);
+    assert_eq!(network.nu8, network.nu6);
 }
 
 #[test]
-fn selects_nu7_from_the_first_regtest_block() {
+fn selects_nu8_from_the_first_regtest_block() {
     use zcash_primitives::transaction::TxVersion;
     use zcash_protocol::consensus::BranchId;
 
@@ -45,19 +46,46 @@ fn selects_nu7_from_the_first_regtest_block() {
     assert_eq!(BranchId::for_height(&network, 0.into()), BranchId::Sprout);
     for height in [1, 2] {
         let branch = BranchId::for_height(&network, height.into());
-        assert_eq!(branch, BranchId::Nu7);
+        assert_eq!(branch, BranchId::Nu8);
+        // ZIP 248: payments that need no v7 feature stay on v6.
         assert_eq!(TxVersion::suggested_for_branch(branch), TxVersion::V6);
+        assert!(TxVersion::V7.valid_in_branch(branch));
         assert!(!TxVersion::V4.valid_in_branch(branch));
     }
-    assert!(zakura_config("tm-miner", DEFAULT_NU7_ACTIVATION_HEIGHT).contains("\"NU7\" = 1\n"));
+    let config = zakura_config("tm-miner", DEFAULT_ACTIVATION_HEIGHTS);
+    assert!(config.contains("\"NU7\" = 1\n\"NU8\" = 1\n"));
+}
+
+#[test]
+fn a_schedule_without_nu8_leaves_it_out_of_the_node_config() {
+    use zcash_protocol::consensus::BranchId;
+
+    let heights = ActivationHeights::new(1, None).unwrap();
+    assert!(!zakura_config("tm-miner", heights).contains("NU8"));
+    let network = crate::network::regtest_network_with(heights);
+    assert_eq!(network.nu8, None);
+    assert_eq!(BranchId::for_height(&network, 1_000.into()), BranchId::Nu7);
+}
+
+#[test]
+fn nu8_cannot_activate_before_nu7() {
+    let error = ActivationHeights::new(150, Some(149))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("NU8 activation height 149 is below NU7 activation height 150"));
+    assert_eq!(
+        ActivationHeights::for_new_instance(150, None).unwrap(),
+        ActivationHeights::new(150, Some(150)).unwrap()
+    );
 }
 
 /// Zakura moves every unlisted upgrade after Canopy to the next listed height,
 /// so the config must name each one with the height the server's wallet uses.
 #[test]
 fn zakura_config_names_every_upgrade_after_canopy_at_the_server_height() {
-    for nu7 in [DEFAULT_NU7_ACTIVATION_HEIGHT, 150] {
-        let config = zakura_config("tm-miner", nu7);
+    for (nu7, nu8) in [(1, 1), (150, 150), (1, 200)] {
+        let heights = ActivationHeights::new(nu7, Some(nu8)).unwrap();
+        let config = zakura_config("tm-miner", heights);
         let configured: std::collections::BTreeMap<&str, u32> = config
             .split("[network.testnet_parameters.activation_heights]\n")
             .nth(1)
@@ -69,7 +97,7 @@ fn zakura_config_names_every_upgrade_after_canopy_at_the_server_height() {
                 (name.trim_matches('"'), height.parse().unwrap())
             })
             .collect();
-        let network = crate::network::regtest_network_with_nu7(nu7);
+        let network = crate::network::regtest_network_with(heights);
         let height = |upgrade: Option<zcash_protocol::consensus::BlockHeight>| {
             u32::from(upgrade.expect("every Regtest upgrade has a height"))
         };
@@ -80,8 +108,9 @@ fn zakura_config_names_every_upgrade_after_canopy_at_the_server_height() {
             ("NU6.2", height(network.nu6_2)),
             ("NU6.3", height(network.nu6_3)),
             ("NU7", height(network.nu7)),
+            ("NU8", height(network.nu8)),
         ]);
-        assert_eq!(configured, expected, "NU7 at {nu7}");
+        assert_eq!(configured, expected, "NU7 at {nu7}, NU8 at {nu8}");
     }
 }
 
@@ -90,7 +119,8 @@ fn a_later_nu7_height_keeps_ironwood_from_height_one_and_switches_branch_at_acti
     use zcash_primitives::transaction::TxVersion;
     use zcash_protocol::consensus::BranchId;
 
-    let network = crate::network::regtest_network_with_nu7(150);
+    let network =
+        crate::network::regtest_network_with(ActivationHeights::new(150, Some(150)).unwrap());
     for height in [1, 2, 105, 149] {
         let branch = BranchId::for_height(&network, height.into());
         assert_eq!(branch, BranchId::Nu6_3, "height {height}");
@@ -99,10 +129,26 @@ fn a_later_nu7_height_keeps_ironwood_from_height_one_and_switches_branch_at_acti
     for height in [150, 151] {
         assert_eq!(
             BranchId::for_height(&network, height.into()),
+            BranchId::Nu8,
+            "height {height}"
+        );
+    }
+}
+
+#[test]
+fn a_later_nu8_height_runs_nu7_until_nu8_activates() {
+    use zcash_protocol::consensus::BranchId;
+
+    let network =
+        crate::network::regtest_network_with(ActivationHeights::new(1, Some(200)).unwrap());
+    for height in [1, 105, 199] {
+        assert_eq!(
+            BranchId::for_height(&network, height.into()),
             BranchId::Nu7,
             "height {height}"
         );
     }
+    assert_eq!(BranchId::for_height(&network, 200.into()), BranchId::Nu8);
 }
 
 #[test]
@@ -144,13 +190,18 @@ fn native_config_keeps_all_network_listeners_local() {
         native_rpc_port: Some(12345),
         native_p2p_port: Some(12346),
     };
-    let config = configured_zakura("tm-miner", &native, 150).unwrap();
+    let config = configured_zakura(
+        "tm-miner",
+        &native,
+        ActivationHeights::new(150, Some(160)).unwrap(),
+    )
+    .unwrap();
     assert!(config.contains("p2p_stack = \"legacy\""));
     assert!(config.contains("listen_addr = \"127.0.0.1:12345\""));
     assert!(config.contains("listen_addr = \"127.0.0.1:12346\""));
     assert!(!config.contains("0.0.0.0"));
     assert!(config.contains("cache_dir = \"/tmp/chain \\\"x\\\"\""));
     assert!(config.contains("network = \"Regtest\""));
-    assert!(config.contains("\"NU7\" = 150\n"));
+    assert!(config.contains("\"NU7\" = 150\n\"NU8\" = 160\n"));
     assert!(config.contains("\"NU6.3\" = 1\n"));
 }
