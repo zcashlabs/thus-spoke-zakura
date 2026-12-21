@@ -65,11 +65,12 @@ pub(crate) async fn blocks(
     ))
 }
 fn transparent_prevout_ids(tx: &Value) -> Vec<String> {
-    let Some(vin) = tx.get("vin").and_then(Value::as_array) else {
-        return Vec::new();
-    };
+    let inputs = ["vin", "pqvin"]
+        .into_iter()
+        .filter_map(|field| tx.get(field).and_then(Value::as_array))
+        .flatten();
     let mut ids = Vec::new();
-    for input in vin {
+    for input in inputs {
         if input.get("coinbase").is_some() {
             continue;
         }
@@ -81,6 +82,65 @@ fn transparent_prevout_ids(tx: &Value) -> Vec<String> {
         }
     }
     ids
+}
+
+/// The `tu` address of a post-quantum output that `pqvout` describes. A Bonsai
+/// output commits to the script of one key, which the address encodes (ZIP 273).
+fn pq_output_address(output: &Value) -> Option<String> {
+    if output.get("parameterSet").and_then(Value::as_str) != Some("bonsai") {
+        return None;
+    }
+    let commitment: [u8; 32] = hex::decode(output.get("commitment")?.as_str()?)
+        .ok()?
+        .try_into()
+        .ok()?;
+    Some(
+        zcash_keys::address::UnifiedAddress::from_pq_transparent_receiver(
+            zcash_address::unified::PqScheme::Bonsai,
+            commitment,
+            None,
+            None,
+        )
+        .encode(&regtest_network()),
+    )
+}
+
+/// Zakura's `pqvout` names each output's commitment, not its address, and `pqvin`
+/// names only the spent outpoint. Add the address each output encodes, and copy each
+/// input's value and address from the spent output.
+fn attach_pq_parts(tx: &mut Value, prev_txs: &std::collections::HashMap<String, Value>) {
+    if let Some(outputs) = tx.get_mut("pqvout").and_then(Value::as_array_mut) {
+        for output in outputs {
+            if let Some(address) = pq_output_address(output) {
+                output["address"] = Value::from(address);
+            }
+        }
+    }
+    let Some(inputs) = tx.get_mut("pqvin").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for input in inputs {
+        let spent = input
+            .get("txid")
+            .and_then(Value::as_str)
+            .and_then(|txid| prev_txs.get(txid))
+            .and_then(|prev| prev.get("pqvout"))
+            .and_then(Value::as_array)
+            .and_then(|outputs| {
+                let n = input.get("vout").and_then(Value::as_u64)?;
+                outputs
+                    .iter()
+                    .find(|output| output.get("n").and_then(Value::as_u64) == Some(n))
+            });
+        if let Some(spent) = spent {
+            if let Some(value) = spent.get("valueZat").cloned() {
+                input["valueZat"] = value;
+            }
+            if let Some(address) = pq_output_address(spent) {
+                input["address"] = Value::from(address);
+            }
+        }
+    }
 }
 
 /// Node `getrawtransaction` does not include the spent output. Copy address
@@ -150,6 +210,7 @@ pub(crate) async fn transaction(
         }
     }
     let complete = attach_transparent_prevouts(&mut tx, &prev_txs);
+    attach_pq_parts(&mut tx, &prev_txs);
     if let Some(tx) = tx.as_object_mut() {
         tx.insert(
             "transparent_inputs_complete".to_owned(),

@@ -45,6 +45,7 @@ zcash_script = { package = "zakura-zcash-script", version = "=0.0.4" }
 # NU8 post-quantum transparent payments: the software Bonsai signer and the v3
 # signing request (PCZT) the wallet builds for them. Pinned with the wallet crates.
 zakura-pq-keys = "=0.2.0-rc.11"
+zcash_address = { package = "zakura-address", version = "=7.0.1-rc.3" }
 pczt = { package = "zakura-pczt", version = "=0.2.0-rc.8", features = ["orchard", "prover", "signer", "tx-extractor", "io-finalizer"] }
 zcash_protocol.workspace = true
 zip32.workspace = true

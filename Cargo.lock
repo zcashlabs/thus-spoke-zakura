@@ -2471,6 +2471,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "zakura-address",
  "zakura-client-backend",
  "zakura-client-sqlite",
  "zakura-keys",

@@ -486,3 +486,32 @@ async fn wallet_view_of_a_transaction_no_account_touched_is_empty() {
         })
     );
 }
+
+#[test]
+fn post_quantum_outputs_and_inputs_gain_addresses_and_spent_values() {
+    // Account 2's Bonsai key on every instance, which derives it from the fixed seed.
+    let commitment = "90582eb31c07749dc3e5cf5fa0e0aa8d84801c32e0f06001a16437a82226b272";
+    let address = "turegtest1evpclpej9aqufdyc9v37pwc0ftmkpkamkp7f8zf7g92warv40j9mt2mcpd8h7al0dqa44ysvgm28xcms6u79phx3";
+    let funding = "4749a956b65e528ea81a9b02bb79c5803ae4adbc1a6e330cf53f794ab3cb82e6";
+    let mut tx = json!({
+        "vin": [],
+        "pqvin": [{"txid": funding, "vout": 1, "scriptSig": {"hex": "00"}, "sequence": 0}],
+        "pqvout": [
+            {"n": 1, "valueZat": 49_890_000, "parameterSet": "bonsai", "format": 0, "scheme": 1, "commitment": commitment},
+            {"n": 2, "valueZat": 1, "parameterSet": "unknown", "format": 0, "scheme": 9, "commitment": commitment},
+        ],
+    });
+    let prev = std::collections::HashMap::from([(
+        funding.to_owned(),
+        json!({"pqvout": [{"n": 1, "valueZat": 70_000_000, "parameterSet": "bonsai", "commitment": commitment}]}),
+    )]);
+
+    attach_pq_parts(&mut tx, &prev);
+
+    assert_eq!(tx["pqvout"][0]["address"], address);
+    // An output under a parameter set this server cannot name keeps no address.
+    assert!(tx["pqvout"][1].get("address").is_none());
+    assert_eq!(tx["pqvin"][0]["valueZat"], 70_000_000);
+    assert_eq!(tx["pqvin"][0]["address"], address);
+    assert_eq!(transparent_prevout_ids(&tx), [funding]);
+}
