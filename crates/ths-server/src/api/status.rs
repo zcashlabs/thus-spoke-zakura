@@ -3,7 +3,9 @@ use super::payments::require_key;
 use crate::network::regtest_network;
 use crate::state::AppState;
 use crate::{
-    db::{Account, Activity, AddressFaucet, UNKNOWN_CREATED_AT, USER_ACCOUNT_COUNT},
+    db::{
+        Account, Activity, ActivityOutput, AddressFaucet, UNKNOWN_CREATED_AT, USER_ACCOUNT_COUNT,
+    },
     rpc::{ChainCheckpoint, ChainInfo, NodeRpc},
     state::{WalletSyncStatus, wallet_matches_tip},
     wallet::{CanonicalActivity, CanonicalActivityIndex},
@@ -253,6 +255,8 @@ pub(crate) struct ActivityEntry {
     status: String,
     created_at: Option<String>,
     memos: Vec<String>,
+    /// Each payment of a stored batch send; empty for a single-recipient payment.
+    outputs: Vec<ActivityOutput>,
     last_error: Option<String>,
 }
 
@@ -409,6 +413,7 @@ impl ActivityEntry {
             status: activity.status,
             created_at: known_created_at(activity.created_at),
             memos: Vec::new(),
+            outputs: activity.outputs,
             last_error: activity.last_error,
         }
     }
@@ -450,6 +455,7 @@ impl ActivityEntry {
             .to_owned(),
             created_at: activity.created_at,
             memos: activity.memos,
+            outputs: Vec::new(),
             last_error: None,
         }
     }
@@ -509,6 +515,7 @@ impl ActivityEntry {
             self.last_error = journal.last_error;
         }
         self.created_at = known_created_at(journal.created_at);
+        self.outputs = journal.outputs;
         self
     }
 }
