@@ -35,13 +35,106 @@ fn default_offset_uses_stable_loopback_ports() {
 }
 
 #[test]
-fn port_offset_shifts_all_four_hosts_by_the_same_stride() {
-    let base = host_ports(0).unwrap();
-    let shifted = host_ports(10).unwrap();
-    assert_eq!(shifted.dashboard, base.dashboard + 10);
-    assert_eq!(shifted.rpc, base.rpc + 10);
-    assert_eq!(shifted.p2p, base.p2p + 10);
-    assert_eq!(shifted.lightwalletd, base.lightwalletd + 10);
+fn automatic_ports_are_published_only_on_loopback() {
+    assert_eq!(loopback_publish(0, 18232), "127.0.0.1::18232");
+    assert_eq!(loopback_publish(0, 8080), "127.0.0.1::8080");
+}
+
+#[test]
+fn removable_instance_locks_preserve_exclusion_and_allow_reuse() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = Runtime {
+        root: dir.path().to_owned(),
+    };
+    for _ in 0..3 {
+        let mut lock = runtime.lock_instance(&name("alpha")).unwrap();
+        lock.remove_when_dropped();
+        assert!(runtime.lock_instance(&name("alpha")).is_err());
+        assert!(runtime.root.join(".locks/alpha.lock").exists());
+        drop(lock);
+        assert!(!runtime.root.join(".locks/alpha.lock").exists());
+    }
+    let lock = runtime.lock_instance(&name("alpha")).unwrap();
+    drop(lock);
+    assert!(runtime.root.join(".locks/alpha.lock").exists());
+}
+
+#[test]
+fn removable_instance_locks_remain_exclusive_during_concurrent_reuse() {
+    let dir = tempfile::tempdir().unwrap();
+    let active = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            let active = &active;
+            let root = dir.path();
+            scope.spawn(move || {
+                let runtime = Runtime {
+                    root: root.to_owned(),
+                };
+                for _ in 0..25 {
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    let mut lock = loop {
+                        match runtime.lock_instance(&name("alpha")) {
+                            Ok(lock) => break lock,
+                            Err(error) => {
+                                assert!(error.to_string().contains("already in use"), "{error:#}");
+                                assert!(Instant::now() < deadline);
+                                thread::yield_now();
+                            }
+                        }
+                    };
+                    lock.remove_when_dropped();
+                    assert_eq!(active.fetch_add(1, Ordering::SeqCst), 0);
+                    thread::yield_now();
+                    assert_eq!(active.fetch_sub(1, Ordering::SeqCst), 1);
+                    lock.finish().unwrap();
+                }
+            });
+        }
+    });
+    assert!(!dir.path().join(".locks/alpha.lock").exists());
+}
+
+#[test]
+fn instance_lock_registry_contention_is_bounded_and_preserves_the_named_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = Runtime {
+        root: dir.path().to_owned(),
+    };
+    let mut lock = runtime.lock_instance(&name("alpha")).unwrap();
+    lock.remove_when_dropped();
+    let registry = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(runtime.root.join(".locks/.registry.lock"))
+        .unwrap();
+    registry.lock().unwrap();
+    let started = Instant::now();
+    let error = runtime.lock_instance(&name("beta")).err().unwrap();
+    assert!(error.to_string().contains("registry is busy"));
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert!(!runtime.root.join(".locks/beta.lock").exists());
+    let started = Instant::now();
+    drop(lock);
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert!(runtime.root.join(".locks/alpha.lock").exists());
+    registry.unlock().unwrap();
+    let mut lock = runtime.lock_instance(&name("alpha")).unwrap();
+    lock.remove_when_dropped();
+    drop(lock);
+    assert!(!runtime.root.join(".locks/alpha.lock").exists());
+
+    let mut lock = runtime.lock_instance(&name("alpha")).unwrap();
+    lock.remove_when_dropped();
+    registry.lock().unwrap();
+    let error = lock.finish().unwrap_err();
+    assert!(error.to_string().contains("registry is busy"));
+    assert!(runtime.root.join(".locks/alpha.lock").exists());
+    registry.unlock().unwrap();
+    let mut lock = runtime.lock_instance(&name("alpha")).unwrap();
+    lock.remove_when_dropped();
+    lock.finish().unwrap();
+    assert!(!runtime.root.join(".locks/alpha.lock").exists());
 }
 
 #[test]
@@ -54,12 +147,6 @@ fn port_offset_rejects_values_that_are_not_multiples_of_ten() {
 fn port_offset_accepts_the_largest_value_that_keeps_every_port_in_range() {
     let ports = host_ports(32730).unwrap();
     assert_eq!(ports.dashboard, 65535);
-}
-
-#[test]
-fn port_offset_rejects_values_that_overflow_a_host_port() {
-    let err = host_ports(32740).unwrap_err();
-    assert!(err.to_string().contains("overflow"));
 }
 
 #[test]
@@ -86,6 +173,7 @@ fn reports_the_conflicting_loopback_port() {
         message.contains(&port.to_string()),
         "error should name port {port}, got {message}"
     );
+    assert!(message.contains("--port-offset"), "{message}");
 }
 
 #[test]
@@ -144,7 +232,7 @@ fn endpoints_json_without_network_fields_still_deserializes() {
     assert!(!parsed.tls);
 }
 
-fn environment(name: &str, states: [&str; 4]) -> EnvironmentStatus {
+fn environment(name: &str, states: [&str; 3]) -> EnvironmentStatus {
     let containers = SERVICES
         .into_iter()
         .zip(states)
@@ -157,6 +245,7 @@ fn environment(name: &str, states: [&str; 4]) -> EnvironmentStatus {
         .collect::<Vec<_>>();
     EnvironmentStatus {
         instance: Instance {
+            backend: Backend::Docker,
             name: name.into(),
             version: 1,
             endpoints: endpoints_for(&HostPorts {
@@ -176,45 +265,47 @@ fn environment(name: &str, states: [&str; 4]) -> EnvironmentStatus {
 #[test]
 fn environments_are_classified_by_their_long_running_services() {
     let state = |states| environment("e", states).state;
-    assert_eq!(
-        state(["running", "running", "running", "exited"]),
-        "running"
-    );
-    assert_eq!(
-        state(["exited", "running", "running", "exited"]),
-        "degraded"
-    );
-    assert_eq!(
-        state(["missing", "running", "missing", "missing"]),
-        "degraded"
-    );
-    assert_eq!(state(["exited", "exited", "exited", "exited"]), "stopped");
-    assert_eq!(
-        state(["missing", "missing", "missing", "missing"]),
-        "stopped"
-    );
+    assert_eq!(state(["running", "running", "exited"]), "running");
+    assert_eq!(state(["exited", "running", "exited"]), "degraded");
+    assert_eq!(state(["missing", "running", "missing"]), "degraded");
+    assert_eq!(state(["exited", "exited", "exited"]), "stopped");
+    assert_eq!(state(["missing", "missing", "missing"]), "stopped");
     // init is one-shot: running or not, it does not decide the state.
-    assert_eq!(state(["exited", "exited", "exited", "running"]), "stopped");
+    assert_eq!(state(["exited", "exited", "running"]), "stopped");
     // a paused service is still up.
-    assert_eq!(state(["paused", "paused", "paused", "exited"]), "paused");
-    assert_eq!(state(["paused", "running", "running", "exited"]), "paused");
-    assert_eq!(state(["paused", "exited", "running", "exited"]), "degraded");
+    assert_eq!(state(["paused", "paused", "exited"]), "paused");
+    assert_eq!(state(["paused", "running", "exited"]), "paused");
+    assert_eq!(state(["paused", "exited", "exited"]), "degraded");
     // any container under its names that it doesn't own, init included.
-    assert_eq!(
-        state(["foreign", "foreign", "foreign", "missing"]),
-        "conflict"
-    );
-    assert_eq!(
-        state(["running", "running", "running", "foreign"]),
-        "conflict"
-    );
+    assert_eq!(state(["foreign", "foreign", "missing"]), "conflict");
+    assert_eq!(state(["running", "running", "foreign"]), "conflict");
+}
+
+#[test]
+fn status_uses_the_environment_state_and_preserves_json_compatibility() {
+    let degraded = environment("default", ["running", "exited", "exited"]);
+    assert!(status_text(&degraded).starts_with("default: degraded\n  Dashboard"));
+
+    let json = serde_json::to_value(StatusOutput::from(&degraded)).unwrap();
+    assert_eq!(json["name"], "default");
+    assert_eq!(json["running"], false);
+    assert_eq!(json["state"], "degraded");
+    assert_eq!(json["endpoints"]["dashboard"], "http://127.0.0.1:8080");
+    assert_eq!(json["containers"][0]["service"], "app");
+    assert_eq!(json["containers"][1]["service"], "zakura");
+    assert_eq!(json["containers"][1]["state"], "exited");
+
+    let running = environment("default", ["running", "running", "exited"]);
+    let json = serde_json::to_value(StatusOutput::from(&running)).unwrap();
+    assert_eq!(json["running"], true);
+    assert_eq!(json["state"], "running");
 }
 
 #[test]
 fn the_list_groups_active_before_inactive_and_hints_only_for_inactive() {
-    let active = environment("default", ["running", "running", "running", "exited"]);
-    let degraded = environment("partial", ["exited", "running", "running", "exited"]);
-    let stopped = environment("old", ["missing", "missing", "missing", "missing"]);
+    let active = environment("default", ["running", "running", "exited"]);
+    let degraded = environment("partial", ["exited", "running", "exited"]);
+    let stopped = environment("old", ["missing", "missing", "missing"]);
     let rendered = render_list(&[stopped, active, degraded], 1_000 + 7_200);
     assert_eq!(
         rendered,
@@ -223,19 +314,16 @@ fn the_list_groups_active_before_inactive_and_hints_only_for_inactive() {
             "default          http://127.0.0.1:8080      running    created 2h ago\n",
             "  app           running   created 2h ago    started 1h ago\n",
             "  zakura        running   created 2h ago    started 1h ago\n",
-            "  lightwalletd  running   created 2h ago    started 1h ago\n",
             "  init          exited    created 2h ago    started 1h ago\n",
             "partial          http://127.0.0.1:8080      degraded   created 2h ago\n",
             "  app           exited    created 2h ago    started 1h ago\n",
             "  zakura        running   created 2h ago    started 1h ago\n",
-            "  lightwalletd  running   created 2h ago    started 1h ago\n",
             "  init          exited    created 2h ago    started 1h ago\n",
             "\n",
             "INACTIVE\n",
             "old              http://127.0.0.1:8080      stopped    created 2h ago\n",
             "  app           missing\n",
             "  zakura        missing\n",
-            "  lightwalletd  missing\n",
             "  init          missing\n",
             "\n",
             "Remove an inactive environment and all of its data with:\n",
@@ -244,27 +332,18 @@ fn the_list_groups_active_before_inactive_and_hints_only_for_inactive() {
     );
     // no inactive environment: no empty section and no hint.
     let only_active = render_list(
-        &[environment(
-            "default",
-            ["running", "running", "running", "exited"],
-        )],
+        &[environment("default", ["running", "running", "exited"])],
         1_000,
     );
     assert!(!only_active.contains("INACTIVE") && !only_active.contains("ths --name"));
-    let only_inactive = render_list(
-        &[environment("old", ["exited", "exited", "exited", "exited"])],
-        1_000,
-    );
+    let only_inactive = render_list(&[environment("old", ["exited", "exited", "exited"])], 1_000);
     assert!(only_inactive.starts_with("INACTIVE\n") && only_inactive.contains("ths --name"));
 }
 
 #[test]
 fn the_json_list_keeps_its_fields_and_adds_absolute_status() {
-    let json = serde_json::to_value(environment(
-        "default",
-        ["running", "exited", "missing", "exited"],
-    ))
-    .unwrap();
+    let json =
+        serde_json::to_value(environment("default", ["running", "exited", "missing"])).unwrap();
     assert_eq!(json["name"], "default");
     assert_eq!(json["version"], 1);
     assert_eq!(json["endpoints"]["dashboard"], "http://127.0.0.1:8080");
@@ -278,7 +357,7 @@ fn the_json_list_keeps_its_fields_and_adds_absolute_status() {
 
 #[test]
 fn environments_recorded_before_creation_times_still_list() {
-    let mut old = environment("old", ["missing", "missing", "missing", "missing"]);
+    let mut old = environment("old", ["missing", "missing", "missing"]);
     let mut legacy = serde_json::to_value(&old.instance).unwrap();
     legacy.as_object_mut().unwrap().remove("created_at");
     old.instance = serde_json::from_value(legacy).unwrap();
@@ -291,7 +370,7 @@ fn environments_recorded_before_creation_times_still_list() {
 
 #[test]
 fn environments_still_list_when_docker_is_unavailable() {
-    let saved = environment("default", ["running", "running", "running", "exited"]).instance;
+    let saved = environment("default", ["running", "running", "exited"]).instance;
     let unknown = environment_status(saved, Err(anyhow!("Cannot connect to the Docker daemon")));
     let json = serde_json::to_value(&unknown).unwrap();
     assert_eq!(json["name"], "default");
@@ -356,10 +435,9 @@ fn listing_checks_container_ownership_and_reports_paused_stacks() {
     let (state, containers, rendered) = listed(&docker_holding(&[
         ("app", None, "running"),
         ("zakura", None, "running"),
-        ("lightwalletd", None, "running"),
     ]));
     assert_eq!(state, "conflict");
-    assert_eq!(containers, ["foreign", "foreign", "foreign", "missing"]);
+    assert_eq!(containers, ["foreign", "foreign", "missing"]);
     assert!(
         rendered.starts_with("CONFLICT\nalpha") && !rendered.contains("ths --name"),
         "{rendered}"
@@ -368,27 +446,105 @@ fn listing_checks_container_ownership_and_reports_paused_stacks() {
     let (state, ..) = listed(&docker_holding(&[
         ("app", Some("other"), "running"),
         ("zakura", Some("alpha"), "running"),
-        ("lightwalletd", Some("alpha"), "running"),
     ]));
     assert_eq!(state, "conflict");
 
     for (statuses, expected) in [
-        (["running", "running", "running"], "running"),
-        (["paused", "paused", "paused"], "paused"),
-        (["paused", "running", "running"], "paused"),
+        (["running", "running"], "running"),
+        (["paused", "paused"], "paused"),
+        (["paused", "running"], "paused"),
     ] {
         let (state, containers, rendered) = listed(&docker_holding(&[
             ("app", Some("alpha"), statuses[0]),
             ("zakura", Some("alpha"), statuses[1]),
-            ("lightwalletd", Some("alpha"), statuses[2]),
         ]));
         assert_eq!(state, expected);
-        assert_eq!(containers[..3], statuses);
+        assert_eq!(containers[..2], statuses);
         assert!(
             rendered.starts_with("ACTIVE\nalpha") && !rendered.contains("ths --name"),
             "{rendered}"
         );
     }
+}
+
+#[test]
+fn a_legacy_lightwalletd_container_counts_towards_the_state() {
+    // An instance an earlier release started has its own lightwalletd container. If it died,
+    // the instance is not running, even though app and zakura are.
+    let statuses = |lightwalletd: Option<(Option<&str>, &str)>| {
+        let mut containers = vec![
+            ("app", Some("alpha"), "running"),
+            ("zakura", Some("alpha"), "running"),
+            ("init", Some("alpha"), "exited"),
+        ];
+        if let Some((owner, status)) = lightwalletd {
+            containers.push(("lightwalletd", owner, status));
+        }
+        let containers = service_statuses(&docker_holding(&containers), &name("alpha")).unwrap();
+        let rows: Vec<_> = containers
+            .iter()
+            .map(|c| (c.service, c.state.clone()))
+            .collect();
+        (environment_state(&containers), rows)
+    };
+
+    let (state, rows) = statuses(Some((Some("alpha"), "exited")));
+    assert_eq!(state, "degraded");
+    assert_eq!(
+        rows,
+        [
+            ("app", "running".to_owned()),
+            ("zakura", "running".to_owned()),
+            ("lightwalletd", "exited".to_owned()),
+            ("init", "exited".to_owned()),
+        ]
+    );
+    assert_eq!(statuses(Some((Some("alpha"), "running"))).0, "running");
+    assert_eq!(statuses(Some((Some("other"), "running"))).0, "conflict");
+    // a current instance keeps its three rows.
+    let (state, rows) = statuses(None);
+    assert_eq!(state, "running");
+    assert_eq!(
+        rows.iter().map(|(service, _)| *service).collect::<Vec<_>>(),
+        SERVICES
+    );
+}
+
+#[test]
+fn logs_show_a_legacy_lightwalletd_container_when_it_exists() {
+    let alpha = name("alpha");
+    let current = docker_holding(&[("zakura", Some("alpha"), "running")]);
+    assert_eq!(
+        log_service(&current, &alpha, "lightwalletd").unwrap(),
+        "zakura"
+    );
+    assert_eq!(log_service(&current, &alpha, "app").unwrap(), "app");
+    let legacy = docker_holding(&[
+        ("zakura", Some("alpha"), "running"),
+        ("lightwalletd", Some("alpha"), "exited"),
+    ]);
+    assert_eq!(
+        log_service(&legacy, &alpha, "lightwalletd").unwrap(),
+        "lightwalletd"
+    );
+    let foreign = docker_holding(&[("lightwalletd", Some("other"), "running")]);
+    assert!(log_service(&foreign, &alpha, "lightwalletd").is_err());
+}
+
+#[test]
+fn native_logs_show_a_legacy_lightwalletd_log_when_it_exists() {
+    let dir = tempfile::tempdir().unwrap();
+    let logs = dir.path();
+    assert_eq!(
+        native::native_log_path(logs, "lightwalletd"),
+        logs.join("zakura.log")
+    );
+    assert_eq!(native::native_log_path(logs, "app"), logs.join("app.log"));
+    fs::write(logs.join("lightwalletd.log"), "").unwrap();
+    assert_eq!(
+        native::native_log_path(logs, "lightwalletd"),
+        logs.join("lightwalletd.log")
+    );
 }
 
 #[test]

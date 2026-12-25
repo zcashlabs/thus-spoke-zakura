@@ -1,8 +1,8 @@
 # 5. Mining and wallet sync
 
-You have funded Account 2 and sent a payment. Both operations normally mine
-a confirming block for you. This chapter mines explicitly and follows a
-block from the node to the wallet and browser.
+You have funded Account 2 and sent a payment. In the default `auto` mode both
+operations mine a confirming block for you. This chapter mines explicitly and
+follows a block from the node to the wallet and browser.
 
 **Mining** asks Zakura to generate Regtest blocks on demand. A transaction is
 **confirmed** when the node reports it in a block on its current chain with
@@ -18,13 +18,48 @@ and reconcile it.
    The server accepts **1–10,000** blocks.
 2. Zakura generates blocks and returns their hashes. The server asks Zakura
    for the last returned block's height.
-3. The wallet waits for lightwalletd to index that height, scans compact
-   blocks, reconciles against Zakura's canonical block hashes, and publishes
-   a fresh user-account snapshot at a matching checkpoint.
+3. The wallet waits for lightwalletd to index Zakura's current tip, which is
+   at or above that height, scans compact blocks, reconciles against Zakura's
+   canonical block hashes, and publishes a fresh user-account snapshot at a
+   matching checkpoint.
 4. The server notifies dashboard clients of a `chain` update. After successful
    synchronization, the CLI returns `blocks` and `hashes`; the dashboard job
    becomes `completed`. If a step after generation fails, the CLI returns an
    error and the job becomes `failed`, even though blocks may already exist.
+
+## Mining modes
+
+An instance is started in exactly one mining mode, chosen by a [`ths start`
+flag](cli.md#ths-ths-start). The mode never changes for the server's lifetime.
+
+| Mode | Who produces the block |
+| --- | --- |
+| `auto` (default) | The payment, faucet, or treasury operation itself. |
+| `interval` | A background task, one empty block every `--block-time` seconds. |
+| `mempool` | A background task, when the mempool holds a new, nonempty transaction set. |
+| `manual` | Nobody, until you run `ths mine`. |
+
+Funding the development accounts during startup mines regardless of mode, so an
+instance is always ready to use. What changes is the chain's progress after
+startup:
+
+- In `interval` and `mempool`, the background task produces blocks directly, not
+  through the manual mining coordinator. Those blocks therefore **do not count**
+  toward a `ths mine` job's requested block count, and a manual job is never
+  interleaved with them.
+- `mempool` remembers the last transaction set it tried to mine. It only mines
+  a new block when that set changes, so a transaction the node cannot include
+  does not make the server generate a stream of empty blocks. The one
+  exception is a faucet payment waiting on treasury coinbase maturity: it mines
+  the blocks it needs itself, because an empty mempool never triggers the
+  background task.
+- In `manual`, a payment is submitted and left pending. It confirms once a block
+  that includes it arrives, normally from `ths mine`.
+
+`GET /api/v1/status` reports the exact mode as `mining_mode`. It also keeps the
+legacy boolean `auto_mine` (true only in `auto` mode), plus `block_time` in
+`interval` mode and `mine_on_mempool` in `mempool` mode. The dashboard's Network
+page reads `mining_mode` and names the rule in words.
 
 ## Mine and inspect one result
 
@@ -66,6 +101,16 @@ On completion, the CLI reports the confirmed count and mined tip hash; errors
 include the job ID. `--json` includes the legacy `blocks` and `hashes` fields
 alongside the job's ID, state, and progress.
 
+Before starting a job, the dashboard retains its idempotency key in browser
+session storage. If browser policy denies storage access or the key cannot be
+saved, the Mine dialog stays open and shows a storage error; no mining request
+is sent. Allow site storage before retrying. After an uncertain response, keep
+the existing session storage so a retry can reuse the same key.
+
+If storage cleanup fails after the server accepts a job, the dashboard still
+shows the accepted job and follows its progress. The dialog reports cleanup
+failure separately; it does not mean the mining request was rejected.
+
 Read the node and wallet view through the running instance's API:
 
 ```console
@@ -74,7 +119,9 @@ curl -fsS "$DASHBOARD_URL/api/v1/status"
 curl -fsS "$DASHBOARD_URL/api/v1/accounts"
 ```
 
-`ths status` reports container status and endpoints, not chain height. In
+`ths status` reports the combined app and Zakura (`ztreamer`) container state
+and endpoints, not chain height or settlement. Use `ths wait` when a script
+needs the node, index, and wallet settled at one tip. In
 `GET /api/v1/status`, `node.blocks` is the node height and
 `node.bestblockhash` is the tip hash.
 
@@ -108,12 +155,25 @@ after reconciliation succeeds.
 
 1. About every two seconds, the background loop asks Zakura for the current
    checkpoint. A changed height **or hash** starts reconciliation.
-2. The wallet checks its scanned chain against Zakura and uses
-   lightwalletd's compact blocks to catch up. A mismatch can require a
-   rewind and rescan.
+2. The wallet waits until the index serves Zakura's current tip, checks its
+   scanned chain against Zakura, and uses lightwalletd's compact blocks to
+   catch up. A mismatch can require a rewind and rescan. If the chain
+   changes during the sync, or the index briefly reports a stale or removed
+   tip, the sync starts over against Zakura's new tip until its deadline.
+   It also imports mined transaction history for public transparent
+   addresses, including transactions created by another wallet using the
+   development accounts. This records spent outputs as well as incoming
+   funds. Each address has durable history progress; existing wallets
+   backfill from their birthday on the first run with this support.
 3. On success, the server refreshes account balances, marks sync `ready`,
    and notifies dashboard query hooks. On failure it reports `error`;
    the last known balances can remain visible and may be stale.
+
+Transparent history must catch up through the scanned checkpoint before
+that snapshot is published. Interrupted history requests retain their last
+complete progress and retry; a reorganization rewinds history progress
+with the wallet. This does not add external transactions to the
+request-based Recent activity feed.
 
 This is why the Network page, Explorer, Recent activity, and Wallet page can
 show different stages of one event. They are observations of different
@@ -123,7 +183,9 @@ distinction is unclear.
 
 The local chain uses NU7 rules from height 1, including a 25-second target,
 shielded action limits, and fee recycling into the network sustainability
-mechanism (NSM). Regtest blocks are still generated on demand with `ths mine`.
+mechanism (NSM). An instance started with
+[`--nu7-height`](cli.md#ths-ths-start) uses NU6.3 rules below that height and
+NU7 rules from it. Regtest blocks are still generated on demand with `ths mine`.
 
 **Next:** [learn what to do when a payment or mining response is
 uncertain](architecture/operations.md).

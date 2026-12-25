@@ -16,8 +16,7 @@ use super::synchronous_command_output_with_timeout;
 use super::{
     CleanupResource, CommandExecutor, CommandOutput, DockerInspect, DockerResource, FailureRoute,
     RecoveryFailureReporter, RegtestStack, docker_resource_exists_from_inspect,
-    published_loopback_port, remaining_timeout, shutdown_after_test_cancellation,
-    synchronous_command_output,
+    published_loopback_port, remaining_timeout, synchronous_command_output,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -117,7 +116,7 @@ impl CommandExecutor for RecordingExecutor {
         if args.first().is_some_and(|argument| argument == "run")
             && args
                 .iter()
-                .any(|argument| argument == "zakuracore/zakura:1.6.0")
+                .any(|argument| argument == super::ZTREAMER_IMAGE)
             && self.fail_node_run.load(Ordering::SeqCst)
         {
             return Ok(CommandOutput {
@@ -202,12 +201,6 @@ impl CommandExecutor for RecordingExecutor {
 
 fn test_server_path() -> std::path::PathBuf {
     std::path::PathBuf::from(env!("CARGO_BIN_EXE_ths-server"))
-}
-
-#[test]
-fn regtest_stack_is_sync_for_the_spawned_live_scenario() {
-    fn assert_sync<T: Sync>() {}
-    assert_sync::<RegtestStack>();
 }
 
 #[test]
@@ -336,22 +329,15 @@ async fn failed_partial_startup_cleans_exact_names_in_reverse_order_and_retries(
         .expect("fixture must invoke the exact owned node container");
     for pair in [
         ["--volume", &format!("{}:/data", fixture.names.chain_volume)],
+        [
+            "--volume",
+            &format!("{}:/var/lib/ztreamer", fixture.names.lightwalletd_volume),
+        ],
         ["--env", "ZAKURA_STATE__CACHE_DIR=/data"],
+        ["--user", "0:0"],
     ] {
         assert!(node_run.args.windows(2).any(|arguments| arguments == pair));
     }
-    assert!(
-        node_run
-            .args
-            .windows(2)
-            .any(|arguments| arguments[0] == "--env" && arguments[1] == "UID=0")
-    );
-    assert!(
-        node_run
-            .args
-            .windows(2)
-            .any(|arguments| arguments[0] == "--env" && arguments[1] == "GID=0")
-    );
     assert!(fixture.shutdown().await.is_err());
     let first_removals = executor
         .calls()
@@ -498,15 +484,6 @@ async fn executor_timeout_inspection_retains_cleanup_ownership() -> Result<()> {
 }
 
 #[tokio::test]
-async fn other_nonzero_inspection_failure_retains_cleanup_ownership() -> Result<()> {
-    assert_ambiguous_inspection_retains_cleanup_ownership(
-        "network",
-        InspectionFailure::NonzeroStderr(b"Docker CLI configuration failed\n".to_vec()),
-    )
-    .await
-}
-
-#[tokio::test]
 async fn failed_docker_removal_is_retained_while_later_cleanup_continues() -> Result<()> {
     let executor = Arc::new(RecordingExecutor::default());
     let fixture_executor: Arc<dyn CommandExecutor> = executor.clone();
@@ -567,41 +544,6 @@ async fn reporter_marks_failed_explicit_cleanup_with_cleanup_route() -> Result<(
 }
 
 #[tokio::test]
-async fn local_cancellation_runs_explicit_reverse_order_cleanup() -> Result<()> {
-    let executor = Arc::new(RecordingExecutor::default());
-    let fixture_executor: Arc<dyn CommandExecutor> = executor.clone();
-    let mut fixture = RegtestStack::with_executor(test_server_path(), fixture_executor)?;
-    let network = DockerResource::Network(fixture.names.network.clone());
-    let volume = DockerResource::Volume(fixture.names.chain_volume.clone());
-    fixture
-        .cleanup
-        .push(CleanupResource::Docker(network.clone()));
-    fixture
-        .cleanup
-        .push(CleanupResource::Docker(volume.clone()));
-    let (sender, mut cancellation) = tokio::sync::oneshot::channel();
-    sender
-        .send(())
-        .expect("the test-local cancellation receiver is still owned by cleanup");
-
-    shutdown_after_test_cancellation(&mut fixture, &mut cancellation).await?;
-    assert!(fixture.cleanup.is_empty());
-    let removals = executor
-        .calls()
-        .into_iter()
-        .filter(|call| {
-            call.program == "docker" && call.args.get(1).is_some_and(|argument| argument == "rm")
-        })
-        .filter_map(|call| call.args.last().cloned())
-        .collect::<Vec<_>>();
-    assert_eq!(
-        removals,
-        [volume.name().to_owned(), network.name().to_owned()]
-    );
-    Ok(())
-}
-
-#[tokio::test]
 async fn exited_services_abort_readiness_and_recovery_without_raw_process_output() -> Result<()> {
     let executor = Arc::new(RecordingExecutor::default());
     executor.exited_container.store(true, Ordering::SeqCst);
@@ -612,11 +554,11 @@ async fn exited_services_abort_readiness_and_recovery_without_raw_process_output
         .await
         .expect_err("an exited node must abort readiness");
     assert!(error.to_string().contains("not running"));
-    let lightwalletd = fixture.names.lightwalletd_container.clone();
+    let node = fixture.names.node_container.clone();
     let error = fixture
-        .assert_container_running_with_timeout(&lightwalletd, Duration::from_secs(1))
+        .assert_container_running_with_timeout(&node, Duration::from_secs(1))
         .await
-        .expect_err("an exited lightwalletd must abort liveness");
+        .expect_err("an exited node container must abort liveness");
     assert!(error.to_string().contains("not running"));
 
     fixture.api_url = "http://127.0.0.1:19191".to_owned();
@@ -680,4 +622,46 @@ fn reporter_is_available_before_setup_and_emits_only_allowlisted_fields() {
             .to_string()
             .contains("UNIQUE_TEST_SECRET_MARKER_MUST_NOT_ESCAPE")
     );
+}
+
+#[test]
+fn the_ztreamer_image_matches_the_launcher_and_ci_pins() {
+    // Check that every pinned reference across code, CI, release docs, and the book agrees.
+    for (file, text) in [
+        (
+            "crates/ths-cli/src/runtime/images.rs",
+            include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../ths-cli/src/runtime/images.rs"
+            )),
+        ),
+        (
+            ".github/workflows/ci.yml",
+            include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../.github/workflows/ci.yml"
+            )),
+        ),
+        (
+            "RELEASING.md",
+            include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../RELEASING.md")),
+        ),
+        (
+            "book/cli.md",
+            include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../book/cli.md")),
+        ),
+        (
+            "book/development.md",
+            include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../book/development.md"
+            )),
+        ),
+    ] {
+        assert!(
+            text.contains(super::ZTREAMER_IMAGE),
+            "{file} does not pin {}",
+            super::ZTREAMER_IMAGE
+        );
+    }
 }

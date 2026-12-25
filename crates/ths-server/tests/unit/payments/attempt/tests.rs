@@ -1,9 +1,10 @@
 use super::*;
+use crate::mining::MiningMode;
 use crate::payments::confirmation::tests::lifecycle_claim;
 use crate::payments::submission::PaymentSubmitter;
 use crate::payments::treasury::FaucetRuntime;
 use crate::rpc::NodeRpc;
-use crate::state::tests::state_with_local_wallet;
+use crate::state::tests::{state_with_local_wallet, state_with_mode};
 use axum::{Json, Router, routing::post};
 use serde_json::{Value, json};
 use std::sync::{
@@ -152,6 +153,76 @@ async fn startup_confirmation_keeps_its_stage_limit_while_dispatch_uses_remainin
 }
 
 #[tokio::test]
+async fn payment_mining_is_skipped_after_startup_in_non_auto_modes() {
+    for mode in [
+        MiningMode::Interval,
+        MiningMode::Mempool,
+        MiningMode::Manual,
+    ] {
+        let (mut state, _dir) = state_with_mode(mode);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let rpc_calls = calls.clone();
+        let app = Router::new().route(
+            "/",
+            post(move |Json(_request): Json<Value>| {
+                let rpc_calls = rpc_calls.clone();
+                async move {
+                    rpc_calls.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({"result":["mined-block"],"error":null}))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        Arc::get_mut(&mut state.0).unwrap().rpc =
+            NodeRpc::new(format!("http://{}", listener.local_addr().unwrap()));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        state.mark_started();
+        let attempt = PaymentAttempt {
+            state: &state,
+            dispatch_deadline: None,
+        };
+        let result = attempt.mine_and_sync(1).await.unwrap();
+        assert!(result.is_empty(), "{mode:?} mined as part of a payment");
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "{mode:?} contacted Zakura");
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+    }
+}
+
+#[tokio::test]
+async fn startup_funding_mining_ignores_the_mode() {
+    let (mut state, _dir) = state_with_mode(MiningMode::Manual);
+    let generated = Arc::new(AtomicUsize::new(0));
+    let generated_rpc = generated.clone();
+    let app = Router::new().route(
+        "/",
+        post(move |Json(request): Json<Value>| {
+            let generated = generated_rpc.clone();
+            async move {
+                if request["method"] == "generate" {
+                    generated.fetch_add(1, Ordering::SeqCst);
+                }
+                Json(json!({"result":["mined-block"],"error":null}))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    Arc::get_mut(&mut state.0).unwrap().rpc =
+        NodeRpc::new(format!("http://{}", listener.local_addr().unwrap()));
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let attempt = PaymentAttempt {
+        state: &state,
+        dispatch_deadline: None,
+    };
+    // Not started yet: startup funding mines even though the mode is manual.
+    let result = attempt.mine_and_sync(1).await;
+    assert_eq!(generated.load(Ordering::SeqCst), 1);
+    assert!(!matches!(&result, Ok(hashes) if hashes.is_empty()));
+    server.abort();
+    assert!(server.await.unwrap_err().is_cancelled());
+}
+
+#[tokio::test]
 async fn automatic_mining_stages_share_the_remaining_attempt_budget() {
     for stalled_stage in ["generate", "getblock"] {
         let (mut state, _dir) = state_with_local_wallet();
@@ -202,6 +273,58 @@ async fn automatic_mining_stages_share_the_remaining_attempt_budget() {
             block_reads.load(Ordering::SeqCst),
             usize::from(stalled_stage == "getblock")
         );
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+    }
+}
+
+#[tokio::test]
+async fn treasury_maturity_mining_runs_in_auto_and_mempool_modes() {
+    for (mode, expected) in [
+        (MiningMode::Auto, 1),
+        (MiningMode::Mempool, 1),
+        (MiningMode::Interval, 0),
+        (MiningMode::Manual, 0),
+    ] {
+        let (mut state, _dir) = state_with_mode(mode);
+        let generated = Arc::new(AtomicUsize::new(0));
+        let generated_rpc = generated.clone();
+        let app = Router::new().route(
+            "/",
+            post(move |Json(request): Json<Value>| {
+                let generated = generated_rpc.clone();
+                async move {
+                    match request["method"].as_str() {
+                        Some("getblockchaininfo") => {
+                            Json(json!({"result":{"chain":"regtest","blocks":107},"error":null}))
+                        }
+                        Some("generate") => {
+                            generated.fetch_add(1, Ordering::SeqCst);
+                            Json(json!({"result":["mined-block"],"error":null}))
+                        }
+                        _ => Json(json!({"result":null,"error":{"code":-1,"message":"unused"}})),
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        Arc::get_mut(&mut state.0).unwrap().rpc =
+            NodeRpc::new(format!("http://{}", listener.local_addr().unwrap()));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        state.mark_started();
+        let attempt = PaymentAttempt {
+            state: &state,
+            dispatch_deadline: None,
+        };
+        // An empty mempool never wakes the mempool miner, so treasury coinbase
+        // maturity has to be mined by the payment itself in that mode.
+        let reached = FaucetRuntime::mine_to_height(&attempt, 108).await;
+        // The fake node has no block lookup or wallet backend, so a mining
+        // mode fails after `generate`; interval and manual modes fail before it
+        // because no block was produced.
+        let skipped = format!("{reached:?}").contains("did not reach height");
+        assert_eq!(skipped, expected == 0, "{mode:?}: {reached:?}");
+        assert_eq!(generated.load(Ordering::SeqCst), expected, "{mode:?}");
         server.abort();
         assert!(server.await.unwrap_err().is_cancelled());
     }

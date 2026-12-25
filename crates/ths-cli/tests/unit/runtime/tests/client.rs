@@ -1,6 +1,115 @@
 use super::*;
 
 #[test]
+fn explorer_reads_detail_routes_and_preserves_every_field() {
+    let body = serde_json::json!({
+        "txid": "transaction", "hash": "block", "height": 100, "confirmations": 2,
+        "vin": [{"txid": "previous", "vout": 0, "valueZat": 100_000,
+            "scriptPubKey": {"addresses": ["tmInput"]}}],
+        "vout": [{"n": 0, "valueZat": 90_000, "scriptPubKey": {"addresses": ["tmOutput"]}}],
+        "ironwood": {"actions": [{"nullifier": "nf"}]}, "finalironwoodroot": "root",
+        "future_server_field": {"large_integer": u64::MAX, "optional": null}
+    });
+    for (resource, id) in [
+        ("transactions", "transaction"),
+        ("blocks", "0"),
+        ("blocks", "block"),
+    ] {
+        let (url, requests) = serve(vec![("200 OK", body.to_string())]);
+        let value =
+            explorer_data(&url, &reqwest::blocking::Client::new(), resource, Some(id)).unwrap();
+        assert_eq!(value, body);
+        assert_eq!(
+            requests.recv().unwrap().0,
+            format!("GET /api/v1/{resource}/{id} HTTP/1.1")
+        );
+        assert!(requests.try_recv().is_err());
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&render_explorer(&value, true).unwrap())
+                .unwrap(),
+            body
+        );
+        let human = render_explorer(&value, false).unwrap();
+        for (key, field) in body.as_object().unwrap() {
+            assert!(
+                human.contains(&format!(
+                    "{key}: {}",
+                    serde_json::to_string_pretty(field).unwrap()
+                )),
+                "{human}"
+            );
+        }
+    }
+}
+
+#[test]
+fn explorer_block_without_id_looks_up_the_node_tip_by_hash() {
+    let (url, requests) = serve(vec![
+        (
+            "200 OK",
+            r#"{"node":{"blocks":100,"bestblockhash":"tip"},"wallet_sync":{"state":"syncing"}}"#,
+        ),
+        (
+            "200 OK",
+            r#"{"hash":"tip","height":100,"finalironwoodroot":"root"}"#,
+        ),
+    ]);
+    let value = explorer_data(&url, &reqwest::blocking::Client::new(), "blocks", None).unwrap();
+    assert_eq!(value["hash"], "tip");
+    assert_eq!(value["finalironwoodroot"], "root");
+    assert_eq!(requests.recv().unwrap().0, "GET /api/v1/status HTTP/1.1");
+    assert_eq!(
+        requests.recv().unwrap().0,
+        "GET /api/v1/blocks/tip HTTP/1.1"
+    );
+}
+
+#[test]
+fn explorer_preserves_server_not_found_messages_and_other_failures() {
+    for (resource, message) in [
+        (
+            "transactions",
+            "No transaction with that ID on this chain. It may not have been mined yet.",
+        ),
+        ("blocks", "No block at that height or hash on this chain."),
+    ] {
+        let body = serde_json::json!({"error":{"message":message,"status":404}}).to_string();
+        let (url, requests) = serve(vec![("404 Not Found", body.clone())]);
+        let error = explorer_data(
+            &url,
+            &reqwest::blocking::Client::new(),
+            resource,
+            Some("unknown"),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!("rejected (404 Not Found): {body}")
+        );
+        assert_eq!(requests.try_iter().count(), 1);
+    }
+    for (status, body, expected) in [
+        (
+            "500 Internal Server Error",
+            "node unavailable",
+            "rejected (500 Internal Server Error): node unavailable",
+        ),
+        ("200 OK", "not JSON", "decoding response"),
+        ("drop", "", "error sending request"),
+    ] {
+        let (url, _requests) = serve(vec![(status, body)]);
+        let error = explorer_data(
+            &url,
+            &reqwest::blocking::Client::new(),
+            "transactions",
+            Some("txid"),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains(expected), "{error:#}");
+    }
+}
+
+#[test]
 fn chain_changes_forward_the_command_and_report_retention_failures_in_both_outputs() {
     let response = serde_json::json!({
         "depth":3,"old_tip":{"height":108,"hash":"old-tip"},
@@ -54,6 +163,34 @@ fn chain_changes_forward_the_command_and_report_retention_failures_in_both_outpu
 }
 
 #[test]
+fn explorer_tip_lookup_fails_without_fetching_another_block() {
+    for (status, body, expected) in [
+        (
+            "200 OK",
+            r#"{"node":null}"#,
+            "the environment did not report a node tip",
+        ),
+        (
+            "200 OK",
+            r#"{"node":{}}"#,
+            "the environment did not report a node tip",
+        ),
+        (
+            "503 Service Unavailable",
+            "still starting",
+            "rejected (503 Service Unavailable): still starting",
+        ),
+    ] {
+        let (url, requests) = serve(vec![(status, body)]);
+        let error =
+            explorer_data(&url, &reqwest::blocking::Client::new(), "blocks", None).unwrap_err();
+        assert_eq!(error.to_string(), expected);
+        assert_eq!(requests.recv().unwrap().0, "GET /api/v1/status HTTP/1.1");
+        assert!(requests.try_recv().is_err());
+    }
+}
+
+#[test]
 fn chain_changes_do_not_retry_rejected_or_lost_responses() {
     for status in ["409 Conflict", "drop"] {
         let (url, requests) = serve(vec![(status, "busy")]);
@@ -70,24 +207,37 @@ fn chain_changes_do_not_retry_rejected_or_lost_responses() {
 }
 
 #[test]
-fn responses_decode_or_report_their_status_and_body() {
-    let (url, _requests) = serve(vec![
-        (
-            "200 OK",
-            r#"{"id":"job-1","requested_blocks":1,"completed_blocks":1,"state":"completed","error":null,"progress_uncertain":false,"hashes":["tip"]}"#,
-        ),
-        ("409 Conflict", "already claimed"),
-        ("200 OK", "not json"),
-    ]);
-    let client = reqwest::blocking::Client::new();
-    let get = || client.get(&url).send().unwrap();
+fn explorer_rejects_dot_only_ids_without_a_request() {
+    for resource in ["blocks", "transactions"] {
+        for id in [".", ".."] {
+            let (url, requests) = serve(vec![("200 OK", r#"{"blocks":[],"next_before":null}"#)]);
+            let error = explorer_data(&url, &reqwest::blocking::Client::new(), resource, Some(id))
+                .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!("invalid explorer identifier: {id:?}")
+            );
+            assert!(requests.try_recv().is_err());
+        }
+    }
+}
 
-    let job: MiningJob = decode_response(get()).unwrap();
-    assert_eq!(job.state, MiningJobState::Completed);
-    let rejected = decode_response::<MiningJob>(get()).unwrap_err().to_string();
-    assert_eq!(rejected, "rejected (409 Conflict): already claimed");
-    let malformed = format!("{:#}", decode_response::<MiningJob>(get()).unwrap_err());
-    assert!(malformed.starts_with("decoding response: "), "{malformed}");
+#[test]
+fn explorer_encodes_ids_as_a_single_path_segment() {
+    let (url, requests) = serve(vec![("404 Not Found", "missing")]);
+    assert!(
+        explorer_data(
+            &url,
+            &reqwest::blocking::Client::new(),
+            "transactions",
+            Some("a/b?c#d")
+        )
+        .is_err()
+    );
+    assert_eq!(
+        requests.recv().unwrap().0,
+        "GET /api/v1/transactions/a%2Fb%3Fc%23d HTTP/1.1"
+    );
 }
 
 /// Mining journals do real file locking, so tests need an isolated root
@@ -511,6 +661,28 @@ fn activity_output_distinguishes_routes_and_hides_the_treasury() {
 }
 
 #[test]
+fn activity_output_names_external_recipients_of_a_batch() {
+    let activity: Vec<serde_json::Value> = serde_json::from_str(
+        r#"[
+            {"id":"m","kind":"send","direction":"outgoing","from_accounts":[1],"to_accounts":[2,3],"to_address":null,"external_addresses":["tmexternal"],"source_pool":"ironwood","destination_pool":null,"destination_pools":["ironwood","transparent"],"amount_zatoshi":35000000,"txid":"mixed-tx","block_hash":null,"status":"broadcast","last_error":null},
+            {"id":"x","kind":"send","direction":"outgoing","from_accounts":[1],"to_accounts":[],"to_address":null,"external_addresses":["tmfirst","tmsecond"],"source_pool":"ironwood","destination_pool":"transparent","amount_zatoshi":20000000,"txid":"external-tx","block_hash":null,"status":"broadcast","last_error":null}
+        ]"#,
+    )
+    .unwrap();
+
+    let output = activity_lines(&activity).unwrap();
+    for expected in [
+        "account 1 (ironwood) -> accounts 2, 3 and tmexternal (ironwood+transparent)",
+        "account 1 (ironwood) -> tmfirst, tmsecond (transparent)",
+    ] {
+        assert!(
+            output.contains(expected),
+            "missing `{expected}` from {output}"
+        );
+    }
+}
+
+#[test]
 fn activity_output_handles_empty_history_and_preserves_json_fields() {
     assert_eq!(activity_lines(&[]).unwrap(), "No wallet activity yet.");
 
@@ -539,6 +711,65 @@ fn activity_output_handles_empty_history_and_preserves_json_fields() {
 }
 
 #[test]
+fn activity_output_renders_external_incoming_transactions() {
+    let activity = vec![serde_json::json!({
+        "id": "wallet:incoming:2",
+        "kind": "transaction",
+        "direction": "incoming",
+        "from_account": null,
+        "to_account": 2,
+        "to_address": null,
+        "source_pool": null,
+        "destination_pool": "ironwood",
+        "source_pools": [],
+        "destination_pools": ["ironwood"],
+        "amount_zatoshi": 100_000_000,
+        "txid": "incoming",
+        "block_hash": "block",
+        "mined_height": 121,
+        "status": "confirmed",
+        "created_at": null,
+        "last_error": null,
+    })];
+
+    let output = activity_lines(&activity).unwrap();
+    assert!(output.contains("receive  confirmed  1 ZEC"), "{output}");
+    assert!(
+        output.contains("Route: external (unknown pool) -> account 2 (ironwood)"),
+        "{output}"
+    );
+    assert!(output.contains("Mined at height: 121"), "{output}");
+}
+
+#[test]
+fn activity_output_preserves_multi_account_routes() {
+    let activity = vec![serde_json::json!({
+        "id": "wallet:multi-account",
+        "kind": "transaction",
+        "direction": "incoming",
+        "from_account": null,
+        "to_account": null,
+        "from_accounts": [],
+        "to_accounts": [2, 3],
+        "to_address": null,
+        "source_pool": null,
+        "destination_pool": "ironwood",
+        "amount_zatoshi": 300_000_000,
+        "txid": "multi-account",
+        "block_hash": "block",
+        "status": "confirmed",
+        "created_at": null,
+        "last_error": null,
+    })];
+
+    let output = activity_lines(&activity).unwrap();
+    assert!(
+        output.contains("Route: external (unknown pool) -> accounts 2, 3 (ironwood)"),
+        "{output}"
+    );
+}
+
+#[test]
 fn activity_history_forwards_only_explicit_limits() {
     for (limit, expected_request) in [
         (None, "GET /api/v1/activity HTTP/1.1"),
@@ -550,12 +781,100 @@ fn activity_history_forwards_only_explicit_limits() {
             &reqwest::blocking::Client::new(),
             &name("alpha"),
             limit,
+            None,
+            None,
+            None,
+            None,
         )
         .unwrap();
 
         assert!(activity.is_empty());
         assert_eq!(requests.recv().unwrap().0, expected_request);
     }
+}
+
+#[test]
+fn activity_history_forwards_filters_and_fetches_older_pages() {
+    let entry = |id: &str| {
+        serde_json::json!({
+            "id": id,
+            "kind": "send",
+            "from_account": 2,
+            "to_account": 3,
+            "status": "confirmed",
+            "amount_zatoshi": 100,
+            "txid": id,
+        })
+        .to_string()
+    };
+    let (url, requests) = serve(vec![
+        ("200 OK", format!("[{}]", entry("page-one"))),
+        ("200 OK", format!("[{}]", entry("page-zero"))),
+    ]);
+    let client = reqwest::blocking::Client::new();
+
+    let first = activity_history(
+        &url,
+        &client,
+        &name("alpha"),
+        Some(1),
+        Some(2),
+        Some("send"),
+        Some("confirmed"),
+        None,
+    )
+    .unwrap();
+    let before = first[0]["id"].as_str().unwrap();
+    let older = activity_history(
+        &url,
+        &client,
+        &name("alpha"),
+        Some(1),
+        Some(2),
+        Some("send"),
+        Some("confirmed"),
+        Some(before),
+    )
+    .unwrap();
+
+    assert_eq!(older[0]["id"], "page-zero");
+    assert_ne!(older[0]["id"], first[0]["id"]);
+    assert_eq!(
+        requests.recv().unwrap().0,
+        "GET /api/v1/activity?limit=1&account=2&kind=send&status=confirmed HTTP/1.1"
+    );
+    assert_eq!(
+        requests.recv().unwrap().0,
+        format!(
+            "GET /api/v1/activity?limit=1&account=2&kind=send&status=confirmed&before={before} HTTP/1.1"
+        )
+    );
+}
+
+#[test]
+fn activity_history_reports_a_stale_cursor_from_the_server() {
+    let (url, _requests) = serve(vec![(
+        "409 Conflict",
+        r#"{"error":{"message":"activity cursor is stale; reload from the first page","status":409}}"#,
+    )]);
+
+    let error = activity_history(
+        &url,
+        &reqwest::blocking::Client::new(),
+        &name("alpha"),
+        None,
+        None,
+        None,
+        None,
+        Some("wallet:send:old"),
+    )
+    .unwrap_err();
+
+    assert!(format!("{error:#}").contains("409"), "{error:#}");
+    assert!(
+        format!("{error:#}").contains("activity cursor is stale"),
+        "{error:#}"
+    );
 }
 
 #[test]
@@ -685,6 +1004,152 @@ fn balances_reject_syncing_and_failed_wallets_before_reading_accounts() {
     }
 }
 
+const READY: &str = r#"{"wallet_sync":{"state":"ready","error":null}}"#;
+
+fn quote_with(
+    runtime: &Runtime,
+    instance: &InstanceName,
+    url: &str,
+    source_pool: &str,
+    destination_pool: &str,
+    json: bool,
+) -> (Result<()>, String) {
+    let mut out = Vec::new();
+    let result = runtime.wallet_quote_with(
+        instance,
+        url,
+        &reqwest::blocking::Client::new(),
+        &mut out,
+        2,
+        source_pool,
+        destination_pool,
+        json,
+    );
+    (result, String::from_utf8(out).unwrap())
+}
+
+#[test]
+fn quote_prints_the_route_and_server_fields_without_submitting_a_payment() {
+    let (_dir, runtime, _) = payment_runtime();
+    let demo = name("demo");
+    fs::create_dir_all(runtime.instance_dir(&demo)).unwrap();
+    const QUOTE: &str =
+        r#"{"available_zatoshi":500000000,"fee_zatoshi":15000,"max_zatoshi":499985000}"#;
+
+    let (url, requests) = serve(vec![("200 OK", READY), ("200 OK", QUOTE)]);
+    let (result, out) = quote_with(&runtime, &demo, &url, "ironwood", "transparent", true);
+    result.unwrap();
+    assert_eq!(
+        json_stdout(out.as_bytes()),
+        serde_json::json!({
+            "from_account": 2,
+            "source_pool": "ironwood",
+            "destination_pool": "transparent",
+            "available_zatoshi": 500_000_000,
+            "fee_zatoshi": 15_000,
+            "max_zatoshi": 499_985_000,
+            "pending_zatoshi": 0,
+            "anchor_height": null,
+        })
+    );
+    let requests: Vec<_> = requests.try_iter().collect();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].0, "GET /api/v1/status HTTP/1.1");
+    assert_eq!(requests[1].0, "POST /api/v1/send/quote HTTP/1.1");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&requests[1].1).unwrap(),
+        serde_json::json!({
+            "from_account": 2,
+            "source_pool": "ironwood",
+            "destination_pool": "transparent",
+        })
+    );
+    assert_eq!(
+        fs::read_dir(runtime.instance_dir(&demo)).unwrap().count(),
+        0
+    );
+
+    let (url, _requests) = serve(vec![("200 OK", READY), ("200 OK", QUOTE)]);
+    let (result, out) = quote_with(&runtime, &demo, &url, "ironwood", "transparent", false);
+    result.unwrap();
+    assert_eq!(
+        out,
+        "Maximum-spend quote for account 2 (ironwood -> transparent) on demo\n  \
+         Available     5 ZEC\n  \
+         Fee           0.00015 ZEC\n  \
+         Maximum send  4.99985 ZEC\n\
+         This is a snapshot of the current wallet, not a reservation. Nothing was sent.\n"
+    );
+}
+
+#[test]
+fn quote_of_an_empty_pool_is_informational_and_succeeds() {
+    let (_dir, runtime, alpha) = payment_runtime();
+    const EMPTY: &str = r#"{"available_zatoshi":0,"fee_zatoshi":10000,"max_zatoshi":0}"#;
+
+    let (url, _requests) = serve(vec![("200 OK", READY), ("200 OK", EMPTY)]);
+    let (result, out) = quote_with(&runtime, &alpha, &url, "transparent", "ironwood", true);
+    result.unwrap();
+    assert_eq!(json_stdout(out.as_bytes())["max_zatoshi"], 0);
+    assert_eq!(json_stdout(out.as_bytes())["available_zatoshi"], 0);
+
+    let (url, _requests) = serve(vec![("200 OK", READY), ("200 OK", EMPTY)]);
+    let (result, out) = quote_with(&runtime, &alpha, &url, "transparent", "ironwood", false);
+    result.unwrap();
+    for expected in [
+        "  Available     0 ZEC\n",
+        "  Fee           0.0001 ZEC\n",
+        "  Maximum send  0 ZEC\n",
+        "Account 2 has nothing spendable in the transparent pool after the fee.\n",
+    ] {
+        assert!(out.contains(expected), "missing `{expected}` from {out}");
+    }
+}
+
+#[test]
+fn quote_refuses_a_stale_wallet_and_reports_server_failures() {
+    let (_dir, runtime, alpha) = payment_runtime();
+
+    let (url, requests) = serve(vec![(
+        "200 OK",
+        r#"{"wallet_sync":{"state":"syncing","error":null}}"#,
+    )]);
+    let (result, out) = quote_with(&runtime, &alpha, &url, "ironwood", "ironwood", true);
+    assert_eq!(
+        result.unwrap_err().to_string(),
+        "wallet for environment alpha is still syncing; try again later"
+    );
+    assert!(out.is_empty());
+    assert_eq!(requests.try_iter().count(), 1);
+
+    for (status, body, expected) in [
+        (
+            "400 Bad Request",
+            r#"{"error":{"message":"source_pool must be transparent or ironwood","status":400}}"#,
+            "rejected (400 Bad Request)",
+        ),
+        (
+            "500 Internal Server Error",
+            r#"{"error":{"message":"proposing max spend: failed","status":500}}"#,
+            "rejected (500 Internal Server Error)",
+        ),
+        ("200 OK", r#"{"max_zatoshi":1}"#, "decoding response"),
+    ] {
+        let (url, requests) = serve(vec![("200 OK", READY), (status, body)]);
+        let (result, out) = quote_with(&runtime, &alpha, &url, "ironwood", "ironwood", true);
+        let error = format!("{:#}", result.unwrap_err());
+        assert!(
+            error.starts_with(
+                "asking environment alpha to quote account 2 from ironwood to ironwood: "
+            ),
+            "{error}"
+        );
+        assert!(error.contains(expected), "{error}");
+        assert!(out.is_empty(), "{out}");
+        assert_eq!(requests.try_iter().count(), 2);
+    }
+}
+
 #[test]
 fn uri_sends_resolve_the_amount_before_submission() {
     const WITH_AMOUNT: &str = r#"{"address":"uregtest1external","destination_pool":"ironwood","amount_zatoshi":123,"memo":"hi"}"#;
@@ -805,6 +1270,222 @@ fn max_send_quotes_then_submits_the_quoted_amount() {
     let submitted: serde_json::Value = serde_json::from_str(&requests[1].1).unwrap();
     assert_eq!(submitted["amount_zatoshi"], 490);
     assert_eq!(json_stdout(&out)["amount_zatoshi"], 490);
+}
+
+const AUTO_STATUS: &str = r#"{"wallet_sync":{"state":"ready","error":null},"mining_mode":"auto"}"#;
+const ANCHOR_JOB: &str = r#"{"id":"anchor-job","requested_blocks":1,"completed_blocks":1,"state":"completed","error":null,"progress_uncertain":false,"hashes":["anchor"]}"#;
+
+#[test]
+fn max_send_mines_the_anchor_block_in_auto_mode_and_sends_everything() {
+    let (_dir, runtime, alpha) = payment_runtime();
+    let confirmed = r#"{"id":"max-send","kind":"send","from_account":4,"to_account":5,"to_address":null,"source_pool":"ironwood","destination_pool":"ironwood","amount_zatoshi":149990000,"txid":"max-txid","block_hash":"block","status":"confirmed","last_error":null}"#;
+    let (url, requests) = serve(vec![
+        // 0.5 ZEC is spendable now; the 1 ZEC note mined at the tip is not.
+        (
+            "200 OK",
+            r#"{"available_zatoshi":50000000,"fee_zatoshi":10000,"max_zatoshi":49990000,"pending_zatoshi":100000000,"anchor_height":108}"#,
+        ),
+        ("200 OK", AUTO_STATUS),
+        ("201 Created", ANCHOR_JOB),
+        (
+            "200 OK",
+            r#"{"available_zatoshi":150000000,"fee_zatoshi":10000,"max_zatoshi":149990000,"pending_zatoshi":0,"anchor_height":null}"#,
+        ),
+        ("200 OK", confirmed),
+    ]);
+    let mut out = Vec::new();
+
+    runtime
+        .wallet_send_with(
+            &alpha,
+            &url,
+            &reqwest::blocking::Client::new(),
+            &mut out,
+            Instant::now() + Duration::from_secs(5),
+            4,
+            5,
+            "ironwood",
+            "ironwood",
+            TransferAmount::Max,
+            None,
+            true,
+        )
+        .unwrap();
+
+    let requests: Vec<_> = requests.try_iter().collect();
+    let lines: Vec<_> = requests.iter().map(|request| request.0.as_str()).collect();
+    assert_eq!(lines.len(), 5, "{lines:?}");
+    assert!(lines[0].starts_with("POST /api/v1/send/quote "));
+    assert!(lines[1].starts_with("GET /api/v1/status "));
+    assert!(lines[2].starts_with("POST /api/v1/mining/jobs "));
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&requests[2].1).unwrap()["blocks"],
+        1
+    );
+    assert!(lines[3].starts_with("POST /api/v1/send/quote "));
+    assert!(lines[4].starts_with("POST /api/v1/send "));
+    let submitted: serde_json::Value = serde_json::from_str(&requests[4].1).unwrap();
+    assert_eq!(submitted["amount_zatoshi"], 149_990_000);
+    assert_eq!(json_stdout(&out)["amount_zatoshi"], 149_990_000);
+}
+
+const ANCHOR_WAIT_QUOTE: &str = r#"{"available_zatoshi":0,"fee_zatoshi":10000,"max_zatoshi":0,"pending_zatoshi":10000000,"anchor_height":108}"#;
+
+/// Responses for `blocks` anchor rounds in which the quote still waits.
+fn anchor_rounds(blocks: usize) -> Vec<(&'static str, &'static str)> {
+    (0..blocks)
+        .flat_map(|_| {
+            [
+                ("200 OK", ANCHOR_WAIT_QUOTE),
+                ("200 OK", AUTO_STATUS),
+                ("201 Created", ANCHOR_JOB),
+            ]
+        })
+        .collect()
+}
+
+fn send_max_from_one(
+    runtime: &Runtime,
+    alpha: &InstanceName,
+    url: &str,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    runtime.wallet_send_with(
+        alpha,
+        url,
+        &reqwest::blocking::Client::new(),
+        out,
+        Instant::now() + Duration::from_secs(5),
+        1,
+        3,
+        "ironwood",
+        "ironwood",
+        TransferAmount::Max,
+        None,
+        true,
+    )
+}
+
+#[test]
+fn max_send_quotes_again_after_its_last_anchor_block() {
+    let (_dir, runtime, alpha) = payment_runtime();
+    let confirmed = r#"{"id":"max-send","kind":"send","from_account":1,"to_account":3,"to_address":null,"source_pool":"ironwood","destination_pool":"ironwood","amount_zatoshi":9990000,"txid":"max-txid","block_hash":"block","status":"confirmed","last_error":null}"#;
+    let mut responses = anchor_rounds(3);
+    responses.push((
+        "200 OK",
+        r#"{"available_zatoshi":10000000,"fee_zatoshi":10000,"max_zatoshi":9990000,"pending_zatoshi":0,"anchor_height":null}"#,
+    ));
+    responses.push(("200 OK", confirmed));
+    let (url, requests) = serve(responses);
+    let mut out = Vec::new();
+
+    send_max_from_one(&runtime, &alpha, &url, &mut out).unwrap();
+
+    let lines: Vec<_> = requests.try_iter().map(|request| request.0).collect();
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| line.starts_with("POST /api/v1/mining/jobs "))
+            .count(),
+        3,
+        "{lines:?}"
+    );
+    assert!(
+        lines[9].starts_with("POST /api/v1/send/quote "),
+        "{lines:?}"
+    );
+    assert!(lines[10].starts_with("POST /api/v1/send "), "{lines:?}");
+    assert_eq!(json_stdout(&out)["amount_zatoshi"], 9_990_000);
+}
+
+#[test]
+fn max_send_stops_without_a_fourth_anchor_block_or_a_short_send() {
+    let (_dir, runtime, alpha) = payment_runtime();
+    let mut responses = anchor_rounds(3);
+    responses.push(("200 OK", ANCHOR_WAIT_QUOTE));
+    responses.push(("200 OK", AUTO_STATUS));
+    let (url, requests) = serve(responses);
+
+    let error = send_max_from_one(&runtime, &alpha, &url, &mut Vec::new()).unwrap_err();
+
+    assert!(
+        format!("{error:#}").contains("after mining 3 blocks"),
+        "{error:#}"
+    );
+    let lines: Vec<_> = requests.try_iter().map(|request| request.0).collect();
+    assert_eq!(lines.len(), 11, "{lines:?}");
+    assert!(
+        !lines
+            .iter()
+            .any(|line| line.starts_with("POST /api/v1/send "))
+    );
+}
+
+#[test]
+fn max_send_explains_an_anchor_wait_instead_of_sending_short_outside_auto_mode() {
+    for mode in ["manual", "interval", "mempool"] {
+        let (_dir, runtime, alpha) = payment_runtime();
+        let (url, requests) = serve(vec![
+            (
+                "200 OK",
+                r#"{"available_zatoshi":0,"fee_zatoshi":10000,"max_zatoshi":0,"pending_zatoshi":10000000,"anchor_height":108}"#
+                    .to_owned(),
+            ),
+            (
+                "200 OK",
+                format!(r#"{{"wallet_sync":{{"state":"ready","error":null}},"mining_mode":"{mode}"}}"#),
+            ),
+        ]);
+
+        let error = runtime
+            .wallet_send_with(
+                &alpha,
+                &url,
+                &reqwest::blocking::Client::new(),
+                Vec::new(),
+                Instant::now() + Duration::from_secs(5),
+                1,
+                3,
+                "ironwood",
+                "ironwood",
+                TransferAmount::Max,
+                None,
+                true,
+            )
+            .unwrap_err();
+
+        let message = format!("{error:#}");
+        assert!(message.contains("0.1 ZEC"), "{mode}: {message}");
+        assert!(message.contains("block 108"), "{mode}: {message}");
+        assert!(message.contains("ths mine 1"), "{mode}: {message}");
+        // No mining job and no send: the command must not pay a partial Max.
+        assert_eq!(requests.try_iter().count(), 2, "{mode}");
+    }
+}
+
+#[test]
+fn quote_reports_funds_waiting_for_the_anchor_block() {
+    let (_dir, runtime, alpha) = payment_runtime();
+    const WAITING: &str = r#"{"available_zatoshi":50000000,"fee_zatoshi":10000,"max_zatoshi":49990000,"pending_zatoshi":100000000,"anchor_height":108}"#;
+
+    let (url, _requests) = serve(vec![("200 OK", READY), ("200 OK", WAITING)]);
+    let (result, out) = quote_with(&runtime, &alpha, &url, "ironwood", "ironwood", false);
+    result.unwrap();
+    assert!(
+        out.contains(
+            "  Maximum send  0.4999 ZEC\n\
+             1 ZEC received in the latest block becomes spendable at block 108; \
+             `--max` includes it once that block is mined.\n"
+        ),
+        "{out}"
+    );
+
+    let (url, _requests) = serve(vec![("200 OK", READY), ("200 OK", WAITING)]);
+    let (result, out) = quote_with(&runtime, &alpha, &url, "ironwood", "ironwood", true);
+    result.unwrap();
+    let output = json_stdout(out.as_bytes());
+    assert_eq!(output["pending_zatoshi"], 100_000_000);
+    assert_eq!(output["anchor_height"], 108);
 }
 
 #[test]
@@ -1508,4 +2189,906 @@ pub(super) fn send_interruption_probe() {
         &send_intent(Some("")),
     );
     panic!("the interrupted send finished before it was killed: {finished:?}");
+}
+
+/// Fails either before any output or after a prefix was already delivered.
+struct PaymentResultWriter {
+    remaining: usize,
+    written: Vec<u8>,
+}
+
+impl PaymentResultWriter {
+    fn new(remaining: usize) -> Self {
+        Self {
+            remaining,
+            written: Vec::new(),
+        }
+    }
+}
+
+impl std::io::Write for PaymentResultWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if self.remaining == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "payment result pipe closed",
+            ));
+        }
+        let count = self.remaining.min(bytes.len());
+        self.written.extend_from_slice(&bytes[..count]);
+        self.remaining -= count;
+        Ok(count)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn assert_payment_output_error(error: anyhow::Error) {
+    assert_eq!(
+        error.downcast_ref::<std::io::Error>().unwrap().kind(),
+        std::io::ErrorKind::BrokenPipe
+    );
+}
+
+#[test]
+fn send_retains_identity_when_reporting_a_terminal_result_fails() {
+    for (json, status) in [(true, "confirmed"), (false, "confirmed"), (true, "failed")] {
+        for prefix in [0, 32] {
+            let (_dir, runtime, alpha) = payment_runtime();
+            let intent = send_intent(Some("memo"));
+            let journal = IntentJournal::open(&runtime.instance_dir(&alpha), "send").unwrap();
+            let unrelated = journal.key_for("unrelated").unwrap();
+            drop(journal);
+            let response = activity_json(status, "original-tx", Some("stored failure"));
+            let (url, requests) = serve(vec![("200 OK", response); 3]);
+            let client = reqwest::blocking::Client::new();
+            let mut failed_output = PaymentResultWriter::new(prefix);
+            let error = runtime
+                .submit_send(
+                    &alpha,
+                    &url,
+                    &client,
+                    &mut failed_output,
+                    Instant::now() + Duration::from_secs(5),
+                    1,
+                    intent.clone(),
+                    Some("memo"),
+                    json,
+                )
+                .unwrap_err();
+            assert_payment_output_error(error);
+            assert_eq!(!failed_output.written.is_empty(), prefix != 0);
+            let original_key = sent_key(&requests.recv().unwrap());
+            assert_eq!(
+                saved_send_key(&runtime, &alpha, &intent),
+                Some(original_key.clone())
+            );
+
+            // A new command invocation reopens the journal and recovers this exact payment.
+            for retry in [true, false] {
+                let mut out = Vec::new();
+                let result = runtime.submit_send(
+                    &alpha,
+                    &url,
+                    &client,
+                    &mut out,
+                    Instant::now() + Duration::from_secs(5),
+                    1,
+                    intent.clone(),
+                    Some("memo"),
+                    json,
+                );
+                assert_eq!(result.is_err(), status == "failed");
+                if json {
+                    assert_eq!(json_stdout(&out)["txid"], "original-tx");
+                } else {
+                    assert!(
+                        String::from_utf8(out)
+                            .unwrap()
+                            .contains("Transaction: original-tx")
+                    );
+                }
+                assert_eq!(sent_key(&requests.recv().unwrap()) == original_key, retry);
+                assert_eq!(saved_send_key(&runtime, &alpha, &intent), None);
+            }
+            let journal = IntentJournal::open(&runtime.instance_dir(&alpha), "send").unwrap();
+            assert_eq!(journal.read().unwrap().get("unrelated"), Some(&unrelated));
+        }
+    }
+}
+
+fn address_result_json(status: &str) -> String {
+    serde_json::json!({
+        "address": "utest", "amount_zatoshi": 100, "txid": "original-address-tx",
+        "block_hash": (status == "confirmed").then_some("block"),
+        "status": status, "last_error": "stored failure",
+    })
+    .to_string()
+}
+
+#[test]
+fn address_faucet_retains_identity_when_reporting_a_terminal_result_fails() {
+    for (json, status) in [(true, "confirmed"), (false, "confirmed"), (true, "failed")] {
+        for prefix in [0, 32] {
+            let (_dir, runtime, alpha) = payment_runtime();
+            let response = address_result_json(status);
+            let (url, requests) = serve(vec![("200 OK", response); 3]);
+            let client = reqwest::blocking::Client::new();
+            let mut failed_output = PaymentResultWriter::new(prefix);
+            let error = runtime
+                .faucet_with(
+                    &alpha,
+                    &url,
+                    &client,
+                    &mut failed_output,
+                    Instant::now() + Duration::from_secs(5),
+                    "utest",
+                    100,
+                    json,
+                )
+                .unwrap_err();
+            assert_payment_output_error(error);
+            assert_eq!(!failed_output.written.is_empty(), prefix != 0);
+            let original_key = sent_key(&requests.recv().unwrap());
+            let saved = || {
+                IntentJournal::open(&runtime.instance_dir(&alpha), "faucet")
+                    .unwrap()
+                    .read()
+                    .unwrap()
+            };
+            assert_eq!(saved().get("address:utest:100"), Some(&original_key));
+            for retry in [true, false] {
+                let mut out = Vec::new();
+                let result = runtime.faucet_with(
+                    &alpha,
+                    &url,
+                    &client,
+                    &mut out,
+                    Instant::now() + Duration::from_secs(5),
+                    "utest",
+                    100,
+                    json,
+                );
+                assert_eq!(result.is_err(), status == "failed");
+                if json {
+                    assert_eq!(json_stdout(&out)["txid"], "original-address-tx");
+                } else {
+                    assert!(
+                        String::from_utf8(out)
+                            .unwrap()
+                            .contains("Transaction: original-address-tx")
+                    );
+                }
+                assert_eq!(sent_key(&requests.recv().unwrap()) == original_key, retry);
+                assert!(saved().is_empty());
+            }
+        }
+    }
+}
+
+#[test]
+fn wallet_faucet_retains_every_identity_when_reporting_terminal_results_fails() {
+    for json in [true, false] {
+        for prefix in [0, 32] {
+            for second_status in ["confirmed", "failed"] {
+                let (_dir, runtime, alpha) = payment_runtime();
+                let faucet_result = |account: u8, status: &str, txid: &str| {
+                    let mut result: serde_json::Value =
+                        serde_json::from_str(&activity_json(status, txid, Some("stored failure")))
+                            .unwrap();
+                    result["id"] = format!("faucet-{account}").into();
+                    result["kind"] = "faucet".into();
+                    result["from_account"] = serde_json::Value::Null;
+                    result["to_account"] = account.into();
+                    result.to_string()
+                };
+                let confirmed = faucet_result(1u8, "confirmed", "first-tx");
+                let second = faucet_result(2u8, second_status, "second-tx");
+                let (url, requests) = serve(vec![
+                    ("200 OK", confirmed.clone()),
+                    ("200 OK", second.clone()),
+                    ("200 OK", confirmed.clone()),
+                    ("200 OK", second.clone()),
+                    ("200 OK", confirmed),
+                    ("200 OK", second),
+                ]);
+                let client = reqwest::blocking::Client::new();
+                let mut failed_output = PaymentResultWriter::new(prefix);
+                let error = runtime
+                    .wallet_faucet_with(
+                        &alpha,
+                        &url,
+                        &client,
+                        &mut failed_output,
+                        Instant::now() + Duration::from_secs(5),
+                        &[1, 2],
+                        100,
+                        "ironwood",
+                        json,
+                    )
+                    .unwrap_err();
+                assert_payment_output_error(error);
+                assert_eq!(!failed_output.written.is_empty(), prefix != 0);
+                let originals = [
+                    sent_key(&requests.recv().unwrap()),
+                    sent_key(&requests.recv().unwrap()),
+                ];
+                let saved = || {
+                    IntentJournal::open(&runtime.instance_dir(&alpha), "faucet")
+                        .unwrap()
+                        .read()
+                        .unwrap()
+                };
+                let entries = saved();
+                assert_eq!(entries.len(), 2);
+                for (index, key) in originals.iter().enumerate() {
+                    assert_eq!(
+                        entries.get(&format!("wallet:ironwood:100:1,2:{}", index + 1)),
+                        Some(key)
+                    );
+                }
+                for retry in [true, false] {
+                    let mut out = Vec::new();
+                    let result = runtime.wallet_faucet_with(
+                        &alpha,
+                        &url,
+                        &client,
+                        &mut out,
+                        Instant::now() + Duration::from_secs(5),
+                        &[1, 2],
+                        100,
+                        "ironwood",
+                        json,
+                    );
+                    assert_eq!(result.is_err(), second_status == "failed");
+                    assert!(!out.is_empty());
+                    for key in &originals {
+                        assert_eq!(sent_key(&requests.recv().unwrap()) == *key, retry);
+                    }
+                    assert!(saved().is_empty());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn wallet_faucet_keeps_unfinished_batch_keys_after_an_output_error() {
+    let (_dir, runtime, alpha) = payment_runtime();
+    let (url, requests) = serve(vec![
+        ("200 OK", activity_json("confirmed", "first-tx", None)),
+        ("200 OK", activity_json("broadcast", "second-tx", None)),
+    ]);
+    let error = runtime
+        .wallet_faucet_with(
+            &alpha,
+            &url,
+            &reqwest::blocking::Client::new(),
+            FailingWriter,
+            Instant::now() + Duration::from_millis(500),
+            &[1, 2],
+            100,
+            "ironwood",
+            true,
+        )
+        .unwrap_err();
+    assert!(error.downcast_ref::<std::io::Error>().is_some());
+    let saved = IntentJournal::open(&runtime.instance_dir(&alpha), "faucet")
+        .unwrap()
+        .read()
+        .unwrap();
+    assert_eq!(saved.len(), 2);
+    for account in 1..=2 {
+        assert_eq!(
+            saved[&format!("wallet:ironwood:100:1,2:{account}")],
+            sent_key(&requests.recv().unwrap())
+        );
+    }
+}
+
+#[test]
+fn terminal_payment_failures_still_release_keys_in_text_mode() {
+    let (_dir, runtime, alpha) = payment_runtime();
+    let intent = send_intent(None);
+    let (url, _requests) = serve(vec![(
+        "200 OK",
+        activity_json("failed", "failed-tx", Some("stored failure")),
+    )]);
+    let error = runtime
+        .submit_send(
+            &alpha,
+            &url,
+            &reqwest::blocking::Client::new(),
+            FailingWriter,
+            Instant::now() + Duration::from_secs(5),
+            1,
+            intent.clone(),
+            None,
+            false,
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("stored failure"));
+    assert_eq!(saved_send_key(&runtime, &alpha, &intent), None);
+
+    let (url, _requests) = serve(vec![("200 OK", address_result_json("failed"))]);
+    let error = runtime
+        .faucet_with(
+            &alpha,
+            &url,
+            &reqwest::blocking::Client::new(),
+            FailingWriter,
+            Instant::now() + Duration::from_secs(5),
+            "utest",
+            100,
+            false,
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("stored failure"));
+    assert!(
+        IntentJournal::open(&runtime.instance_dir(&alpha), "faucet")
+            .unwrap()
+            .read()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn max_send_retains_its_resolved_amount_after_a_result_write_error() {
+    let (_dir, runtime, alpha) = payment_runtime();
+    let confirmed = r#"{"id":"max-send","kind":"send","from_account":1,"to_account":2,"source_pool":"ironwood","destination_pool":"ironwood","amount_zatoshi":490,"txid":"max-txid","block_hash":"block","status":"confirmed"}"#;
+    let (url, requests) = serve(vec![
+        (
+            "200 OK",
+            r#"{"available_zatoshi":500,"fee_zatoshi":10,"max_zatoshi":490}"#,
+        ),
+        ("200 OK", confirmed),
+        ("200 OK", confirmed),
+    ]);
+    let client = reqwest::blocking::Client::new();
+    let error = runtime
+        .wallet_send_with(
+            &alpha,
+            &url,
+            &client,
+            PaymentResultWriter::new(0),
+            Instant::now() + Duration::from_secs(5),
+            1,
+            2,
+            "ironwood",
+            "ironwood",
+            TransferAmount::Max,
+            None,
+            true,
+        )
+        .unwrap_err();
+    assert_payment_output_error(error);
+    assert!(
+        requests
+            .recv()
+            .unwrap()
+            .0
+            .starts_with("POST /api/v1/send/quote ")
+    );
+    let original_key = sent_key(&requests.recv().unwrap());
+    let saved = IntentJournal::open(&runtime.instance_dir(&alpha), "send")
+        .unwrap()
+        .read()
+        .unwrap();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved.values().next(), Some(&original_key));
+    let fingerprint: serde_json::Value =
+        serde_json::from_str(saved.keys().next().unwrap()).unwrap();
+    assert_eq!(fingerprint["amount_zatoshi"], 490);
+    let mut out = Vec::new();
+    runtime
+        .wallet_send_with(
+            &alpha,
+            &url,
+            &client,
+            &mut out,
+            Instant::now() + Duration::from_secs(5),
+            1,
+            2,
+            "ironwood",
+            "ironwood",
+            TransferAmount::Max,
+            None,
+            true,
+        )
+        .unwrap();
+    let retry = requests.recv().unwrap();
+    assert!(retry.0.starts_with("POST /api/v1/send "));
+    assert_eq!(sent_key(&retry), original_key);
+    let body: serde_json::Value = serde_json::from_str(&retry.1).unwrap();
+    assert_eq!(body["amount_zatoshi"], 490);
+    assert_eq!(json_stdout(&out)["txid"], "max-txid");
+    assert!(
+        requests.try_recv().is_err(),
+        "a retry must not request another quote"
+    );
+    assert!(
+        IntentJournal::open(&runtime.instance_dir(&alpha), "send")
+            .unwrap()
+            .read()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn address_send_submits_the_address_and_its_pool() {
+    let (_dir, runtime, alpha) = payment_runtime();
+    let confirmed = r#"{"id":"address-send","kind":"send","from_account":2,"to_account":null,"to_address":"tmXzrDnkD3c38xn8CRzSqg8azgK24iuvzFZ","source_pool":"ironwood","destination_pool":"transparent","amount_zatoshi":10000000,"txid":"address-txid","block_hash":"block","status":"confirmed","last_error":null}"#;
+    let (url, requests) = serve(vec![("200 OK", confirmed)]);
+    let mut out = Vec::new();
+
+    runtime
+        .wallet_send_address_with(
+            &alpha,
+            &url,
+            &reqwest::blocking::Client::new(),
+            &mut out,
+            Instant::now() + Duration::from_secs(5),
+            2,
+            "tmXzrDnkD3c38xn8CRzSqg8azgK24iuvzFZ",
+            "ironwood",
+            "transparent",
+            TransferAmount::Exact(10_000_000),
+            None,
+            true,
+        )
+        .unwrap();
+
+    let requests: Vec<_> = requests.try_iter().collect();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].0.starts_with("POST /api/v1/send "));
+    let body: serde_json::Value = serde_json::from_str(&requests[0].1).unwrap();
+    assert_eq!(body["to_address"], "tmXzrDnkD3c38xn8CRzSqg8azgK24iuvzFZ");
+    assert_eq!(body["source_pool"], "ironwood");
+    assert_eq!(body["destination_pool"], "transparent");
+    assert_eq!(body["amount_zatoshi"], 10_000_000);
+    assert!(body.get("to_account").is_none());
+    assert_eq!(
+        json_stdout(&out)["to_address"],
+        "tmXzrDnkD3c38xn8CRzSqg8azgK24iuvzFZ"
+    );
+}
+
+const BATCH_URI: &str = "zcash:?address=uregtest1a&amount=0.1&address.1=tmB&amount.1=0.2";
+/// The same two payments, written in the other order.
+const SWAPPED_BATCH_URI: &str = "zcash:?address=tmB&amount=0.2&address.1=uregtest1a&amount.1=0.1";
+/// The same two payments, renumbered from index 1.
+const RENUMBERED_BATCH_URI: &str =
+    "zcash:?address.1=uregtest1a&amount.1=0.1&address.2=tmB&amount.2=0.2";
+/// The same recipients and amounts, with the amounts paid to the other address.
+const CHANGED_BATCH_URI: &str = "zcash:?address=tmB&amount=0.1&address.1=uregtest1a&amount.1=0.2";
+const CONFIRMED_BATCH: &str = r#"{"id":"batch-send","kind":"send","from_account":1,"to_account":null,"to_address":null,"source_pool":"ironwood","destination_pool":null,"amount_zatoshi":30000000,"txid":"batch-txid","block_hash":"block","status":"confirmed","last_error":null,"outputs":[{"to_account":2,"to_address":null,"destination_pool":"ironwood","amount_zatoshi":10000000,"memo":"payroll"},{"to_account":null,"to_address":"tmB","destination_pool":"transparent","amount_zatoshi":20000000,"memo":null}]}"#;
+
+/// A batch that stays pending, so the CLI keeps its key for the next attempt.
+fn pending_batch() -> Vec<(&'static str, String)> {
+    vec![
+        ("200 OK", activity_json("preparing", "", None)),
+        (
+            "200 OK",
+            format!("[{}]", activity_json("broadcast", "t", None)),
+        ),
+    ]
+}
+
+/// Submits a batch that stays pending, then returns the idempotency key it used. The short
+/// deadline keeps the poll loop brief; the payment is still unresolved when it returns.
+fn send_batch(runtime: &Runtime, alpha: &InstanceName, uri: &str) -> String {
+    let (url, requests) = serve(pending_batch());
+    let mut out = Vec::new();
+    let result = runtime.submit_send_uri(
+        alpha,
+        &url,
+        &reqwest::blocking::Client::new(),
+        &mut out,
+        Instant::now() + Duration::from_millis(1200),
+        1,
+        "ironwood",
+        uri,
+        serde_json::json!({
+            "from_account": 1,
+            "source_pool": "ironwood",
+            "uri": uri,
+        }),
+        true,
+    );
+    assert_eq!(
+        result.unwrap_err().to_string(),
+        "payment is pending; run the same command to check it again"
+    );
+    let request = requests.recv().unwrap();
+    assert!(request.0.starts_with("POST /api/v1/send "), "{}", request.0);
+    sent_key(&request)
+}
+
+#[test]
+fn reordered_and_renumbered_batch_uris_resume_the_same_payment() {
+    let (_dir, runtime, alpha) = payment_runtime();
+    let key = send_batch(&runtime, &alpha, BATCH_URI);
+    for equivalent in [
+        SWAPPED_BATCH_URI,
+        RENUMBERED_BATCH_URI,
+        // Equivalent ZIP-321 decimal spellings for the same zatoshi amounts.
+        "zcash:?address=uregtest1a&amount=0.10&address.1=tmB&amount.1=0.20000000",
+        "zcash:?address=uregtest1a&amount=.1&address.1=tmB&amount.1=.2",
+        // Explicit empty memo (0xf6) resolves to None on the server, same as omitting memo.
+        "zcash:?address=uregtest1a&amount=0.1&memo=9g&address.1=tmB&amount.1=0.2",
+        "zcash:?address=uregtest1a&amount=0.1&memo=9gAA&address.1=tmB&amount.1=0.2",
+    ] {
+        assert_eq!(
+            send_batch(&runtime, &alpha, equivalent),
+            key,
+            "{equivalent} did not resume the payment"
+        );
+    }
+    let journal = IntentJournal::open(&runtime.instance_dir(&alpha), "send").unwrap();
+    assert_eq!(journal.read().unwrap().len(), 1, "one intent, not seven");
+}
+
+#[test]
+fn equivalent_batch_memo_encodings_resume_the_same_payment() {
+    let (_dir, runtime, alpha) = payment_runtime();
+    // "a" (0x61) encoded without vs with trailing zero padding both decode to "a".
+    let key = send_batch(
+        &runtime,
+        &alpha,
+        "zcash:?address=uregtest1a&amount=0.1&memo=YQ&address.1=tmB&amount.1=0.2",
+    );
+    assert_eq!(
+        send_batch(
+            &runtime,
+            &alpha,
+            "zcash:?address=uregtest1a&amount=0.1&memo=YQA&address.1=tmB&amount.1=0.2",
+        ),
+        key
+    );
+    // "@" (0x40 -> "QA") must not collide with "a" or an omitted memo.
+    assert_ne!(
+        send_batch(
+            &runtime,
+            &alpha,
+            "zcash:?address=uregtest1a&amount=0.1&memo=QA&address.1=tmB&amount.1=0.2",
+        ),
+        key
+    );
+}
+
+#[test]
+fn a_changed_batch_payment_gets_a_new_key() {
+    let (_dir, runtime, alpha) = payment_runtime();
+    let first = send_batch(&runtime, &alpha, BATCH_URI);
+    for changed in [
+        // The same recipients and amounts, paid to the other address.
+        CHANGED_BATCH_URI,
+        // The same payments, with a memo added to the first.
+        "zcash:?address=uregtest1a&amount=0.1&memo=YQ&address.1=tmB&amount.1=0.2",
+    ] {
+        assert_ne!(
+            send_batch(&runtime, &alpha, changed),
+            first,
+            "{changed} reused the key"
+        );
+    }
+}
+
+#[test]
+fn a_batch_journaled_by_an_older_launcher_still_resumes() {
+    let (_dir, runtime, alpha) = payment_runtime();
+    // Older launchers keyed a batch by its raw request body, so rerunning the same text must
+    // still find that key instead of starting a second payment.
+    let body = serde_json::json!({
+        "from_account": 1,
+        "source_pool": "ironwood",
+        "uri": BATCH_URI,
+    });
+    let saved = IntentJournal::open(&runtime.instance_dir(&alpha), "send")
+        .unwrap()
+        .key_for(&serde_json::to_string(&body).unwrap())
+        .unwrap();
+    assert_eq!(send_batch(&runtime, &alpha, BATCH_URI), saved);
+    let journal = IntentJournal::open(&runtime.instance_dir(&alpha), "send").unwrap();
+    assert_eq!(
+        journal.read().unwrap().len(),
+        1,
+        "a second intent was saved"
+    );
+}
+
+#[test]
+fn a_multi_recipient_uri_is_journaled_by_its_payments() {
+    let (_dir, runtime, alpha) = payment_runtime();
+    // A rejected post returns at once and keeps the key, so the saved intent is observable.
+    let refused = r#"{"error":{"message":"conflict","status":409}}"#;
+    let (url, requests) = serve(vec![("409 Conflict", refused)]);
+    let result = runtime.wallet_send_uri_with(
+        &alpha,
+        &url,
+        &reqwest::blocking::Client::new(),
+        1,
+        "ironwood",
+        BATCH_URI,
+        None,
+        true,
+    );
+    assert!(result.is_err());
+    let key = sent_key(&requests.recv().unwrap());
+    let journal = IntentJournal::open(&runtime.instance_dir(&alpha), "send").unwrap();
+    let entries = journal.read().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries.values().next(), Some(&key));
+    let intent: serde_json::Value = serde_json::from_str(entries.keys().next().unwrap()).unwrap();
+    assert_eq!(intent["from_account"], 1);
+    assert_eq!(intent["source_pool"], "ironwood");
+    assert_eq!(
+        intent["payments"],
+        serde_json::json!([
+            "address=tmB&amount=20000000",
+            "address=uregtest1a&amount=10000000"
+        ])
+    );
+}
+
+#[test]
+fn multi_recipient_uris_are_sent_whole() {
+    let (_dir, runtime, alpha) = payment_runtime();
+    let (url, requests) = serve(vec![("200 OK", CONFIRMED_BATCH)]);
+
+    runtime
+        .wallet_send_uri_with(
+            &alpha,
+            &url,
+            &reqwest::blocking::Client::new(),
+            1,
+            "ironwood",
+            BATCH_URI,
+            None,
+            true,
+        )
+        .unwrap();
+
+    let requests: Vec<_> = requests.try_iter().collect();
+    assert_eq!(requests.len(), 1);
+    assert!(
+        requests[0].0.starts_with("POST /api/v1/send "),
+        "{}",
+        requests[0].0
+    );
+    let body: serde_json::Value = serde_json::from_str(&requests[0].1).unwrap();
+    assert_eq!(body["from_account"], 1);
+    assert_eq!(body["source_pool"], "ironwood");
+    assert_eq!(body["uri"], BATCH_URI);
+    assert!(body["idempotency_key"].is_string());
+    for field in [
+        "to_account",
+        "to_address",
+        "destination_pool",
+        "amount_zatoshi",
+        "memo",
+    ] {
+        assert!(body.get(field).is_none(), "{field}: {body}");
+    }
+}
+
+#[test]
+fn an_indexed_single_payment_uri_takes_the_single_payment_path() {
+    const URI: &str = "zcash:?address.1=uregtest1external";
+    const PARSED: &str = r#"{"address":"uregtest1external","destination_pool":"ironwood","amount_zatoshi":null,"memo":null}"#;
+    const CONFIRMED: &str = r#"{"id":"indexed-send","kind":"send","from_account":1,"to_account":null,"to_address":"uregtest1external","source_pool":"ironwood","destination_pool":"ironwood","amount_zatoshi":123,"txid":"indexed-txid","block_hash":"block","status":"confirmed","last_error":null}"#;
+    let (_dir, runtime, alpha) = payment_runtime();
+    let (url, requests) = serve(vec![("200 OK", PARSED), ("200 OK", CONFIRMED)]);
+
+    runtime
+        .wallet_send_uri_with(
+            &alpha,
+            &url,
+            &reqwest::blocking::Client::new(),
+            1,
+            "ironwood",
+            URI,
+            Some(TransferAmount::Exact(123)),
+            true,
+        )
+        .unwrap();
+
+    let requests: Vec<_> = requests.try_iter().collect();
+    assert_eq!(requests.len(), 2);
+    assert!(
+        requests[0].0.starts_with("POST /api/v1/zip321/parse "),
+        "{}",
+        requests[0].0
+    );
+    let body: serde_json::Value = serde_json::from_str(&requests[1].1).unwrap();
+    assert_eq!(body["to_address"], "uregtest1external");
+    assert_eq!(body["amount_zatoshi"], 123);
+    assert!(body.get("uri").is_none(), "{body}");
+}
+
+#[test]
+fn multi_recipient_uris_reject_amount_and_max_before_any_request() {
+    let (_dir, runtime, alpha) = payment_runtime();
+    for amount in [TransferAmount::Exact(1), TransferAmount::Max] {
+        let (url, requests) = serve(Vec::<(&str, &str)>::new());
+        let error = runtime
+            .wallet_send_uri_with(
+                &alpha,
+                &url,
+                &reqwest::blocking::Client::new(),
+                1,
+                "ironwood",
+                BATCH_URI,
+                Some(amount),
+                false,
+            )
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "--amount and --max apply only to a single-payment URI; each payment in this URI sets its own amount"
+        );
+        assert_eq!(requests.try_iter().count(), 0);
+    }
+}
+
+#[test]
+fn batch_send_output_lists_every_recipient() {
+    let (_dir, runtime, alpha) = payment_runtime();
+    let (url, _requests) = serve(vec![("200 OK", CONFIRMED_BATCH)]);
+    let mut out = Vec::new();
+
+    runtime
+        .submit_send(
+            &alpha,
+            &url,
+            &reqwest::blocking::Client::new(),
+            &mut out,
+            Instant::now() + Duration::from_secs(5),
+            1,
+            serde_json::json!({"from_account": 1, "source_pool": "ironwood", "uri": BATCH_URI}),
+            None,
+            false,
+        )
+        .unwrap();
+
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        "Sent 0.3 ZEC from account 1 (ironwood pool) to 2 recipients on alpha.\n\
+         \x20 0.1 ZEC to account 2 (ironwood pool). Memo: payroll\n\
+         \x20 0.2 ZEC to tmB (transparent pool)\n\
+         Transaction: batch-txid\n\
+         Confirmed in: block\n"
+    );
+}
+
+#[test]
+fn distinct_address_indexes_mark_a_multi_payment_uri() {
+    for (uri, multi) in [
+        ("zcash:uregtest1a?amount=1", false),
+        ("zcash:?address=uregtest1a&amount=1", false),
+        ("zcash:?address=a&amount=1&address.1=b&amount.1=2", true),
+        ("zcash:?amount.2=2&address.2=b&address=a", true),
+        ("zcash:a?address.1=b", true),
+        ("zcash:?address.1=a&address.2=b", true),
+        ("zcash:?address.1=a", false),
+        ("zcash:?address.1=a&amount.1=1&memo.1=bWVtbw", false),
+        ("zcash:?address=a&memo.1=bWVtbw", false),
+        ("zcash:address.1", false),
+    ] {
+        assert_eq!(is_multi_payment_uri(uri), multi, "{uri}");
+    }
+}
+
+#[test]
+fn wallet_transaction_forwards_only_an_explicit_account() {
+    let txid = "ab".repeat(32);
+    for (account, expected_request) in [
+        (
+            None,
+            format!("GET /api/v1/transactions/{txid}/wallet HTTP/1.1"),
+        ),
+        (
+            Some(2),
+            format!("GET /api/v1/transactions/{txid}/wallet?account=2 HTTP/1.1"),
+        ),
+    ] {
+        let (url, requests) = serve(vec![("200 OK", r#"{"txid":"t"}"#)]);
+        let view = wallet_transaction(
+            &url,
+            &reqwest::blocking::Client::new(),
+            &name("alpha"),
+            &txid,
+            account,
+        )
+        .unwrap();
+
+        assert_eq!(view, serde_json::json!({"txid": "t"}));
+        assert_eq!(requests.recv().unwrap().0, expected_request);
+    }
+}
+
+#[test]
+fn wallet_transaction_output_shows_memos_change_and_spends() {
+    let view = serde_json::json!({
+        "txid": "send",
+        "status": "confirmed",
+        "mined_height": 107,
+        "confirmations": 1,
+        "fee_zatoshi": 10_000,
+        "details": "complete",
+        "outputs": [
+            {"pool": "ironwood", "index": 0, "value_zatoshi": 10_000_000, "from": 1, "to": 2,
+             "to_address": "uregtest1two", "change": false, "memo": {"text": "order 42"}},
+            {"pool": "ironwood", "index": 1, "value_zatoshi": 89_990_000, "from": 1, "to": 1,
+             "to_address": null, "change": true, "memo": null},
+            {"pool": "ironwood", "index": 2, "value_zatoshi": 1, "from": "faucet", "to": 3,
+             "to_address": "uregtest1three", "change": false, "memo": {"hex": "ff01"}},
+            {"pool": "ironwood", "index": 3, "value_zatoshi": 2, "from": 1, "to": null,
+             "to_address": "uregtest1external", "change": false, "memo": {"text": ""}}
+        ],
+        "spends": [{"account": 1, "pool": "ironwood", "value_zatoshi": 100_000_000}]
+    });
+
+    let output = wallet_transaction_lines(&view, None).unwrap();
+    for expected in [
+        "Transaction: send",
+        "Status: confirmed at height 107 (1 confirmation)",
+        "Fee: 0.0001 ZEC",
+        "Details: complete",
+        "ironwood #0  account 1 -> account 2  0.1 ZEC\n    To: uregtest1two\n    Memo: order 42",
+        "ironwood #1  account 1 -> account 1  0.8999 ZEC  (change)",
+        "ironwood #2  faucet -> account 3  0.00000001 ZEC",
+        "ironwood #3  account 1 -> external address  0.00000002 ZEC\n    To: uregtest1external\n    Memo: (empty text)",
+        "Memo (not text): 0xff01",
+        "Spent:\n  account 1  ironwood  1 ZEC",
+    ] {
+        assert!(
+            output.contains(expected),
+            "missing `{expected}` from {output}"
+        );
+    }
+}
+
+#[test]
+fn wallet_transaction_output_explains_uninvolved_accounts_and_pending_details() {
+    let view = serde_json::json!({
+        "txid": "elsewhere",
+        "status": "pending",
+        "mined_height": null,
+        "confirmations": 0,
+        "fee_zatoshi": null,
+        "details": "complete",
+        "outputs": [],
+        "spends": []
+    });
+
+    let output = wallet_transaction_lines(&view, None).unwrap();
+    assert!(output.contains("Status: pending"), "{output}");
+    assert!(!output.contains("Details"), "{output}");
+    assert!(
+        output.ends_with("No local account is involved in this transaction."),
+        "{output}"
+    );
+    let filtered = wallet_transaction_lines(&view, Some(3)).unwrap();
+    assert!(
+        filtered.ends_with("Account 3 is not involved in this transaction."),
+        "{filtered}"
+    );
+
+    let mut pending = view.clone();
+    pending["details"] = serde_json::json!("pending");
+    pending["outputs"] = serde_json::json!([{"pool": "ironwood", "index": 0,
+        "value_zatoshi": 1, "from": null, "to": 2, "to_address": null,
+        "change": false, "memo": null}]);
+    let output = wallet_transaction_lines(&pending, None).unwrap();
+    assert!(
+        output.contains("Fee: not recorded by the wallet"),
+        "{output}"
+    );
+    assert!(output.contains("Details: pending."), "{output}");
+    assert!(output.contains("external -> account 2"), "{output}");
 }

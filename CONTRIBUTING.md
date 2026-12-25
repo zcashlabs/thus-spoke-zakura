@@ -14,7 +14,11 @@ For questions about setup or contributing, join the [Zypherpunks Discord](https:
 
 ## Development setup
 
-You need Rust 1.98, Node 24, and Docker.
+You need Rust 1.98 and Node 24. Installed launchers start native processes by
+default, but a source checkout has no native bundle, so the instructions below
+use Docker. For native processes, follow
+[native development](book/development.md#native-runtime-no-docker) and the
+[bundle build instructions](RELEASING.md#native-runtime-contract).
 
 Install the web dependencies and build development runtime images:
 
@@ -28,7 +32,7 @@ cargo run -p thus-spoke-zakura -- build --dev
 Run the launcher from the checkout:
 
 ```console
-cargo run -p thus-spoke-zakura
+cargo run -p thus-spoke-zakura -- start --docker
 ```
 
 After changing the server or web app, rerun `build --dev` before starting again.
@@ -53,6 +57,10 @@ Unit tests under `unit/` mirror production owners and remain their child modules
 through gated `#[path]` declarations. Fixtures live under `support/`, and server
 activity scenarios under `scenarios/activity_recovery/`. The existing integration
 roots and Cargo commands above still apply.
+
+For the standalone JavaScript testing package, run `npm ci --prefix packages/thsjs`
+and `npm test --prefix packages/thsjs`. See its README for the optional live
+ZcashJS integration test. These checks do not require Docker or a wallet SDK.
 
 ## Pull requests
 

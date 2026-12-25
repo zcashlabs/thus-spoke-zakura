@@ -32,6 +32,13 @@ it does **not** give you different keys.
 Use `ths wallet balances` or `GET /api/v1/accounts` to read the five addresses
 for the instance you are using.
 
+In the dashboard, select a Wallet account's name to inspect and copy its full
+unified and transparent addresses. Its stable page is `/wallet/accounts/1`
+through `/wallet/accounts/5`. The page also offers the unified full viewing key
+when the server includes it; it never shows spending keys. Searching a known
+local unified address in Explorer reaches this same account page. That is a
+wallet identity lookup, not a public history lookup for a shielded address.
+
 Say that plainly: these keys are public knowledge. Anyone who has read this
 project can derive every address and every spending key your instance uses.
 That is fine, because it is what makes the environment disposable and
@@ -44,7 +51,8 @@ addresses and amounts are public chain data. Ironwood value lives in shielded
 **notes**. The wallet learns which notes belong to it by scanning compact
 blocks; the public explorer cannot identify their recipient or read a memo.
 
-This Regtest chain activates NU7 at height 1. The API offers transparent and
+This Regtest chain activates NU6.3 at height 1, and NU7 at height 1 unless the
+instance was started with [`--nu7-height`](cli.md#ths-ths-start). The API offers transparent and
 Ironwood pools; it rejects `orchard` because Orchard no longer accepts deposits
 under NU6.3. Ironwood is this chain's shielded pool;
 
@@ -59,6 +67,8 @@ under NU6.3. Ironwood is this chain's shielded pool;
    A send between users spends the selected **source** account and pool and
    pays to the selected **destination** account and pool. The accounts may
    match when the pools differ; same-account/same-pool sends are rejected.
+   An Ironwood send uses only Ironwood inputs; Sapling or legacy Orchard
+   funds cannot cover a shortfall in the selected source pool.
 
 ## ZEC, zatoshi, and spendability
 
@@ -95,9 +105,23 @@ $ curl -fsS "$DASHBOARD_URL/api/v1/send/quote" -H 'content-type: application/jso
     --data '{"from_account":1,"source_pool":"ironwood","destination_pool":"ironwood"}'
 ```
 
-- `available_zatoshi` reports the proposal's available funds,
+- `available_zatoshi` reports the funds available for one send before fees,
 - `fee_zatoshi` reports its fee,
-- and `max_zatoshi` reports the quoted maximum send amount.
+- `max_zatoshi` reports the quoted maximum send amount,
+- and `pending_zatoshi` reports Ironwood received in the latest block. That
+  value is not in `max_zatoshi` until the chain reaches `anchor_height`, which
+  is `null` when nothing is waiting; see
+  [spending newly confirmed Ironwood](architecture/operations.md#spending-newly-confirmed-ironwood).
+
+A transparent send can use at most 1,333 eligible inputs. If an account holds
+more, the quote's `available_zatoshi` can be lower than its full transparent
+balance in `GET /api/v1/accounts`. **Max** uses the amount that fits in one
+send after fees; the account balance is unchanged.
+
+From a terminal, `ths wallet quote --from 1 --source-pool ironwood
+--destination-pool ironwood` asks for the same quote and prints it in ZEC, or
+in zatoshi with `--json`; see the
+[CLI reference](cli.md#ths-wallet-quote---from-n---source-pool-pool---destination-pool-pool).
 
 These values depend on the selected inputs and current wallet state; a quote
 does not reserve funds or guarantee a later send succeeds. Compare an intended

@@ -1,15 +1,18 @@
 # Appendix A: `ths` CLI reference
 
-`ths` is the Thus Spoke Zakura launcher. It manages the Docker-based Regtest
-environment and, once an environment is running, talks to its dashboard API on
-your behalf. This page documents every command in detail, with examples.
+`ths` is the Thus Spoke Zakura launcher. It manages a Regtest environment of
+native processes, or of Docker containers with `--docker`. Once an environment
+is running, it talks to its dashboard API or Zakura JSON-RPC on your behalf.
+This page documents every command in detail, with examples.
 
 Read [Chapter 1](getting-started.md) for an instance's lifecycle, [Chapter
 3](accounts-and-balances.md) for accounts and pools, and [Chapter
 6](architecture/operations.md) before retrying a payment or mine request.
 The examples below demonstrate individual commands; they are not one script
-to run in order. For a worked dashboard flow, see [Chapter
-4](using-the-dashboard.md).
+to run in order. If a send or faucet command cannot write its result, fix the
+output destination and repeat the same arguments against the same instance.
+Its saved payment identity remains available for that retry. For a worked
+dashboard flow, see [Chapter 4](using-the-dashboard.md).
 
 ## Conventions used below
 
@@ -22,7 +25,8 @@ to run in order. For a worked dashboard flow, see [Chapter
     where the command supports it.
 - Use `-h` / `--help` or `ths help <command>` for help; `-V` /
   `--version` prints the launcher version. `--json` does not convert logs,
-  browser opening, builds, or cleanup messages into JSON and is rejected for `run`.
+  browser opening, builds, cleanup messages, or `rpc` results into JSON and is
+  rejected for `run`. Use `rpc --raw` for the full JSON-RPC response.
 - Accounts are referred to by **index**, `1` through `5`. Every environment
   starts with five disposable development accounts; there is no need to copy
   full Regtest addresses to use the commands on this page. (A hidden sixth
@@ -30,8 +34,9 @@ to run in order. For a worked dashboard flow, see [Chapter
   CLI.)
 - Amounts are ZEC decimal strings with up to 8 decimal places, e.g. `1`,
   `0.5`, `2.25000001`. These are disposable Regtest coins with no value.
-- Commands that call the app (`mine`, `reorg`, `rollback`, `faucet`, and `wallet` subcommands) require
-  a running environment. Start one first with `ths` (or `ths --name <NAME>`).
+- Commands that call the app (`tx`, `block`, `mine`, `reorg`, `rollback`, `faucet`, and `wallet`
+  subcommands) or the node (`rpc`) require a running environment. Start one
+  first with `ths` (or `ths --name <NAME>`).
   `stop` and `reset --force` can remove resources left by an interrupted run.
 
 ---
@@ -41,14 +46,18 @@ to run in order. For a worked dashboard flow, see [Chapter
 ### `ths` / `ths start`
 
 Starts a fresh environment in the foreground and opens the dashboard in your
-browser. Ctrl+C starts bounded, instance-scoped deletion of its chain, wallet,
-keys, containers, and volumes. Incomplete or uncertain cleanup exits with an
-error and retains `lifecycle-recovery.json`; see [Chapter 1](getting-started.md).
+browser. It runs the installed native runtime; `--docker` runs the same
+services as Docker containers instead. Ctrl+C starts bounded, instance-scoped
+deletion of its chain, wallet, keys, and, with Docker, its containers and
+volumes. Incomplete or uncertain cleanup exits with an error and retains its
+recovery state; see [Chapter 1](getting-started.md).
 
 ```console
 ths
 ths start --no-open      # don't open a browser tab
 ths --name alice start --port-offset 10  # start a second, independent environment
+ths start --free-ports   # take unused loopback ports instead of the defaults
+ths start --docker       # run in Docker containers
 ```
 
 The default loopback ports are dashboard `32805`, Zakura RPC `18232`, P2P
@@ -56,6 +65,84 @@ The default loopback ports are dashboard `32805`, Zakura RPC `18232`, P2P
 each host port (default: `0`), and must be a multiple of 10. It is not multiplied
 by 10; the result must fit a valid nonzero host port. Startup fails and names an occupied port
 instead of selecting a random port.
+
+`--free-ports` takes unused loopback ports instead, for both the native runtime
+and Docker, and records them so later commands find the instance by name as
+usual. Use `ths endpoints --json` to read them. It cannot be combined with
+`--port-offset`. `ths run` always uses free ports.
+
+`--runtime-dir <DIR>` selects a compatible local native bundle; otherwise
+`THS_RUNTIME_DIR` or the installed `.ths-runtime/<version>` bundle is used.
+When a release launcher finds no installed bundle of its own version, it
+installs one with the verified installer before starting. A source build
+reports the missing bundle instead. `--timeout <SECONDS>` is a positive
+integer and defaults to 180. It bounds native initialization, readiness, and
+settlement together. Native `--json start` writes exactly one endpoint object
+after settlement, keeps running in the foreground, and writes diagnostics to
+stderr. Both native-only options conflict with `--docker`.
+
+Ctrl+C, SIGTERM, and terminal closure (SIGHUP) stop native services and delete
+the instance after cleanup is verified, including during startup. The same name
+can then be started again. Other startup failures retain logs for inspection;
+failed or uncertain cleanup retains state.
+
+`--docker` checks that Docker is reachable, then a release launcher pulls any
+of its images that are missing, writing Docker's progress to stderr. `ths stop`
+and Ctrl+C cancel a pull. A source build never pulls; see
+[development](development.md).
+
+If opening the browser fails, startup prints a warning and keeps the environment
+running. Open the printed dashboard URL yourself, or use `--no-open` to skip
+opening a browser.
+
+```console
+ths --name scripted --json start --no-open --no-auto-mine
+ths start --runtime-dir /path/to/ths-runtime --timeout 240
+```
+
+`start` also selects the instance's **mining mode**. Exactly one mode is active
+for the whole server lifetime, so the flags below are mutually exclusive:
+
+| Mode | Flag | Behavior |
+| --- | --- | --- |
+| `auto` (default) | none | Each payment, faucet, and treasury operation mines its own confirming block. |
+| `interval` | `--block-time <SECONDS>` | A background task mines an empty block every `<SECONDS>` seconds. The value must be a positive integer. |
+| `mempool` | `--mine-on-mempool` | A background task mines a block when the mempool holds a new, nonempty transaction set. |
+| `manual` | `--no-auto-mine` | Nothing is mined automatically; unresolved work waits for [`ths mine`](#ths-mine-blocks). |
+
+Funding the accounts during startup completes in **every** mode. Afterward, the
+mode decides who mines: in `auto`, a payment mines its own block; in `interval`
+and `mempool`, a background task produces blocks outside any manual job, so
+those blocks never count toward a `ths mine` request; in `manual`, a payment
+stays pending until you run `ths mine`. The selected mode is reported verbatim
+as `mining_mode` in `GET /api/v1/status` (with `block_time` for `interval`), and
+the dashboard's Network page names it. `ths run` always uses `auto`.
+
+```console
+ths start --block-time 2        # mine an empty block every 2 seconds
+ths start --mine-on-mempool     # mine whenever a transaction arrives
+ths start --no-auto-mine        # mine only when you run `ths mine`
+```
+
+`start --nu7-height <HEIGHT>` chooses the block at which **NU7** activates
+(default: `1`). Every earlier upgrade, including NU6.3 and therefore Ironwood,
+still activates at height 1, so startup funds Account 1 in Ironwood as usual.
+With a height above the roughly 105 blocks startup mines, the instance becomes
+ready under NU6.3 rules, and NU7 activates when you mine up to the chosen
+height. Payments built before then use the NU6.3 branch ID; the block at the
+chosen height is the first NU7 block, and rollbacks and reorgs may cross it in
+either direction.
+
+The height is fixed for the life of the instance: it is stored with the
+instance's wallet data, kept when the app restarts, and reported as
+`nu7_activation_height` in `GET /api/v1/status`. To use another height, start a
+new instance. This applies to both backends. `ths run` always activates NU7 at
+height 1.
+
+```console
+ths start --nu7-height 150      # ready under NU6.3; mine to 150 to activate NU7
+ths start --docker --nu7-height 150
+```
 
 ### `ths wait [--timeout <SECONDS>]`
 
@@ -75,26 +162,43 @@ settlement blocker. `--json` emits the settlement object on success:
 ths --name alice wait --timeout 180 --json
 ```
 
-### `ths run [--timeout <SECONDS>] -- <COMMAND> [ARGUMENTS...]`
+### `ths run [--docker] [--timeout <SECONDS>] -- <COMMAND> [ARGUMENTS...]`
 
 Starts a fresh instance, waits for readiness and full settlement, runs a child
 command in your current directory, then attempts bounded instance cleanup.
 The **120-second** default timeout covers startup and settlement; it does not
 limit child execution. No browser opens. Without `--name`, the name is
 `run-<32 UUID hex digits>`; an explicit name must be fresh. Existing metadata
-or resources cause a collision error rather than reuse. `run` uses the default
-ports and has no `--port-offset`; concurrent runs can therefore collide on ports.
+or resources cause a collision error rather than reuse. Each run uses free
+loopback ports, so concurrent runs do not collide. Cleanup removes the run's
+per-instance lock file; failures are reported.
+
+Options for `ths` go before the command. An unrecognized option there is
+rejected rather than run as the program; a program whose name starts with `-`
+must follow `--`. Everything after the program name passes to it unchanged.
+`--native` was removed when native became the default, and is rejected with
+that explanation.
 
 ```console
 ths run --timeout 180 -- sh -c 'curl -fsS "$THS_API_URL/api/v1/accounts"'
 ```
+
+`run` uses the native runtime, or Docker containers with `--docker`, with the
+same runner environment, automatic mining, timeout, and exit-code contract.
+`--runtime-dir <DIR>` selects a native bundle as for `start`. Native `run`
+also stops remaining application descendants on normal exit. Native failures
+retain logs, except requested interruption after verified cleanup. If the
+owner was killed before verifying cleanup, `stop` retains state and refuses to
+signal stale PIDs. `run --docker` pulls missing images first; its timeout
+starts once Docker is reachable and the images are present.
 
 The child inherits standard streams and the calling directory, but `run`
 supports non-interactive commands: it creates a separate process group without
 transferring control of the terminal. Commands that read from the controlling
 terminal are unsupported. No persistent environment is provided. Seeds and
 spending keys are not exported. `--json` is rejected
-because the child owns stdout. The child receives:
+because the child owns stdout; launcher progress, Docker output, and the
+init container's secrets banner go to stderr. The child receives:
 
 | Variable | Value |
 | --- | --- |
@@ -137,9 +241,16 @@ ths pull
 
 ### `ths status [--json]`
 
-Shows whether the named environment's app container is running and prints its
-endpoints; it is not `/health` or a wallet-settlement check. JSON contains
-`name`, `running`, and `endpoints`.
+Shows the named environment's service state and endpoints. Like `ths list`, it
+checks the app and Zakura (`ztreamer`) containers and reports `running`,
+`paused`, `degraded`, `stopped`, `conflict`, or `unknown`; the one-shot `init`
+container does not decide the overall state. An instance started by an
+earlier release also lists its separate `lightwalletd` container, which counts
+towards the state, so a stopped one makes the instance `degraded`. It exits
+nonzero unless the state is `running`. It is not `/health` or a wallet-settlement check; use `ths wait`
+when a script needs the node, index, and wallet settled at one tip. JSON keeps
+the existing `name`, `running`, and `endpoints` fields and adds `state` and
+`containers`.
 
 ```console
 ths status
@@ -171,14 +282,47 @@ ths endpoints --env
 JSON output includes `"network": "regtest"` and `"tls": false`; lightwalletd
 uses plaintext HTTP on loopback.
 
+### `ths rpc [--raw] [--yes] <METHOD> [PARAMS...]`
+
+Calls one method on the named instance's Zakura JSON-RPC endpoint and prints
+the result. The endpoint is the loopback URL stored for that instance. The
+call is sent only when the Zakura container recorded for the instance is still
+that container, is owned by the instance, and still publishes that URL. A
+container that only reuses the name is refused.
+
+```console
+ths rpc getblockcount
+ths rpc getblockhash 0
+ths rpc --raw getblockchaininfo
+ths --name alice rpc getblockcount
+```
+
+`getblockcount` prints the current height. A string result, such as a block
+hash, is printed without quotes. Objects and arrays are pretty-printed JSON.
+`--raw` prints the full JSON-RPC response instead of only `result`. The global
+`--json` flag does not change this output.
+
+Parameters are parsed as JSON when they are numbers, `true`, `false`, `null`,
+objects, or arrays. Any other argument is sent as a string.
+
+An RPC error prints the node's error message and exits nonzero. `stop` shuts
+the node down, so it is refused unless `--yes` is set:
+
+```console
+ths rpc --yes stop
+```
+
 ### `ths logs [app|zakura|lightwalletd] [-f|--follow] [--tail N | --head N]`
 
 Prints or streams logs for a service in the named environment. Defaults to the
-`app` (dashboard/server) service. Without `--tail` or `--head`, it prints
+`app` (dashboard/server) service; `lightwalletd` aliases the embedded `zakura`
+(`ztreamer`) service, except on an instance started by an earlier release,
+where it shows that instance's own `lightwalletd` container or log. Without `--tail` or `--head`, it prints
 all available Docker logs. Counts must be positive. `--head` conflicts with
 `--tail` and `--follow`; `--tail` can be combined with `--follow`. Output remains
-log text even with the global `--json` flag. If the reader closes the pipe, the
-command stops without an error.
+log text even with the global `--json` flag. App and node lines are plain text,
+without terminal color codes. If the reader closes the pipe, the command stops
+without an error.
 
 ```console
 ths logs                       # available logs from the app service
@@ -203,7 +347,9 @@ ths stop
 external deletion and exits; you do not need to interrupt it separately.
 Cleanup errors retain `lifecycle-recovery.json` for this instance. A successful
 message requires verified deletion; neither stop nor reset removes another
-instance's resources.
+instance's resources. If the name has no instance metadata, recovery state, or
+owned Docker resources, both commands report that the environment does not
+exist and exit nonzero.
 
 ### `ths reset --force`
 
@@ -230,15 +376,21 @@ environments are still listed with their state as unknown.
 ths list
 ```
 
-### `ths doctor [--json]`
+### `ths doctor [--docker | --runtime-dir <DIR>] [--json]`
 
-Checks that Docker is reachable and prints the launcher's configuration
-directory. If Docker is unreachable, the command exits nonzero in both output
-modes. With `--json`, stdout still contains one diagnostic JSON object with
-`ok: false` and `docker: null`; the error is written to stderr.
+`doctor` validates the installed native bundle, or the one `--runtime-dir`
+selects, and the local listener-inspection prerequisite without starting
+services or contacting Docker. It does not install a missing bundle. `--json`
+prints `ok`, `backend`, `config_dir`, `bin_dir`, and `web_dir`.
+
+`doctor --docker` checks that Docker is reachable and prints the launcher's
+configuration directory. If Docker is unreachable, the command exits nonzero
+in both output modes. With `--json`, stdout still contains one diagnostic JSON
+object with `ok: false` and `docker: null`; the error is written to stderr.
 
 ```console
 ths doctor
+ths doctor --docker
 ```
 
 ### `ths update [VERSION] [--check]` / `ths uninstall`
@@ -257,8 +409,20 @@ ths uninstall
 the installer downloads a published release, not a build of recorded main.
 An explicit VERSION conflicts with `--check`.
 
-`uninstall` removes only the installed executable. Images and launcher
-configuration remain. Capture the real directory **before** uninstalling.
+`update` uses the verified installer. By default it installs the matching
+immutable native runtime before replacing the launcher; releases up to 0.4.1
+have none, so updating or rolling back to one pulls its Docker images
+instead. `THS_INSTALL_RUNTIME=docker` pulls images instead of installing the
+runtime, and `none` installs only the launcher. Older bundles remain available
+to already-running instances. A missing or invalid native archive aborts the
+update and leaves the current launcher unchanged; it never silently switches
+to Docker. Launchers released before native support update with their own
+older installer, which pulls images only; the new launcher's first `ths start`
+or `ths run` then installs its runtime.
+
+`uninstall` removes only the installed executable. Native runtime bundles,
+images, and launcher configuration remain. Stop running instances before
+manually removing unused bundles under `.ths-runtime/`. Capture the real directory **before** uninstalling.
 The image tags below match this book's source baseline; inspect your selected
 launcher's tags before removing shared images used by other instances.
 
@@ -267,9 +431,8 @@ THS_CONFIG_DIR="$(ths doctor --json | python3 -c 'import json,sys; print(json.lo
 ths list
 ths stop                 # repeat with --name for each instance you intend to delete
 ths uninstall
-docker image rm ghcr.io/zcashlabs/thus-spoke-zakura-app:0.3.0 \
-                ghcr.io/zcashlabs/thus-spoke-zakura-lightwalletd:0.3.0 \
-                zakuracore/zakura:1.6.0
+docker image rm ghcr.io/zcashlabs/thus-spoke-zakura-app:0.5.0 \
+                ghcr.io/zcashlabs/ztreamer:sha-1213606@sha256:ad249e695d765d0253d79fc3141435b2021fe1b50d6423d3a6bd4616e8d63c0e
 ```
 
 Inspect `$THS_CONFIG_DIR` separately before deleting configuration. Retained
@@ -368,10 +531,24 @@ wallet snapshot restore: unexpired local transactions can still reserve inputs.
 The server owns admitted work after client disconnection. An error or lost
 response can follow a partial chain change; inspect the current tip before
 retrying. Neither invalidation nor replacement mining is automatically retried.
-Transient lightwalletd read failures during reorg repair are retried within the
+Transient lightwalletd read failures during reorg repair, and an index tip that
+briefly lags Zakura or still reports a removed block, are retried within the
 wallet synchronization deadline, without repeating the chain mutation.
 
 ---
+
+## Explorer: `ths tx <TXID>` / `ths block [ID]`
+
+Read the same transaction or block data as the dashboard explorer. Block IDs
+can be heights or hashes; omitting the ID shows the chain tip.
+Human output lists every returned field; `--json` prints the complete API object.
+Unknown transactions or blocks exit nonzero with the server's 404 message.
+
+```console
+ths tx "$TXID" --json  # Set TXID to a transaction ID first.
+ths block
+ths block 100 --json
+```
 
 ## Funding an address: `ths faucet <ADDRESS> [--amount <ZEC>]`
 
@@ -407,16 +584,26 @@ and Send dialogs, from a script or terminal:
 | Subcommand | What it does |
 | --- | --- |
 | `ths wallet balances` | Print each account's balances and addresses |
-| `ths wallet activity` | Print recent sends, shields, unshields, and faucet payments |
+| `ths wallet activity` | Print canonical incoming and outgoing wallet history, plus pending or failed payments |
+| `ths wallet tx` | Show one transaction's outputs, change, memos, spent notes, and fee as the local wallet recorded them |
+| `ths wallet quote` | Show the spendable funds, fee, and maximum send for one account and pool route, without sending |
 | `ths wallet faucet` | Fund one or more accounts from the treasury |
-| `ths wallet send` | Send funds between accounts or pools, with an optional memo, or pay a `zcash:` URI |
+| `ths wallet send` | Send funds between accounts or pools or to a Regtest address, with an optional memo, or pay a `zcash:` URI |
 | `ths wallet shield` | Spend transparent funds into the same or another account's Ironwood balance |
 | `ths wallet unshield` | Spend Ironwood funds into the same or another account's transparent balance |
 
 The mutating subcommands attempt to mine a confirming block and
 print the resulting transaction ID. If auto-mining fails, activity may remain
 in `broadcast` state; `send`, `shield`, and `unshield` print a confirming block
-hash when one is available. Pass `--json` for machine-readable output.
+hash when one is available. In `interval`, `mempool`, and `manual` modes the
+command submits the payment, then waits up to 30 seconds for a confirming
+block. In `interval` and `mempool` modes the background task usually produces
+that block within the wait; in `manual` mode no block is produced automatically,
+so the wait expires and the command exits with status 1 and a pending-payment
+message that includes the idempotency key. Running the same command again with
+the same arguments resumes the retained payment identity and waits for another
+30 seconds; `ths mine` in a separate terminal produces the confirming block.
+Pass `--json` for machine-readable output.
 
 ### `ths wallet balances`
 
@@ -433,28 +620,163 @@ ths wallet balances
 ths wallet balances --json
 ```
 
-### `ths wallet activity [--limit <N>]`
+### `ths wallet activity [--limit <N>] [--account <N>] [--kind <KIND>] [--status <STATUS>] [--before <ACTIVITY_ID>] [--watch]`
 
-Prints recent activity recorded by the development wallet, newest first. The
-output distinguishes sends, shields, unshields, and faucet payments, and shows
-their status, route, amount, transaction ID and confirmation block (when
-available), creation time, and any retained payment error. External Regtest
-recipients are shown by their full address. Faucet routes are labeled `faucet`;
-the hidden treasury account is never exposed as a user account.
+Prints recent canonical activity for the five development accounts, newest
+first, together with pending or failed payment-journal entries. The output
+includes external incoming payments. Each transaction appears once; internal
+transfers retain both their source and destination accounts. It distinguishes
+receives, sends, shields, unshields, and faucet payments, and shows their
+status, route, amount,
+transaction ID and confirmation block (when available), creation time, and any
+retained payment error. External Regtest recipients are shown by their full
+address. Faucet routes are labeled `faucet`; the hidden treasury account is
+never exposed as a user account.
 
 Without `--limit`, the server's default of 30 entries is used. An explicit
 limit must be between 1 and 100. An environment with no activity prints a
 short empty-state message.
 
+`--account` keeps only activity involving one of accounts 1–5, as either a
+source or a destination. `--kind` accepts the server values `send`, `faucet`,
+and `transaction`; these are not the derived labels used in human-readable
+output, so a shield, for example, is still a `transaction`. `--status` accepts
+`preparing`, `prepared`, `broadcast`, `pending`, `confirmed`, `unconfirmed`,
+and `failed`. Filters combine and are applied before the limit.
+
+`--before <ACTIVITY_ID>` asks for the page of entries older than that activity
+ID, with the same filters and limit. Use `--json` to read the `id` of the last
+entry on a page and pass that exact value as the next page's `--before`. An ID
+from a different filter set is stale and the server rejects the request;
+propagate that error instead of restarting from the first page. `--before`
+cannot be combined with `--watch`, which always follows the latest matching
+entries.
+
 ```console
 ths wallet activity
 ths wallet activity --limit 20
+ths wallet activity --account 2 --kind send --status confirmed
+ths wallet activity --limit 30 --account 2 --json
+ths wallet activity --limit 30 --account 2 --before wallet:send:abc123 --json
+ths wallet activity --watch --kind transaction --status pending
+ths wallet activity --watch
 ths wallet activity --json
 ths wallet activity --limit 20 --json
 ```
 
 JSON output is the unmodified activity schema returned by
-`GET /api/v1/activity`, including `created_at` and nullable `block_hash`.
+`GET /api/v1/activity`, including transaction direction, pools, decoded text
+memos, mining metadata, `created_at`, and nullable `block_hash`. The
+`from_accounts` and `to_accounts` arrays retain every development account
+affected by a transaction. Their singular counterparts are populated only
+when exactly one account is affected. Outputs to the hidden treasury are not
+included in the displayed amount, recipients, or account lists. Detecting a
+transparent source for an external incoming transaction is best effort and
+uses one short, shared lookup budget, so an unavailable Zakura node does not
+hold up the activity response.
+
+`--watch` keeps the recent-activity view updated. The watch reads
+`GET /api/v1/activity` every two seconds and never submits, retries, or
+resumes payments. Any `--account`, `--kind`, and `--status` filters are sent on
+every poll, so the view follows only matching entries; `--before` is rejected.
+On a terminal it redraws in place under a header with the
+last update time; on a pipe it prints only snapshots that changed. With
+`--json`, each changed snapshot prints as one newline-delimited JSON array
+and status messages go to stderr. `Ctrl+C` stops only the watcher and leaves
+the environment running. When a read fails the watch re-checks the
+environment: a restarting environment keeps polling with the last snapshot
+marked unreachable, a stopped environment is reported while polling
+continues so a restart resumes the view, and a deleted environment exits
+with an error.
+
+Native watches use the recorded launcher owner and instance state for these
+checks; they do not call Docker. Recreating the same name starts a new instance
+and ends the original watch, even if it reuses the old ports.
+
+### `ths wallet tx <TXID> [--account <N>]`
+
+Shows what the local wallet recorded about one transaction for accounts 1–5:
+each output with its pool, index, value, sender, recipient, recipient address,
+change flag, and memo, then the notes the accounts spent and the fee the wallet
+stored. `--account` keeps only the outputs that account sent or received and
+the notes it spent. Outputs the faucet paid show `faucet` as the sender; the
+faucet's own change is never shown.
+
+This reads the local wallet, not public chain data. A transaction no account is
+involved in prints `No local account is involved in this transaction.` The
+`Details` line says whether memos and change flags are final; see
+[Read what the wallet recorded about a
+transaction](connect-an-app.md#read-what-the-wallet-recorded-about-a-transaction).
+A transaction ID the node doesn't know exits nonzero with the server's 404
+message.
+
+```console
+ths wallet tx "$TXID"  # Set TXID to a transaction ID first.
+ths wallet tx "$TXID" --account 2
+ths wallet tx "$TXID" --json
+```
+
+`--json` prints the response of `GET /api/v1/transactions/{txid}/wallet`
+unchanged.
+
+### `ths wallet quote --from <N> --source-pool <POOL> --destination-pool <POOL>`
+
+Shows how much one account could send along one pool route, and the network
+fee for that route, without sending anything. It asks the same dry-run quote
+the dashboard's **Send ZEC** dialog uses for its **Max** button
+(`POST /api/v1/send/quote`); see
+[quoting a send](accounts-and-balances.md#zec-zatoshi-and-spendability).
+
+- `--from <N>` (required): account index, 1–5. The treasury account cannot be
+  quoted.
+- `--source-pool <ironwood|transparent>` (required): pool the send would spend
+  from.
+- `--destination-pool <ironwood|transparent>` (required): pool the send would
+  pay into. Both pools are required because the fee depends on the route.
+
+```console
+ths wallet quote --from 1 --source-pool ironwood --destination-pool ironwood
+ths --name demo --json wallet quote --from 1 --source-pool ironwood --destination-pool transparent
+```
+
+The text output shows ZEC; `--json` keeps the server's integer zatoshi fields
+and adds the route they answer:
+
+```json
+{
+  "from_account": 1,
+  "source_pool": "ironwood",
+  "destination_pool": "transparent",
+  "available_zatoshi": 500000000,
+  "fee_zatoshi": 15000,
+  "max_zatoshi": 499985000,
+  "pending_zatoshi": 0,
+  "anchor_height": null
+}
+```
+
+- `available_zatoshi`: funds the quote's proposal could spend from the source
+  pool. This can be lower than the pool's balance in `ths wallet balances`,
+  for example while change is not yet spendable.
+- `fee_zatoshi`: the fee for spending them along this route.
+- `max_zatoshi`: the largest amount `ths wallet send` could send along this
+  route. `--max` on `send`, `shield`, and `unshield` asks for its own quote
+  when it runs, so it can submit a different amount if the wallet has changed.
+- `pending_zatoshi` and `anchor_height`: Ironwood received in the latest
+  block, which `max_zatoshi` leaves out until the chain reaches
+  `anchor_height`. They are `0` and `null` when nothing is waiting. The text
+  output adds a line naming the amount and the block.
+
+The quote is a **snapshot** for the selected route, not a reservation: a later
+payment, faucet, or mined block can change it, and it does not simulate one
+particular amount. The fee depends on the destination pool rather than which
+account receives, so the quote applies to a send to any development account
+in that pool. Like `balances`, the command first requires
+`wallet_sync.state: ready`.
+
+The command never submits a payment and never saves an idempotency key. An
+empty pool is a valid answer: `max_zatoshi` is `0` and the command exits 0.
+Invalid arguments, a syncing or failed wallet, and server errors exit nonzero.
 
 ### `ths wallet faucet --accounts <LIST> [--amount <ZEC>] [--pool <POOL>]`
 
@@ -492,7 +814,7 @@ rerunning the same command requests a new set of payments. JSON returns
 `{funded:[confirmed operations],pending:[operations with retained keys],
 failed:[diagnostic strings]}`; unknown pending members include `error`.
 
-### `ths wallet send --from <N> --to <N> (--amount <ZEC> | --max) [--source-pool <POOL>] [--destination-pool <POOL>] [--memo <TEXT>]`
+### `ths wallet send --from <N> (--to <N> | --to-address <ADDRESS>) (--amount <ZEC> | --max) [--source-pool <POOL>] [--destination-pool <POOL>] [--memo <TEXT>]`
 
 Sends funds between development accounts or pools. It does the same thing as
 the dashboard's **Send ZEC** dialog and uses the same endpoint
@@ -501,10 +823,21 @@ the dashboard's **Send ZEC** dialog and uses the same endpoint
 - `--from <N>` / `--to <N>` (required): two account indices,
   1–5. They may match when the source and destination pools differ. The treasury
   account cannot be used.
+- `--to-address <ADDRESS>`: pay a Regtest unified or transparent address
+  instead of `--to`, like the dashboard's **Other address** destination. The
+  destination pool follows the address, so `--destination-pool` is not
+  accepted; a unified address must include an Ironwood receiver.
 - `--amount <ZEC>` / `--max` (exactly one required): send an explicit amount,
   or ask `POST /api/v1/send/quote` for the maximum spendable amount after the
   network fee. The CLI submits the server's quoted `max_zatoshi`; it does not
-  calculate the fee itself.
+  calculate the fee itself. If the quote reports Ironwood waiting for its
+  anchor block (`pending_zatoshi`), `--max` mines that block in auto mode and
+  quotes again, so it sends everything; in the other mining modes it exits
+  nonzero and names the block instead of sending less. See
+  [spending newly confirmed Ironwood](architecture/operations.md#spending-newly-confirmed-ironwood).
+  Spendable source funds must cover an explicit
+  amount plus the fee; use the quote's `max_zatoshi` as the ceiling, rather
+  than the displayed balance. See [`ths wallet quote`](#ths-wallet-quote---from-n---source-pool-pool---destination-pool-pool).
 - `--source-pool <ironwood|transparent>`: pool to spend from (default
   `ironwood`).
 - `--destination-pool <ironwood|transparent>`: pool the destination account
@@ -528,6 +861,10 @@ ths wallet send --from 1 --to 1 --amount 0.005 --source-pool transparent
 # Attach a memo for the recipient
 ths wallet send --from 2 --to 3 --amount 1 --memo "rent for October"
 
+# Pay an app's own Regtest address from account 2
+ths wallet send --from 2 --to-address uregtest1… --amount 0.1 --memo "order 42"
+ths wallet send --from 2 --to-address tmXzrDnkD3c38xn8CRzSqg8azgK24iuvzFZ --amount 0.1
+
 # Rejected: transparent outputs cannot carry a memo
 ths wallet send --from 2 --to 3 --amount 1 --destination-pool transparent --memo "hi"
 ```
@@ -537,25 +874,44 @@ fee; using the same account and pool is rejected. CLI `send`, `shield`, and
 `unshield` journal a key for the resolved request body, including memo. Each
 invocation submits once, then polls read-only keyed activity within a 30-second
 budget. Pending, unknown, or rejected results retain the key; rerun unchanged
-arguments and the same instance to resume. Observing `confirmed` or terminal
-`failed` clears it, so an identical command afterward can create another payment.
+arguments and the same instance to resume. A stdout write error also retains
+that identity, including the resolved amount for `--max`. Successfully reporting
+`confirmed` or terminal `failed` clears it, so an identical command afterward can
+create another payment.
 Pending/unknown output includes the key (also in JSON) and exits nonzero;
 see the [caller table](architecture/operations.md#which-caller-are-you-retrying).
 
 ### `ths wallet send --from <N> --uri <URI> [--amount <ZEC> | --max] [--source-pool <POOL>]`
 
-Pays a single-payment ZIP-321 `zcash:` URI, like the **Payment request** field
-in the dashboard's **Send ZEC** dialog. The URI sets the destination (any
-Regtest unified or transparent address), its pool, and any memo, so `--to`,
+Pays a ZIP-321 `zcash:` URI. The URI sets each destination (any Regtest unified
+or transparent address), its pool, and any memo, so `--to`,
 `--destination-pool`, and `--memo` can't be combined with `--uri`. The server
-parses the URI (`POST /api/v1/zip321/parse`), so the CLI and the dashboard
-accept exactly the same URIs: one payment to a supported Regtest address,
-with a text memo only for Ironwood. Multipayment, wrong-network, unsupported
-receiver, and nontext-memo requests are rejected.
+parses the URI, so the CLI and the API accept exactly the same URIs: payments
+to supported Regtest addresses, with a text memo only for Ironwood.
+Wrong-network, unsupported receiver, and nontext-memo requests are rejected.
+
+A single-payment URI works like the **Payment request** field in the
+dashboard's **Send ZEC** dialog (`POST /api/v1/zip321/parse`):
 
 - `--amount <ZEC>` or `--max`: required when the URI has no amount, and rejected
   when it sets one. `--max` quotes against the destination pool parsed from the
   URI.
+
+A multi-recipient URI (one with more than one payment, such as `address` and
+`address.1`) pays every recipient in **one transaction**, recorded as one
+payment with one idempotency key, txid, and status. An indexed address alone,
+as in `zcash:?address.1=...`, is still a single payment. The CLI submits the
+whole URI to `POST /api/v1/send`:
+
+- Every payment must set a positive amount, so `--amount` and `--max` are
+  rejected. Transparent outputs must be at least 54 zatoshi.
+- An invalid payment rejects the whole URI before anything is recorded; there
+  is no partial payout.
+- No payment may return to the source account in the source pool.
+- The retained idempotency key covers the payments, not the URI text: reordering
+  or renumbering them resumes the pending payment, while changing a recipient,
+  amount, memo, source account, or source pool starts a new one.
+- Output shows the total, then each recipient with its amount, pool, and memo.
 
 ```console
 DASHBOARD_URL="$(ths endpoints --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["dashboard"])')"
@@ -569,6 +925,9 @@ ths wallet send --from 1 --uri "zcash:tm..." --amount 0.5
 
 # Or send the maximum available after fees
 ths wallet send --from 1 --uri "zcash:tm..." --max
+
+# Pay two recipients in one transaction
+ths wallet send --from 1 --uri "zcash:?address=uregtest1...&amount=0.1&address.1=tm...&amount.1=0.2"
 ```
 
 ### `ths wallet shield --from <N> --to <N> (--amount <ZEC> | --max) [--memo <TEXT>]`
@@ -647,8 +1006,9 @@ account's keys can read it.
   bytes, so a trailing NUL would be lost when the memo is read.
 - The memo is attached to the recipient's output only. Change returned to the
   sender has no memo.
-- The block explorer shows public transaction data only. It never shows memo
-  plaintext.
+- The block explorer's public transaction data never shows memo plaintext.
+  `ths wallet tx` and the Explorer's **Decrypt actions** button show the memos
+  the local wallet recorded for accounts 1–5.
 - All five accounts and the treasury come from one seed as separate ZIP-32
   accounts. A viewing-only wallet imported with one account's viewing key can
   decrypt only the memos sent to that account.
@@ -656,8 +1016,9 @@ account's keys can read it.
 The server stores the supplied memo separately in its idempotency record.
 An omitted memo and a `null` memo are equivalent; explicitly empty text is a
 different payment intent. Changing the memo under an existing direct API key
-returns HTTP 409. Activity has no memo field, and
-dashboard transaction views do not decrypt received memos. ZIP-321 parsing can
+returns HTTP 409. Activity's `memos` lists the text memos the wallet can
+decrypt; the dashboard shows memos on the Explorer transaction page instead of
+on activity rows. ZIP-321 parsing can
 return a supplied URI memo without reading one from a transaction.
 
 `GET /api/v1/accounts` returns a `unified_full_viewing_key` for each user
@@ -687,38 +1048,81 @@ account 1 to account 3, all without opening the dashboard.
 
 ---
 
+## `ths completions bash|zsh|fish`
+
+Prints a completion script for bash, zsh, or fish. The script covers every
+`ths` command and flag, including `wallet` subcommands. It does not start an
+environment or contact Docker. Save it where your shell loads completions,
+then open a new terminal.
+
+```console
+# bash (requires the bash-completion package)
+mkdir -p ~/.local/share/bash-completion/completions
+ths completions bash > ~/.local/share/bash-completion/completions/ths
+
+# zsh
+mkdir -p ~/.zsh/completions
+ths completions zsh > ~/.zsh/completions/_ths
+
+# fish
+mkdir -p ~/.config/fish/completions
+ths completions fish > ~/.config/fish/completions/ths.fish
+```
+
+Zsh loads `~/.zsh/completions` only when that directory is on `fpath` before
+`compinit`:
+
+```zsh
+fpath=(~/.zsh/completions $fpath)
+autoload -U compinit
+compinit
+```
+
+---
+
 ## Command summary
 
 | Command | What it does |
 | --- | --- |
-| `ths` | Start a fresh environment and open the dashboard |
+| `ths` | Start a fresh native environment and open the dashboard |
+| `ths start --docker` | Start the environment in Docker containers |
 | `ths start --no-open` | Start without opening a browser |
 | `ths start --port-offset <N>` | Shift loopback host ports by a multiple of 10 for another instance |
+| `ths start --free-ports` | Take unused loopback ports instead of the fixed defaults |
+| `ths start --block-time <SECONDS>` | Interval mining: mine an empty block every `SECONDS` seconds |
+| `ths start --mine-on-mempool` | Mempool mining: mine when the mempool holds new transactions |
+| `ths start --no-auto-mine` | Manual mining: nothing is mined until `ths mine` |
+| `ths start --nu7-height <HEIGHT>` | Activate NU7 at `HEIGHT` instead of block 1, fixed for the instance |
 | `ths wait [--timeout]` | Wait for existing node/index/wallet settlement |
-| `ths run [--timeout] -- <command>` | Run a child in a fresh settled instance, then clean up |
+| `ths run [--docker] [--timeout] -- <command>` | Run a child in a fresh settled instance, then clean up |
 | `ths build [--dev]` | Build runtime images from source |
 | `ths pull` | Pull the exact images for this launcher version |
-| `ths status [--json]` | Show app-container running state and endpoints |
+| `ths status [--json]` | Show environment service state and endpoints |
 | `ths open` | Open the running dashboard |
 | `ths endpoints [--json \| --env]` | Print endpoints, or `export` lines for the variables `ths run` passes to its child |
+| `ths rpc [--raw] [--yes] <METHOD> [PARAMS...]` | Call the instance's Zakura JSON-RPC and print the result |
+| `ths tx <TXID> [--json]` | Show explorer transaction data |
+| `ths block [ID] [--json]` | Show a block by height or hash, or the chain tip when omitted |
 | `ths mine <N>` | Mine blocks and synchronize the wallet |
 | `ths reorg --depth N [--keep-txs]` | Replace recent blocks, optionally attempting transaction reinclusion |
 | `ths rollback --depth N` | Remove recent blocks without replacements |
 | `ths faucet <ADDRESS> [--amount]` | Send disposable ZEC to any Regtest address |
 | `ths wallet balances [--json]` | Print the five accounts' balances and addresses |
-| `ths wallet activity [--limit N] [--json]` | Print recent development-wallet activity |
+| `ths wallet activity [--limit N] [--account N] [--kind KIND] [--status STATUS] [--before ID] [--watch] [--json]` | Print recent development-wallet activity, with filters and older pages |
+| `ths wallet quote --from --source-pool --destination-pool [--json]` | Show an account's maximum send and fee for one pool route without sending |
 | `ths wallet faucet --accounts <LIST> [--amount] [--pool]` | Fund one or more of the five accounts by index |
 | `ths wallet send --from --to (--amount \| --max) [--source-pool] [--destination-pool] [--memo]` | Send between accounts or pools, optionally with an Ironwood memo |
-| `ths wallet send --from --uri [--amount \| --max] [--source-pool]` | Pay a ZIP-321 `zcash:` URI to any Regtest address |
+| `ths wallet send --from --uri [--amount \| --max] [--source-pool]` | Pay a ZIP-321 `zcash:` URI to any Regtest addresses, several recipients in one transaction |
 | `ths wallet shield --from --to (--amount \| --max) [--memo]` | Spend transparent funds into the same or another account's Ironwood balance |
 | `ths wallet unshield --from --to (--amount \| --max)` | Spend Ironwood funds into the same or another account's transparent balance |
 | `ths logs [service] [-f] [--tail N \| --head N]` | Stream or print service logs |
 | `ths list` | List environments and their container status |
 | `ths stop` | Stop and delete the environment |
 | `ths reset --force` | Force-delete one environment and all its data |
-| `ths doctor` | Check Docker and local configuration |
+| `ths doctor [--docker]` | Check the native runtime, or Docker |
 | `ths update [--check]` | Check for or install a newer release |
 | `ths uninstall` | Remove the installed launcher executable |
+| `ths completions bash\|zsh\|fish` | Print a shell completion script for every command and flag |
 
 Every command accepts `--name` for isolated environments. For more on running
 them side by side, see [Chapter

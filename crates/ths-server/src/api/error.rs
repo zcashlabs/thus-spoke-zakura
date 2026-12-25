@@ -14,6 +14,7 @@ use axum::{
 use serde::de::DeserializeOwned;
 use serde_json::json;
 use zcash_protocol::value::MAX_MONEY;
+/// Zakura answers an unknown or unparseable block or transaction with -5 or -8.
 pub(crate) fn not_found(error: anyhow::Error, message: &str) -> ApiError {
     match error.downcast_ref::<RpcError>().map(|error| error.code) {
         Some(-5 | -8) => ApiError {
@@ -34,6 +35,13 @@ impl ApiError {
     pub(crate) fn bad_request(message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::BAD_REQUEST,
+            message: message.into(),
+        }
+    }
+
+    pub(crate) fn conflict(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
             message: message.into(),
         }
     }
@@ -168,6 +176,9 @@ fn json_api_error(rejection: JsonRejection, path: &str) -> ApiError {
             "Content-Type must be application/json".to_owned()
         }
         JsonRejection::JsonSyntaxError(_) => "request body must be valid JSON".to_owned(),
+        JsonRejection::BytesRejection(_) if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+            "request body exceeds the maximum allowed size".to_owned()
+        }
         JsonRejection::BytesRejection(_) => "request body could not be read".to_owned(),
         JsonRejection::JsonDataError(_) => friendly_parse_message(&rejection.body_text(), path),
         _ => friendly_parse_message(&rejection.body_text(), path),

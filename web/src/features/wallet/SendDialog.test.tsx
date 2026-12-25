@@ -2,12 +2,16 @@ import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
 import { useState } from 'react';
 import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { QueryClient } from '@tanstack/react-query';
+import { queryKeys } from '@/hooks/queries';
+import { api, type MiningJob, type MiningMode, type Status } from '@/lib/api';
 import {
   renderWithWalletActions as renderWithProviders,
   requestUrl,
   testAccounts,
 } from '@/test/utils';
 import { SendDialog } from './SendDialog';
+import { useWalletActions } from './wallet-actions-context';
 
 /**
  * SendDialog moves real funds, so the behaviour worth pinning is what reaches
@@ -35,6 +39,8 @@ const QUOTE = {
   available_zatoshi: 500_000_000,
   fee_zatoshi: 10_000,
   max_zatoshi: 499_990_000,
+  pending_zatoshi: 0,
+  anchor_height: null as number | null,
 };
 
 const PENDING = {
@@ -121,6 +127,47 @@ const sendCalls = (fetchMock: ReturnType<typeof mockSend>) =>
 
 const body = (fetchMock: ReturnType<typeof mockSend>): SendBody =>
   requestBody(sendCalls(fetchMock)[0]?.[1]);
+
+/** A query client whose cached status reports the given mining mode. */
+function clientInMode(mode: MiningMode) {
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false, staleTime: Infinity }, mutations: { retry: false } },
+  });
+  client.setQueryData<Status>(queryKeys.status, {
+    instance: 'test',
+    node: null,
+    account_count: 5,
+    auto_mine: mode === 'auto',
+    mining_mode: mode,
+    network: 'regtest',
+  });
+  return client;
+}
+
+const ANCHOR_WAIT = {
+  ...QUOTE,
+  available_zatoshi: 0,
+  max_zatoshi: 0,
+  pending_zatoshi: 10_000_000,
+  anchor_height: 108,
+};
+
+const PARTIAL_ANCHOR_WAIT = {
+  ...QUOTE,
+  available_zatoshi: 50_000_000,
+  max_zatoshi: 49_990_000,
+  pending_zatoshi: 100_000_000,
+  anchor_height: 108,
+};
+
+const ANCHOR_JOB: MiningJob = {
+  id: '588e9911-20b6-4c4a-a9ae-5f6c1abae953',
+  requested_blocks: 1,
+  completed_blocks: 0,
+  state: 'mining',
+  error: null,
+  progress_uncertain: false,
+};
 
 async function selectTransferField(label: string, option: string) {
   Object.assign(Element.prototype, {
@@ -796,6 +843,14 @@ describe('SendDialog', () => {
     expect(sendCalls(fetchMock)).toHaveLength(0);
   });
 
+  it('refuses an amount above the 21,000,000 ZEC supply without calling the API', async () => {
+    await submitAmount('21000001');
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Amount must not exceed 21,000,000 ZEC.',
+    );
+    expect(sendCalls(fetchMock)).toHaveLength(0);
+  });
+
   it('refuses more than eight decimal places without calling the API', async () => {
     await submitAmount('0.000000001');
     expect(await screen.findByRole('alert')).toHaveTextContent('8 decimal places');
@@ -850,6 +905,35 @@ describe('SendDialog', () => {
     expect(sendCalls(fetchMock)).toHaveLength(0);
   });
 
+  it('describes capped quote funds as available for one send, not the account balance', async () => {
+    fetchMock.mockImplementation(
+      sendImpl({
+        ...QUOTE,
+        available_zatoshi: 133_300_000,
+        fee_zatoshi: 6_675_000,
+        max_zatoshi: 126_625_000,
+      }),
+    );
+    const accounts = testAccounts.map((account) => ({
+      ...account,
+      transparent_zatoshi: account.id === 1 ? 133_400_000n : 0n,
+    }));
+    renderWithProviders(<SendDialog open onOpenChange={vi.fn()} accounts={accounts} />);
+    await selectTransferField('Source pool', 'Transparent (public)');
+    await screen.findByText('1.26625 ZEC spendable after a 0.06675 ZEC network fee.');
+    await userEvent.clear(screen.getByLabelText('Amount (ZEC)'));
+    await userEvent.type(screen.getByLabelText('Amount (ZEC)'), '1.3');
+    await userEvent.click(screen.getByRole('button', { name: /Send ZEC/i }));
+
+    expect(
+      await screen.findByText(
+        "For this send, Account 1's transparent pool has 1.333 ZEC available. The 0.06675 ZEC network fee leaves at most 1.26625 ZEC spendable.",
+      ),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/Account 1 holds 1\.333 ZEC/)).not.toBeInTheDocument();
+    expect(sendCalls(fetchMock)).toHaveLength(0);
+  });
+
   it('accepts a send that fits the quoted maximum', async () => {
     await submitAmount('4.9999');
 
@@ -873,6 +957,7 @@ describe('SendDialog', () => {
   it('fills a maximum of 1,000 ZEC without separators and sends it exactly', async () => {
     fetchMock.mockImplementation(
       sendImpl({
+        ...QUOTE,
         available_zatoshi: 100_000_010_000,
         fee_zatoshi: 10_000,
         max_zatoshi: 100_000_000_000,
@@ -902,6 +987,329 @@ describe('SendDialog', () => {
     renderWithProviders(<SendDialog open onOpenChange={vi.fn()} accounts={testAccounts} />);
 
     expect(await screen.findByRole('button', { name: 'Max' })).toBeDisabled();
+  });
+
+  it('explains funds waiting for their anchor block instead of reporting nothing spendable', async () => {
+    fetchMock.mockImplementation(sendImpl(ANCHOR_WAIT));
+    renderWithProviders(
+      <SendDialog open onOpenChange={vi.fn()} accounts={testAccounts} />,
+      clientInMode('manual'),
+    );
+
+    expect(
+      await screen.findByText(
+        /0\.1 ZEC received in the latest block becomes spendable at block 108; press Mine to mine it/,
+      ),
+    ).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Max' })).toBeDisabled();
+  });
+
+  it('mines the anchor block when Max is clicked in auto mode, then fills everything', async () => {
+    let quote: typeof QUOTE = ANCHOR_WAIT;
+    fetchMock.mockImplementation((input, init) => sendImpl(quote)(input, init));
+    const start = vi.spyOn(api, 'startMining').mockImplementation(() => {
+      quote = { ...QUOTE, available_zatoshi: 10_000_000, max_zatoshi: 9_990_000 };
+      return Promise.resolve(ANCHOR_JOB);
+    });
+    vi.spyOn(api, 'miningJob').mockResolvedValue({
+      job: { ...ANCHOR_JOB, completed_blocks: 1, state: 'completed' },
+    });
+    renderWithProviders(
+      <SendDialog open onOpenChange={vi.fn()} accounts={testAccounts} />,
+      clientInMode('auto'),
+    );
+
+    expect(
+      await screen.findByText(/becomes spendable at block 108; Max mines that block first/),
+    ).toBeInTheDocument();
+    const max = screen.getByRole('button', { name: 'Max' });
+    await waitFor(() => expect(max).toBeEnabled());
+    await userEvent.click(max);
+
+    await waitFor(() => expect(screen.getByLabelText('Amount (ZEC)')).toHaveValue('0.0999'));
+    expect(start).toHaveBeenCalledTimes(1);
+    expect(start.mock.calls[0]?.[0]).toBe(1);
+    expect(sendCalls(fetchMock)).toHaveLength(0);
+  });
+
+  it('reports a failed anchor block instead of filling a short amount', async () => {
+    fetchMock.mockImplementation(sendImpl(ANCHOR_WAIT));
+    vi.spyOn(api, 'startMining').mockResolvedValue(ANCHOR_JOB);
+    vi.spyOn(api, 'miningJob').mockResolvedValue({
+      job: { ...ANCHOR_JOB, state: 'failed', error: 'node unavailable' },
+    });
+    renderWithProviders(
+      <SendDialog open onOpenChange={vi.fn()} accounts={testAccounts} />,
+      clientInMode('auto'),
+    );
+    const max = await screen.findByRole('button', { name: 'Max' });
+    await waitFor(() => expect(max).toBeEnabled());
+    await userEvent.click(max);
+
+    expect(
+      await screen.findByText(/Could not mine block 108: node unavailable/),
+    ).toBeInTheDocument();
+    expect(screen.getByLabelText('Amount (ZEC)')).toHaveValue('1');
+  });
+
+  it('lets the server mine the anchor block for a typed amount in auto mode', async () => {
+    fetchMock.mockImplementation(sendImpl({ ...ANCHOR_WAIT, pending_zatoshi: 200_000_000 }));
+    renderWithProviders(
+      <SendDialog open onOpenChange={vi.fn()} accounts={testAccounts} />,
+      clientInMode('auto'),
+    );
+    await screen.findByText(/becomes spendable at block 108/);
+    const field = screen.getByLabelText('Amount (ZEC)');
+    await userEvent.clear(field);
+    await userEvent.type(field, '1.5');
+    await userEvent.click(screen.getByRole('button', { name: /Send ZEC/i }));
+
+    await waitFor(() => expect(sendCalls(fetchMock)).toHaveLength(1));
+    expect(body(fetchMock).amount_zatoshi).toBe(150_000_000);
+  });
+
+  it('names the anchor block when a typed amount needs it outside auto mode', async () => {
+    fetchMock.mockImplementation(sendImpl({ ...ANCHOR_WAIT, pending_zatoshi: 200_000_000 }));
+    renderWithProviders(
+      <SendDialog open onOpenChange={vi.fn()} accounts={testAccounts} />,
+      clientInMode('manual'),
+    );
+    await screen.findByText(/becomes spendable at block 108/);
+    const field = screen.getByLabelText('Amount (ZEC)');
+    await userEvent.clear(field);
+    await userEvent.type(field, '1.5');
+    await userEvent.click(screen.getByRole('button', { name: /Send ZEC/i }));
+
+    expect(
+      await screen.findByText(/2 ZEC more becomes spendable once block 108 is mined/),
+    ).toBeInTheDocument();
+    expect(sendCalls(fetchMock)).toHaveLength(0);
+  });
+
+  it('keeps Max from filling a partial amount while funds wait outside auto mode', async () => {
+    fetchMock.mockImplementation(sendImpl(PARTIAL_ANCHOR_WAIT));
+    renderWithProviders(
+      <SendDialog open onOpenChange={vi.fn()} accounts={testAccounts} />,
+      clientInMode('manual'),
+    );
+
+    expect(
+      await screen.findByText(
+        /0\.4999 ZEC spendable after a 0\.0001 ZEC network fee\. 1 ZEC received in the latest block becomes spendable at block 108; press Mine/,
+      ),
+    ).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Max' })).toBeDisabled();
+  });
+
+  it('mines the anchor block before filling Max when some funds are already spendable', async () => {
+    let quote: typeof QUOTE = PARTIAL_ANCHOR_WAIT;
+    fetchMock.mockImplementation((input, init) => sendImpl(quote)(input, init));
+    const start = vi.spyOn(api, 'startMining').mockImplementation(() => {
+      quote = { ...QUOTE, available_zatoshi: 150_000_000, max_zatoshi: 149_990_000 };
+      return Promise.resolve(ANCHOR_JOB);
+    });
+    vi.spyOn(api, 'miningJob').mockResolvedValue({
+      job: { ...ANCHOR_JOB, completed_blocks: 1, state: 'completed' },
+    });
+    renderWithProviders(
+      <SendDialog open onOpenChange={vi.fn()} accounts={testAccounts} />,
+      clientInMode('auto'),
+    );
+
+    await screen.findByText(/becomes spendable at block 108; Max mines that block first/);
+    const max = screen.getByRole('button', { name: 'Max' });
+    await waitFor(() => expect(max).toBeEnabled());
+    await userEvent.click(max);
+
+    // The full 1.4999 ZEC, never the 0.4999 ZEC quoted before the block.
+    await waitFor(() => expect(screen.getByLabelText('Amount (ZEC)')).toHaveValue('1.4999'));
+    expect(start).toHaveBeenCalledTimes(1);
+    expect(sendCalls(fetchMock)).toHaveLength(0);
+  });
+
+  it('keeps Max waiting when a payment arrives while it mines the anchor block', async () => {
+    let quote: typeof QUOTE = PARTIAL_ANCHOR_WAIT;
+    fetchMock.mockImplementation((input, init) => sendImpl(quote)(input, init));
+    const secondJob = { ...ANCHOR_JOB, id: '7c1f3a52-0d4e-4b8a-9f61-2e5d8c3b1a90' };
+    let job = ANCHOR_JOB;
+    const start = vi
+      .spyOn(api, 'startMining')
+      .mockImplementationOnce(() => {
+        // The first block makes 1 ZEC spendable, but a new 0.5 ZEC payment in
+        // it now waits for block 109.
+        quote = {
+          ...QUOTE,
+          available_zatoshi: 150_000_000,
+          max_zatoshi: 149_990_000,
+          pending_zatoshi: 50_000_000,
+          anchor_height: 109,
+        };
+        return Promise.resolve(job);
+      })
+      .mockImplementationOnce(() => {
+        quote = { ...QUOTE, available_zatoshi: 200_000_000, max_zatoshi: 199_990_000 };
+        job = secondJob;
+        return Promise.resolve(secondJob);
+      });
+    vi.spyOn(api, 'miningJob').mockImplementation(() =>
+      Promise.resolve({ job: { ...job, completed_blocks: 1, state: 'completed' } }),
+    );
+    renderWithProviders(
+      <SendDialog open onOpenChange={vi.fn()} accounts={testAccounts} />,
+      clientInMode('auto'),
+    );
+
+    await screen.findByText(/becomes spendable at block 108; Max mines that block first/);
+    const max = screen.getByRole('button', { name: 'Max' });
+    await waitFor(() => expect(max).toBeEnabled());
+    await userEvent.click(max);
+
+    await waitFor(() => expect(start).toHaveBeenCalledTimes(2));
+    // Never the 1.4999 ZEC quoted while the new payment waited for block 109.
+    await waitFor(() => expect(screen.getByLabelText('Amount (ZEC)')).toHaveValue('1.9999'));
+    expect(start).toHaveBeenCalledTimes(2);
+    expect(sendCalls(fetchMock)).toHaveLength(0);
+  });
+
+  it('stops Max after three anchor blocks if funds keep arriving', async () => {
+    fetchMock.mockImplementation(sendImpl(PARTIAL_ANCHOR_WAIT));
+    let mined = 0;
+    const start = vi.spyOn(api, 'startMining').mockImplementation(() => {
+      mined += 1;
+      return Promise.resolve({ ...ANCHOR_JOB, id: `00000000-0000-4000-8000-00000000000${mined}` });
+    });
+    vi.spyOn(api, 'miningJob').mockImplementation(() =>
+      Promise.resolve({
+        job: {
+          ...ANCHOR_JOB,
+          id: `00000000-0000-4000-8000-00000000000${mined}`,
+          completed_blocks: 1,
+          state: 'completed',
+        },
+      }),
+    );
+    renderWithProviders(
+      <SendDialog open onOpenChange={vi.fn()} accounts={testAccounts} />,
+      clientInMode('auto'),
+    );
+
+    const max = await screen.findByRole('button', { name: 'Max' });
+    await waitFor(() => expect(max).toBeEnabled());
+    await userEvent.click(max);
+
+    expect(
+      await screen.findByText(
+        /1 ZEC still waits for block 108 after mining 3 blocks; press Max again/,
+      ),
+    ).toBeInTheDocument();
+    expect(start).toHaveBeenCalledTimes(3);
+    expect(screen.getByLabelText('Amount (ZEC)')).toHaveValue('1');
+  });
+
+  it('preserves a typed amount when the user edits it while Max mines the anchor block', async () => {
+    let quote: typeof QUOTE = PARTIAL_ANCHOR_WAIT;
+    fetchMock.mockImplementation((input, init) => sendImpl(quote)(input, init));
+    const client = clientInMode('auto');
+    vi.spyOn(api, 'startMining').mockResolvedValue(ANCHOR_JOB);
+    vi.spyOn(api, 'miningJob').mockResolvedValue({ job: ANCHOR_JOB });
+    renderWithProviders(<SendDialog open onOpenChange={vi.fn()} accounts={testAccounts} />, client);
+
+    const max = await screen.findByRole('button', { name: 'Max' });
+    await waitFor(() => expect(max).toBeEnabled());
+    await userEvent.click(max);
+
+    const field = screen.getByLabelText('Amount (ZEC)');
+    await userEvent.clear(field);
+    await userEvent.type(field, '0.3');
+
+    quote = { ...QUOTE, available_zatoshi: 150_000_000, max_zatoshi: 149_990_000 };
+    act(() => {
+      client.setQueryData(queryKeys.mining, {
+        job: { ...ANCHOR_JOB, completed_blocks: 1, state: 'completed' },
+      });
+    });
+
+    await waitFor(() => expect(max).toBeEnabled());
+    expect(field).toHaveValue('0.3');
+    expect(sendCalls(fetchMock)).toHaveLength(0);
+  });
+
+  it('does not fill a newly selected source account when Max finishes requoting', async () => {
+    let resolveRequote!: (response: Response) => void;
+    let quoteCalls = 0;
+    fetchMock.mockImplementation((input, init) => {
+      if (requestUrl(input).endsWith('/send/quote')) {
+        quoteCalls += 1;
+        if (quoteCalls === 1) return sendImpl(PARTIAL_ANCHOR_WAIT)(input, init);
+        if (quoteCalls === 2) {
+          return new Promise<Response>((resolve) => {
+            resolveRequote = resolve;
+          });
+        }
+        return sendImpl({
+          ...QUOTE,
+          available_zatoshi: 200_000_000,
+          max_zatoshi: 199_990_000,
+        })(input, init);
+      }
+      return sendImpl(QUOTE)(input, init);
+    });
+    const client = clientInMode('auto');
+    vi.spyOn(api, 'startMining').mockResolvedValue(ANCHOR_JOB);
+    vi.spyOn(api, 'miningJob').mockResolvedValue({ job: ANCHOR_JOB });
+    renderWithProviders(<SendDialog open onOpenChange={vi.fn()} accounts={testAccounts} />, client);
+
+    const max = await screen.findByRole('button', { name: 'Max' });
+    await waitFor(() => expect(max).toBeEnabled());
+    await userEvent.click(max);
+
+    act(() => {
+      client.setQueryData(queryKeys.mining, {
+        job: { ...ANCHOR_JOB, completed_blocks: 1, state: 'completed' },
+      });
+    });
+    await waitFor(() => expect(quoteCalls).toBe(2));
+
+    await selectTransferField('From account', 'Account 2');
+
+    act(() => {
+      resolveRequote(
+        new Response(
+          JSON.stringify({
+            ...QUOTE,
+            available_zatoshi: 150_000_000,
+            max_zatoshi: 149_990_000,
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        ),
+      );
+    });
+
+    await waitFor(() => expect(max).toBeEnabled());
+    expect(screen.getByLabelText('Amount (ZEC)')).toHaveValue('1');
+  });
+
+  it('blocks Send and Enter while Max is mining the anchor block', async () => {
+    fetchMock.mockImplementation(sendImpl(PARTIAL_ANCHOR_WAIT));
+    const client = clientInMode('auto');
+    vi.spyOn(api, 'startMining').mockResolvedValue(ANCHOR_JOB);
+    vi.spyOn(api, 'miningJob').mockResolvedValue({ job: ANCHOR_JOB });
+    renderWithProviders(<SendDialog open onOpenChange={vi.fn()} accounts={testAccounts} />, client);
+
+    const field = screen.getByLabelText('Amount (ZEC)');
+    await userEvent.clear(field);
+    await userEvent.type(field, '0.4');
+
+    const max = await screen.findByRole('button', { name: 'Max' });
+    await waitFor(() => expect(max).toBeEnabled());
+    await userEvent.click(max);
+
+    const submitButton = screen.getByRole('button', { name: /Send ZEC/i });
+    expect(submitButton).toBeDisabled();
+    fireEvent.submit(field.closest('form')!);
+    await userEvent.type(field, '{Enter}');
+
+    expect(sendCalls(fetchMock)).toHaveLength(0);
   });
 
   it('quotes the fee without the destination account', async () => {
@@ -1115,6 +1523,73 @@ describe('SendDialog', () => {
     });
     expect(body(fetchMock)).not.toHaveProperty('to_account');
   });
+
+  it.each(['amount', 'memo', 'destination', 'pool', 'max', 'reverted amount'] as const)(
+    'preserves a %s edit made while a payment URI is parsing',
+    async (edit) => {
+      const parsed = {
+        address: 'uregtest1external',
+        destination_pool: 'ironwood',
+        to_account: null,
+        amount_zatoshi: 25_000_000,
+        memo: 'coffee',
+      };
+      let finishParsing!: (response: Response) => void;
+      const parsing = new Promise<Response>((resolve) => {
+        finishParsing = resolve;
+      });
+      fetchMock.mockImplementation((input, init) =>
+        requestUrl(input).endsWith('/zip321/parse') ? parsing : sendImpl(QUOTE)(input, init),
+      );
+      await applyPaymentUri('zcash:uregtest1external?amount=0.25');
+      await waitFor(() =>
+        expect(screen.getByRole('button', { name: 'Apply' })).toHaveAttribute('aria-busy', 'true'),
+      );
+      const amount = screen.getByLabelText('Amount (ZEC)');
+      if (edit === 'amount' || edit === 'reverted amount') {
+        fireEvent.change(amount, { target: { value: '2' } });
+        if (edit === 'reverted amount') fireEvent.change(amount, { target: { value: '1' } });
+      } else if (edit === 'memo') {
+        fireEvent.change(screen.getByLabelText(/Memo/), { target: { value: 'my draft' } });
+      } else if (edit === 'destination') {
+        await selectTransferField('Destination', 'Account 3');
+      } else if (edit === 'pool') {
+        await selectTransferField('Destination pool', 'Transparent (public)');
+      } else {
+        await userEvent.click(screen.getByRole('button', { name: /Max/ }));
+      }
+      const expectedAmount = (amount as HTMLInputElement).value;
+      await act(async () => {
+        finishParsing(
+          new Response(JSON.stringify(parsed), { headers: { 'content-type': 'application/json' } }),
+        );
+        await parsing;
+      });
+      await waitFor(() =>
+        expect(screen.getByRole('button', { name: 'Apply' })).not.toHaveAttribute(
+          'aria-busy',
+          'true',
+        ),
+      );
+      expect(amount).toHaveValue(expectedAmount);
+      expect(screen.getByLabelText('Destination')).toHaveTextContent(
+        edit === 'destination' ? 'Account 3' : 'Account 2',
+      );
+      if (edit === 'memo') expect(screen.getByLabelText(/Memo/)).toHaveValue('my draft');
+      if (edit === 'pool')
+        expect(screen.getByLabelText('Destination pool')).toHaveTextContent('Transparent');
+      const sendButton = screen.getByRole('button', { name: /Send ZEC/i });
+      expect(sendButton).toBeDisabled();
+      fireEvent.submit(sendButton.closest('form')!);
+      expect(sendCalls(fetchMock)).toHaveLength(0);
+
+      // Applying again is an explicit decision to replace the edited draft.
+      fetchMock.mockImplementation(sendImpl(QUOTE, undefined, parsed));
+      await userEvent.click(screen.getByRole('button', { name: 'Apply' }));
+      await waitFor(() => expect(amount).toHaveValue('0.25'));
+      expect(screen.getByLabelText('Destination address')).toHaveValue(parsed.address);
+    },
+  );
 
   it.each(['button', 'form'] as const)(
     'blocks %s submission while a payment URI is parsing',
@@ -1378,6 +1853,122 @@ describe('SendDialog', () => {
     });
     expect(body(fetchMock).to_account).toBeUndefined();
   });
+
+  it.each([
+    ['closed', 'resolved'],
+    ['closed', 'rejected'],
+    ['replaced', 'resolved'],
+    ['replaced', 'rejected'],
+  ] as const)(
+    'does not submit or retain a payment when the quoting form is %s (quote %s)',
+    async (change, outcome) => {
+      let finishQuote!: (response: Response) => void;
+      let rejectQuote!: (reason: Error) => void;
+      const quoting = new Promise<Response>((resolve, reject) => {
+        finishQuote = resolve;
+        rejectQuote = reject;
+      });
+      fetchMock.mockImplementation((input, init) =>
+        requestUrl(input).endsWith('/send/quote') && requestBody(init).from_account === 1
+          ? quoting
+          : sendImpl(QUOTE)(input, init),
+      );
+      function Actions() {
+        const actions = useWalletActions();
+        return (
+          <>
+            <button onClick={() => actions.openSend(1)}>Open Send</button>
+            <button onClick={() => actions.openSend(3)}>Replace Send</button>
+          </>
+        );
+      }
+      renderWithProviders(<Actions />);
+      await userEvent.click(screen.getByRole('button', { name: 'Open Send' }));
+      await userEvent.click(screen.getByRole('button', { name: 'Send ZEC' }));
+      expect(sendCalls(fetchMock)).toHaveLength(0);
+      if (change === 'closed') {
+        await userEvent.click(screen.getByRole('button', { name: 'Close dialog' }));
+        expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+      } else {
+        // Invoke the provider's replacement action while the current modal is open.
+        fireEvent.click(screen.getByRole('button', { name: 'Replace Send', hidden: true }));
+        expect(screen.getByLabelText('From account')).toHaveTextContent('Account 3');
+      }
+      const localBefore = { ...localStorage };
+      const sessionBefore = { ...sessionStorage };
+      await act(async () => {
+        if (outcome === 'resolved') finishQuote(new Response(JSON.stringify(QUOTE)));
+        else rejectQuote(new TypeError('Quote connection lost'));
+        await quoting.catch(() => undefined); // The query hook owns the intentional rejection.
+      });
+      expect(sendCalls(fetchMock)).toHaveLength(0);
+      expect({ ...localStorage }).toEqual(localBefore);
+      expect({ ...sessionStorage }).toEqual(sessionBefore);
+      expect(screen.queryByText('Payments')).not.toBeInTheDocument();
+      if (change === 'replaced') {
+        expect(screen.getByLabelText('From account')).toHaveTextContent('Account 3');
+        expect(screen.getByLabelText('Amount (ZEC)')).toHaveValue('1');
+      }
+    },
+  );
+
+  it.each(['accepted', 'response lost'] as const)(
+    'preserves tracking and recovery after closing a started send (%s)',
+    async (outcome) => {
+      let finishSend!: (response: Response) => void;
+      let rejectSend!: (reason: Error) => void;
+      const sending = new Promise<Response>((resolve, reject) => {
+        finishSend = resolve;
+        rejectSend = reject;
+      });
+      let payment: typeof PENDING | undefined;
+      let posts = 0;
+      fetchMock.mockImplementation((input, init) => {
+        if (requestUrl(input).endsWith('/send')) {
+          posts += 1;
+          if (posts === 1) return sending;
+          payment = { ...PENDING, status: 'confirmed' };
+        }
+        return sendImpl(QUOTE, payment)(input, init);
+      });
+      function Actions() {
+        const actions = useWalletActions();
+        return <button onClick={() => actions.openSend(1)}>Open Send</button>;
+      }
+      renderWithProviders(<Actions />);
+      await userEvent.click(screen.getByRole('button', { name: 'Open Send' }));
+      await userEvent.click(screen.getByRole('button', { name: 'Send ZEC' }));
+      await waitFor(() => expect(sendCalls(fetchMock)).toHaveLength(1));
+      const original = body(fetchMock);
+      const record = `ths:send:retained:${original.idempotency_key}`;
+      const saved = localStorage.getItem(record);
+      expect(saved).toBeTruthy();
+      await userEvent.click(screen.getByRole('button', { name: 'Close dialog' }));
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+      await act(async () => {
+        if (outcome === 'accepted') {
+          payment = PENDING;
+          finishSend(new Response(JSON.stringify(payment)));
+        } else {
+          rejectSend(new TypeError('Send response lost'));
+        }
+        await sending.catch(() => undefined); // The mutation owns the intentional rejection.
+      });
+      await waitFor(() =>
+        expect(screen.getByText('Payments').closest('button')).toHaveAccessibleName(/1 unresolved/),
+      );
+      expect(localStorage.getItem(record)).toBe(saved);
+      expect(sendCalls(fetchMock)).toHaveLength(1);
+      await userEvent.click(screen.getByRole('button', { name: 'Open Send' }));
+      await userEvent.click(await screen.findByRole('button', { name: 'Resume payment' }));
+      await waitFor(() => expect(sendCalls(fetchMock)).toHaveLength(2));
+      expect(requestBody(sendCalls(fetchMock)[1]?.[1])).toEqual(original);
+      await waitFor(() => expect(localStorage.getItem(record)).toBeNull());
+      await waitFor(() =>
+        expect(screen.getByText('Payments').closest('button')).toHaveAccessibleName(/1 confirmed/),
+      );
+    },
+  );
 
   it('cancels a waiting send when the payment URI is edited without applying it', async () => {
     let finishQuote!: (response: Response) => void;

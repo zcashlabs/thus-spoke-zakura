@@ -4,6 +4,7 @@ use crate::{
 };
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -137,28 +138,60 @@ pub(crate) struct Activity {
     to_account: Option<u8>,
     to_address: Option<String>,
     source_pool: String,
-    destination_pool: String,
+    /// Null for a batch whose outputs pay into more than one pool.
+    destination_pool: Option<String>,
     amount_zatoshi: u64,
     txid: String,
     block_hash: Option<String>,
     status: String,
     last_error: Option<String>,
+    /// Every recipient of a multi-recipient send; empty for a single recipient.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    outputs: Vec<ActivityOutput>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct ActivityOutput {
+    to_account: Option<u8>,
+    to_address: Option<String>,
+    destination_pool: String,
+    amount_zatoshi: u64,
+    memo: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 struct ActivityHistoryEntry {
     kind: String,
+    #[serde(default)]
+    direction: Option<String>,
     from_account: Option<u8>,
     to_account: Option<u8>,
     #[serde(default)]
+    from_accounts: Vec<u8>,
+    #[serde(default)]
+    to_accounts: Vec<u8>,
+    #[serde(default)]
     to_address: Option<String>,
-    source_pool: String,
-    destination_pool: String,
+    /// Recipients outside the development accounts. A batch to accounts and
+    /// addresses together keeps `to_address` null, so the route needs these.
+    #[serde(default)]
+    external_addresses: Vec<String>,
+    #[serde(default)]
+    source_pool: Option<String>,
+    #[serde(default)]
+    destination_pool: Option<String>,
+    #[serde(default)]
+    source_pools: Vec<String>,
+    #[serde(default)]
+    destination_pools: Vec<String>,
     amount_zatoshi: u64,
     txid: String,
     block_hash: Option<String>,
+    #[serde(default)]
+    mined_height: Option<u32>,
     status: String,
-    created_at: String,
+    #[serde(default)]
+    created_at: Option<String>,
     #[serde(default)]
     last_error: Option<String>,
 }
@@ -349,7 +382,28 @@ pub(crate) fn unresolved_json<T: Serialize>(
 
 impl Activity {
     fn recipient(&self) -> String {
-        recipient(self.to_account, self.to_address.as_deref())
+        if self.outputs.is_empty() {
+            recipient(self.to_account, self.to_address.as_deref())
+        } else {
+            format!("{} recipients", self.outputs.len())
+        }
+    }
+
+    /// The pool a single-recipient payment lands in, or every pool of a batch.
+    fn destination_pools(&self) -> String {
+        match &self.destination_pool {
+            Some(pool) => pool.clone(),
+            None => {
+                let mut pools: Vec<_> = self
+                    .outputs
+                    .iter()
+                    .map(|output| output.destination_pool.as_str())
+                    .collect();
+                pools.sort_unstable();
+                pools.dedup();
+                pools.join(", ")
+            }
+        }
     }
 }
 
@@ -361,6 +415,162 @@ fn recipient(to_account: Option<u8>, to_address: Option<&str>) -> String {
     }
 }
 
+/// Whether a ZIP-321 URI holds more than one payment. Every payment has
+/// exactly one address: the path or `address` for index 0, `address.N` for
+/// index N. An index alone does not make a batch, since `zcash:?address.1=…`
+/// is a single payment.
+pub(crate) fn is_multi_payment_uri(uri: &str) -> bool {
+    let (path, query) = uri.split_once('?').unwrap_or((uri, ""));
+    let mut indexes = BTreeSet::new();
+    if path
+        .split_once(':')
+        .is_some_and(|(_, address)| !address.is_empty())
+    {
+        indexes.insert("");
+    }
+    for parameter in query.split('&') {
+        let name = parameter
+            .split_once('=')
+            .map_or(parameter, |(name, _)| name);
+        match name.split_once('.') {
+            None if name == "address" => {
+                indexes.insert("");
+            }
+            Some(("address", index)) => {
+                indexes.insert(index);
+            }
+            _ => {}
+        }
+    }
+    indexes.len() > 1
+}
+
+fn canonical_batch_amount(value: &str) -> String {
+    if value.ends_with('.') {
+        return value.to_owned();
+    }
+    // ZIP-321 allows leading-dot decimals like `.1` as well as `0.1` and `0.10`.
+    let normalized = value
+        .strip_prefix('.')
+        .filter(|fraction| !fraction.is_empty())
+        .map(|fraction| format!("0.{fraction}"));
+    let candidate = normalized.as_deref().unwrap_or(value);
+    match crate::args::parse_zec_zatoshi(candidate) {
+        Ok(zatoshi) => zatoshi.to_string(),
+        Err(_) => value.to_owned(),
+    }
+}
+
+fn decode_base64url(input: &str) -> Option<Vec<u8>> {
+    let mut bytes = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf = 0u32;
+    let mut bits = 0u8;
+    for byte in input.bytes() {
+        let val = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'-' => 62,
+            b'_' => 63,
+            _ => return None,
+        };
+        buf = (buf << 6) | u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            bytes.push((buf >> bits) as u8);
+            buf &= (1 << bits) - 1;
+        }
+    }
+    if bits == 6 || buf != 0 {
+        return None;
+    }
+    Some(bytes)
+}
+
+fn canonical_batch_memo(value: &str) -> Option<String> {
+    let Some(mut bytes) = decode_base64url(value) else {
+        return Some(value.to_owned());
+    };
+    if bytes.len() > 512 {
+        return Some(value.to_owned());
+    }
+    while bytes.last() == Some(&0) {
+        bytes.pop();
+    }
+    // Zcash represents an empty memo as a single 0xf6 byte (zero-padded to 512 bytes),
+    // which the server resolves to `None`, the same as omitting `memo`.
+    if bytes.is_empty() || bytes == [0xf6] {
+        return None;
+    }
+    match String::from_utf8(bytes) {
+        Ok(text) => Some(text),
+        Err(_) => Some(value.to_owned()),
+    }
+}
+
+/// The intent of a batch URI: the payments it contains, not the text that spells them.
+///
+/// Payment indices and parameter order carry no meaning in ZIP-321, and the server compares the
+/// parsed payments, so reordering or renumbering a URI must resume the same payment. Each payment
+/// keeps only the fields the server stores — address, amount (in zatoshi), and decoded text memo —
+/// and the payments are sorted, so the fingerprint depends on the set of payments alone.
+fn canonical_batch_intent(from: u8, source_pool: &str, uri: &str) -> serde_json::Value {
+    let uri = uri.trim();
+    let (head, query) = uri.split_once('?').unwrap_or((uri, ""));
+    // Group by payment index, then drop the index itself so renumbering is invisible.
+    let mut groups: BTreeMap<usize, Vec<(&str, String)>> = BTreeMap::new();
+    if let Some(address) = head
+        .strip_prefix("zcash:")
+        .filter(|address| !address.is_empty())
+    {
+        groups
+            .entry(0)
+            .or_default()
+            .push(("address", address.to_owned()));
+    }
+    for parameter in query.split('&').filter(|parameter| !parameter.is_empty()) {
+        let (name, value) = parameter.split_once('=').unwrap_or((parameter, ""));
+        let (base, index) = match name.split_once('.') {
+            Some((base, index)) => (base, index.parse().unwrap_or(usize::MAX)),
+            None => (name, 0),
+        };
+        match base {
+            "address" => groups
+                .entry(index)
+                .or_default()
+                .push(("address", value.to_owned())),
+            "amount" => groups
+                .entry(index)
+                .or_default()
+                .push(("amount", canonical_batch_amount(value))),
+            "memo" => {
+                if let Some(memo) = canonical_batch_memo(value) {
+                    groups.entry(index).or_default().push(("memo", memo));
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut payments: Vec<String> = groups
+        .into_values()
+        .map(|mut parameters| {
+            parameters.sort_unstable();
+            parameters
+                .into_iter()
+                .map(|(name, value)| format!("{name}={value}"))
+                .collect::<Vec<_>>()
+                .join("&")
+        })
+        .collect();
+    payments.sort();
+    serde_json::json!({
+        "from_account": from,
+        "source_pool": source_pool,
+        "payments": payments,
+    })
+}
+
 /// A single-payment ZIP-321 URI as resolved by the server.
 #[derive(Deserialize)]
 struct PaymentUri {
@@ -370,10 +580,29 @@ struct PaymentUri {
     memo: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 struct SendQuote {
+    available_zatoshi: u64,
+    fee_zatoshi: u64,
     max_zatoshi: u64,
+    // Older servers omit these: they never report funds waiting for an anchor.
+    #[serde(default)]
+    pending_zatoshi: u64,
+    #[serde(default)]
+    anchor_height: Option<u64>,
 }
+
+impl SendQuote {
+    /// The height that makes Ironwood received at the tip spendable, when the
+    /// quote's maximum leaves that value out.
+    fn anchor_wait(&self) -> Option<u64> {
+        self.anchor_height.filter(|_| self.pending_zatoshi > 0)
+    }
+}
+
+/// A Max send mines at most this many anchor blocks before giving up, in case
+/// other payments keep landing new receipts at the tip.
+const MAX_ANCHOR_BLOCKS: usize = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TransferAmount {
@@ -381,7 +610,23 @@ pub(crate) enum TransferAmount {
     Max,
 }
 
-fn quote_max_amount(
+fn send_quote_request(
+    client: &reqwest::blocking::Client,
+    dashboard: &str,
+    from: u8,
+    source_pool: &str,
+    destination_pool: &str,
+) -> reqwest::blocking::RequestBuilder {
+    client
+        .post(format!("{dashboard}/api/v1/send/quote"))
+        .json(&serde_json::json!({
+            "from_account": from,
+            "source_pool": source_pool,
+            "destination_pool": destination_pool,
+        }))
+}
+
+fn quote_max(
     client: &reqwest::blocking::Client,
     dashboard: &str,
     name: &InstanceName,
@@ -389,22 +634,19 @@ fn quote_max_amount(
     from: u8,
     source_pool: &str,
     destination_pool: &str,
-) -> Result<u64> {
+) -> Result<SendQuote> {
     let timeout = remaining(deadline)
         .ok_or_else(|| anyhow!("maximum transfer quote timed out"))
         .with_context(|| format!("asking environment {name} for the maximum transfer amount"))?;
-    let quote: SendQuote = client
-        .post(format!("{dashboard}/api/v1/send/quote"))
-        .json(&serde_json::json!({
-            "from_account": from,
-            "source_pool": source_pool,
-            "destination_pool": destination_pool,
-        }))
+    send_quote_request(client, dashboard, from, source_pool, destination_pool)
         .timeout(timeout)
         .send()
         .map_err(anyhow::Error::from)
         .and_then(decode_response)
-        .with_context(|| format!("asking environment {name} for the maximum transfer amount"))?;
+        .with_context(|| format!("asking environment {name} for the maximum transfer amount"))
+}
+
+fn max_amount(quote: &SendQuote, from: u8, source_pool: &str) -> Result<u64> {
     if quote.max_zatoshi == 0 {
         bail!(
             "account {from} has no spendable {source_pool} funds remaining after the network fee"
@@ -414,16 +656,49 @@ fn quote_max_amount(
 }
 
 impl Runtime {
-    fn instance_client(&self, name: &InstanceName) -> Result<(String, reqwest::blocking::Client)> {
+    pub(crate) fn instance_client(
+        &self,
+        name: &InstanceName,
+    ) -> Result<(String, reqwest::blocking::Client)> {
+        self.instance_client_with_timeout(name, Duration::from_secs(300))
+    }
+
+    pub(crate) fn instance_client_with_timeout(
+        &self,
+        name: &InstanceName,
+        timeout: Duration,
+    ) -> Result<(String, reqwest::blocking::Client)> {
+        let instance = self.read_instance(name)?;
+        if instance.backend == crate::runtime::Backend::Native {
+            self.native_validate(name, &instance)?;
+        }
         let app_container = format!("{}-app", prefix(name));
-        if !container_running(&app_container)? {
+        if instance.backend == crate::runtime::Backend::Docker
+            && !container_running(&app_container)?
+        {
             bail!("environment {name} is not running; start it with `ths --name {name}`");
         }
-        let dashboard = self.read_instance(name)?.endpoints.dashboard;
+        let dashboard = instance.endpoints.dashboard;
         let client = reqwest::blocking::Client::builder()
-            .timeout(Duration::from_secs(300))
+            .no_proxy()
+            .timeout(timeout)
+            .redirect(reqwest::redirect::Policy::none())
             .build()?;
         Ok((dashboard, client))
+    }
+
+    pub fn explorer(
+        &self,
+        name: &InstanceName,
+        resource: &str,
+        id: Option<&str>,
+        json: bool,
+    ) -> Result<()> {
+        let (dashboard, client) = self.instance_client(name)?;
+        let value = explorer_data(&dashboard, &client, resource, id)
+            .with_context(|| format!("reading explorer {resource} from environment {name}"))?;
+        println!("{}", render_explorer(&value, json)?);
+        Ok(())
     }
 
     pub fn mine(&self, name: &InstanceName, blocks: u32, json: bool) -> Result<()> {
@@ -445,14 +720,39 @@ impl Runtime {
         name: &InstanceName,
         dashboard: &str,
         client: &reqwest::blocking::Client,
-        mut out: impl std::io::Write,
+        out: impl std::io::Write,
         deadline: Instant,
         blocks: u32,
         json: bool,
     ) -> Result<()> {
+        self.mine_for_intent(
+            name,
+            dashboard,
+            client,
+            out,
+            deadline,
+            blocks,
+            json,
+            &format!("mine:{blocks}"),
+        )
+    }
+
+    /// Runs a mining job under `intent`'s saved idempotency key, so a command
+    /// interrupted mid-job resumes that job instead of mining again.
+    #[allow(clippy::too_many_arguments)]
+    fn mine_for_intent(
+        &self,
+        name: &InstanceName,
+        dashboard: &str,
+        client: &reqwest::blocking::Client,
+        mut out: impl std::io::Write,
+        deadline: Instant,
+        blocks: u32,
+        json: bool,
+        intent: &str,
+    ) -> Result<()> {
         let journal = IntentJournal::open(&self.instance_dir(name), "mining")?;
-        let intent = format!("mine:{blocks}");
-        let idempotency_key = journal.key_for(&intent)?;
+        let idempotency_key = journal.key_for(intent)?;
 
         let mut job = submit_mining_job(client, dashboard, blocks, &idempotency_key, deadline)
             .with_context(|| format!("asking environment {name} to mine {blocks} blocks"))?;
@@ -529,7 +829,7 @@ impl Runtime {
         // output above is written: if that write fails, the key must still
         // survive so a retry does not start a second job for output we never
         // actually delivered.
-        journal.clear(&[(&intent, &idempotency_key)])?;
+        journal.clear(&[(intent, &idempotency_key)])?;
 
         if job.state == MiningJobState::Failed {
             bail!(job.error.unwrap_or_else(|| "mining failed".to_owned()));
@@ -651,11 +951,11 @@ impl Runtime {
         if result.status == "confirmed" && result.block_hash.is_none() {
             bail!("faucet reported confirmation without a block hash; retry the same command");
         }
-        journal.clear(&[(&intent, &idempotency_key)])?;
         if json {
             writeln!(out, "{}", serde_json::to_string_pretty(&result)?)?;
         }
         if result.status == "failed" {
+            journal.clear(&[(&intent, &idempotency_key)])?;
             bail!(
                 "faucet payment to {} failed: {}",
                 result.address,
@@ -674,6 +974,8 @@ impl Runtime {
                 writeln!(out, "Confirmed in: {block_hash}")?;
             }
         }
+        // Keep the same payment on retry if any result write failed.
+        journal.clear(&[(&intent, &idempotency_key)])?;
         Ok(())
     }
 
@@ -774,17 +1076,6 @@ impl Runtime {
                 }
             }
         }
-        if followed
-            .iter()
-            .all(|outcome| matches!(outcome, Followed::Settled(_)))
-        {
-            let settled: Vec<_> = intents
-                .iter()
-                .zip(&keys)
-                .map(|(intent, key)| (intent.as_str(), key.as_str()))
-                .collect();
-            journal.clear(&settled)?;
-        }
         if json {
             let pending: Vec<_> = pending.iter().map(|(_, value)| value).collect();
             writeln!(
@@ -801,7 +1092,7 @@ impl Runtime {
                     "Funded {} with {} ZEC ({} pool) on {name}.",
                     activity.recipient(),
                     format_zec(activity.amount_zatoshi),
-                    activity.destination_pool
+                    activity.destination_pools()
                 )?;
                 writeln!(out, "  Transaction: {}", activity.txid)?;
             }
@@ -815,6 +1106,18 @@ impl Runtime {
             for failure in &failures {
                 eprintln!("Failed to fund {failure}");
             }
+        }
+        // Release the batch together, only after its results were written.
+        if followed
+            .iter()
+            .all(|outcome| matches!(outcome, Followed::Settled(_)))
+        {
+            let settled: Vec<_> = intents
+                .iter()
+                .zip(&keys)
+                .map(|(intent, key)| (intent.as_str(), key.as_str()))
+                .collect();
+            journal.clear(&settled)?;
         }
         if failures.is_empty() && pending.is_empty() {
             Ok(())
@@ -894,6 +1197,75 @@ impl Runtime {
         )
     }
 
+    /// Pays an external Regtest address, like the dashboard's "Other address"
+    /// destination. The server validates the address and its pool.
+    #[allow(clippy::too_many_arguments)]
+    pub fn wallet_send_address(
+        &self,
+        name: &InstanceName,
+        from: u8,
+        address: &str,
+        source_pool: &str,
+        destination_pool: &str,
+        amount: TransferAmount,
+        memo: Option<&str>,
+        json: bool,
+    ) -> Result<()> {
+        let (dashboard, client) = self.instance_client(name)?;
+        self.wallet_send_address_with(
+            name,
+            &dashboard,
+            &client,
+            std::io::stdout().lock(),
+            Instant::now() + PAYMENT_WAIT,
+            from,
+            address,
+            source_pool,
+            destination_pool,
+            amount,
+            memo,
+            json,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn wallet_send_address_with(
+        &self,
+        name: &InstanceName,
+        dashboard: &str,
+        client: &reqwest::blocking::Client,
+        out: impl std::io::Write,
+        deadline: Instant,
+        from: u8,
+        address: &str,
+        source_pool: &str,
+        destination_pool: &str,
+        amount: TransferAmount,
+        memo: Option<&str>,
+        json: bool,
+    ) -> Result<()> {
+        self.submit_transfer(
+            name,
+            dashboard,
+            client,
+            out,
+            deadline,
+            from,
+            amount,
+            serde_json::json!({
+                "from_account": from,
+                "to_address": address,
+                "source_pool": source_pool,
+                "destination_pool": destination_pool,
+                "memo": memo,
+            }),
+            source_pool,
+            destination_pool,
+            memo,
+            json,
+        )
+    }
+
     /// Pays a ZIP-321 URI. The server parses it, so the CLI and the dashboard
     /// accept exactly the same URIs.
     pub fn wallet_send_uri(
@@ -930,6 +1302,33 @@ impl Runtime {
         amount: Option<TransferAmount>,
         json: bool,
     ) -> Result<()> {
+        if is_multi_payment_uri(uri) {
+            if amount.is_some() {
+                bail!(
+                    "--amount and --max apply only to a single-payment URI; each payment in this URI sets its own amount"
+                );
+            }
+            // The server parses and validates every payment, so the whole URI is
+            // the request. Its intent is saved from the payments, so a reordered or
+            // renumbered URI resumes the payment the server already claimed.
+            let body = serde_json::json!({
+                "from_account": from,
+                "source_pool": source_pool,
+                "uri": uri,
+            });
+            return self.submit_send_uri(
+                name,
+                dashboard,
+                client,
+                std::io::stdout().lock(),
+                Instant::now() + PAYMENT_WAIT,
+                from,
+                source_pool,
+                uri,
+                body,
+                json,
+            );
+        }
         let response = client
             .post(format!("{dashboard}/api/v1/zip321/parse"))
             .json(&serde_json::json!({ "uri": uri }))
@@ -1008,6 +1407,68 @@ impl Runtime {
         }
     }
 
+    /// Quotes the largest amount `from` can send. Ironwood received at the tip
+    /// has no anchor yet, so the quote leaves it out. Sending that quote would
+    /// send short, so in auto mode this mines the anchor block, as a
+    /// fixed-amount send does, and quotes again. Other modes leave mining to
+    /// the user, so the command stops and says which block it needs.
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_max_amount(
+        &self,
+        name: &InstanceName,
+        dashboard: &str,
+        client: &reqwest::blocking::Client,
+        deadline: Instant,
+        from: u8,
+        source_pool: &str,
+        destination_pool: &str,
+    ) -> Result<u64> {
+        // One more quote than anchor blocks: the last block mined still needs a
+        // quote to show whether it made the funds spendable.
+        for attempt in 0..=MAX_ANCHOR_BLOCKS {
+            let quote = quote_max(
+                client,
+                dashboard,
+                name,
+                deadline,
+                from,
+                source_pool,
+                destination_pool,
+            )?;
+            let Some(anchor_height) = quote.anchor_wait() else {
+                return max_amount(&quote, from, source_pool);
+            };
+            if mining_mode(dashboard, client, name, deadline)? != "auto" {
+                bail!(
+                    "account {from} received {} ZEC in the latest block, which becomes spendable \
+                     at block {anchor_height}; mine it with `ths mine 1` or wait for the next \
+                     block, then run this command again so --max includes it",
+                    format_zec(quote.pending_zatoshi)
+                );
+            }
+            if attempt == MAX_ANCHOR_BLOCKS {
+                break;
+            }
+            self.mine_for_intent(
+                name,
+                dashboard,
+                client,
+                std::io::sink(),
+                deadline,
+                1,
+                true,
+                &format!("anchor:{anchor_height}"),
+            )
+            .with_context(|| {
+                format!("mining anchor block {anchor_height} for account {from}'s maximum send")
+            })?;
+        }
+        bail!(
+            "account {from}'s {source_pool} funds still wait for an anchor block after mining \
+             {MAX_ANCHOR_BLOCKS} blocks; run this command again"
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn submit_max_send(
         &self,
@@ -1039,10 +1500,10 @@ impl Runtime {
         let (fingerprint, amount_zatoshi) = match saved {
             Some(saved) => saved,
             None => {
-                let amount = quote_max_amount(
-                    client,
-                    dashboard,
+                let amount = self.resolve_max_amount(
                     name,
+                    dashboard,
+                    client,
                     deadline,
                     from,
                     source_pool,
@@ -1059,7 +1520,7 @@ impl Runtime {
         body["amount_zatoshi"] = amount_zatoshi.into();
         self.submit_send_with_journal(
             &journal,
-            &fingerprint,
+            std::slice::from_ref(&fingerprint),
             name,
             dashboard,
             client,
@@ -1068,6 +1529,43 @@ impl Runtime {
             from,
             body,
             memo,
+            json,
+        )
+    }
+
+    /// Submits a batch URI under the key saved for the payments it contains, so a reordered or
+    /// renumbered URI resumes the payment the server already claimed.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn submit_send_uri(
+        &self,
+        name: &InstanceName,
+        dashboard: &str,
+        client: &reqwest::blocking::Client,
+        out: impl std::io::Write,
+        deadline: Instant,
+        from: u8,
+        source_pool: &str,
+        uri: &str,
+        body: serde_json::Value,
+        json: bool,
+    ) -> Result<()> {
+        let journal = IntentJournal::open(&self.instance_dir(name), "send")?;
+        let fingerprints = [
+            serde_json::to_string(&canonical_batch_intent(from, source_pool, uri))?,
+            // A payment still pending from an older launcher was keyed by the raw request body.
+            serde_json::to_string(&body)?,
+        ];
+        self.submit_send_with_journal(
+            &journal,
+            &fingerprints,
+            name,
+            dashboard,
+            client,
+            out,
+            deadline,
+            from,
+            body,
+            None,
             json,
         )
     }
@@ -1091,10 +1589,10 @@ impl Runtime {
         // serde_json sorts object keys, so the body before its key is added identifies the request
         // exactly: every field distinguishes intents, and an absent memo (`null`) differs from an
         // empty one.
-        let fingerprint = serde_json::to_string(&body)?;
+        let fingerprints = [serde_json::to_string(&body)?];
         self.submit_send_with_journal(
             &journal,
-            &fingerprint,
+            &fingerprints,
             name,
             dashboard,
             client,
@@ -1111,7 +1609,8 @@ impl Runtime {
     fn submit_send_with_journal(
         &self,
         journal: &IntentJournal,
-        fingerprint: &str,
+        // Candidates from most to least current; a saved payment wins over a new key.
+        fingerprints: &[String],
         name: &InstanceName,
         dashboard: &str,
         client: &reqwest::blocking::Client,
@@ -1122,7 +1621,12 @@ impl Runtime {
         memo: Option<&str>,
         json: bool,
     ) -> Result<()> {
-        let resumed = journal.read()?.contains_key(fingerprint);
+        let saved = journal.read()?;
+        let fingerprint = fingerprints
+            .iter()
+            .find(|fingerprint| saved.contains_key(*fingerprint))
+            .unwrap_or(&fingerprints[0]);
+        let resumed = saved.contains_key(fingerprint);
         let idempotency_key = journal.key_for(fingerprint)?;
         if resumed && !json {
             eprintln!("Checking the saved payment with idempotency key {idempotency_key}.");
@@ -1181,11 +1685,11 @@ impl Runtime {
                 return Err(error.context(format!("asking environment {name} to send")));
             }
         };
-        journal.clear(&[(fingerprint, &idempotency_key)])?;
         if json {
             writeln!(out, "{}", serde_json::to_string_pretty(&activity)?)?;
         }
         if activity.status == "failed" {
+            journal.clear(&[(fingerprint.as_str(), &idempotency_key)])?;
             bail!(
                 "payment from account {from} to {} failed: {}",
                 activity.recipient(),
@@ -1195,7 +1699,29 @@ impl Runtime {
                     .unwrap_or("no reason recorded")
             );
         }
-        if !json {
+        if !json && !activity.outputs.is_empty() {
+            writeln!(
+                out,
+                "Sent {} ZEC from account {} ({} pool) to {} on {name}.",
+                format_zec(activity.amount_zatoshi),
+                from,
+                activity.source_pool,
+                activity.recipient(),
+            )?;
+            for output in &activity.outputs {
+                write!(
+                    out,
+                    "  {} ZEC to {} ({} pool)",
+                    format_zec(output.amount_zatoshi),
+                    recipient(output.to_account, output.to_address.as_deref()),
+                    output.destination_pool
+                )?;
+                match &output.memo {
+                    Some(memo) => writeln!(out, ". Memo: {memo}")?,
+                    None => writeln!(out)?,
+                }
+            }
+        } else if !json {
             writeln!(
                 out,
                 "Sent {} ZEC from account {} ({} pool) to {} ({} pool) on {name}.",
@@ -1203,16 +1729,20 @@ impl Runtime {
                 from,
                 activity.source_pool,
                 activity.recipient(),
-                activity.destination_pool
+                activity.destination_pools()
             )?;
             if let Some(memo) = memo {
                 writeln!(out, "Memo: {memo}")?;
             }
+        }
+        if !json {
             writeln!(out, "Transaction: {}", activity.txid)?;
             if let Some(block_hash) = &activity.block_hash {
                 writeln!(out, "Confirmed in: {block_hash}")?;
             }
         }
+        // Keep the same payment on retry if any result write failed.
+        journal.clear(&[(fingerprint.as_str(), &idempotency_key)])?;
         Ok(())
     }
 }
@@ -1228,6 +1758,56 @@ pub(crate) fn decode_response<T: serde::de::DeserializeOwned>(
         bail!("rejected ({status}): {detail}");
     }
     response.json().context("decoding response")
+}
+
+pub(crate) fn explorer_data(
+    dashboard: &str,
+    client: &reqwest::blocking::Client,
+    resource: &str,
+    id: Option<&str>,
+) -> Result<serde_json::Value> {
+    let tip;
+    let id = match id {
+        Some(id) => id,
+        None => {
+            let status: serde_json::Value = client
+                .get(format!("{dashboard}/api/v1/status"))
+                .send()
+                .map_err(anyhow::Error::from)
+                .and_then(decode_response)?;
+            tip = status
+                .pointer("/node/bestblockhash")
+                .and_then(serde_json::Value::as_str)
+                .context("the environment did not report a node tip")?
+                .to_owned();
+            &tip
+        }
+    };
+    if matches!(id, "." | "..") {
+        bail!("invalid explorer identifier: {id:?}");
+    }
+    let mut url = reqwest::Url::parse(&format!("{dashboard}/api/v1/{resource}"))?;
+    url.path_segments_mut()
+        .map_err(|_| anyhow!("invalid dashboard URL"))?
+        .push(id);
+    client
+        .get(url)
+        .send()
+        .map_err(anyhow::Error::from)
+        .and_then(decode_response)
+}
+
+pub(crate) fn render_explorer(value: &serde_json::Value, json: bool) -> Result<String> {
+    if json {
+        return Ok(serde_json::to_string_pretty(value)?);
+    }
+    value
+        .as_object()
+        .context("expected an explorer object")?
+        .iter()
+        .map(|(key, value)| Ok(format!("{key}: {}", serde_json::to_string_pretty(value)?)))
+        .collect::<Result<Vec<_>>>()
+        .map(|lines| lines.join("\n"))
 }
 
 /// Only retries a transport-level send failure, where it is unknown whether
@@ -1304,15 +1884,32 @@ fn format_zec(zatoshi: u64) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn activity_history(
     dashboard: &str,
     client: &reqwest::blocking::Client,
     name: &InstanceName,
     limit: Option<u32>,
+    account: Option<u8>,
+    kind: Option<&str>,
+    status: Option<&str>,
+    before: Option<&str>,
 ) -> Result<Vec<serde_json::Value>> {
     let mut request = client.get(format!("{dashboard}/api/v1/activity"));
     if let Some(limit) = limit {
         request = request.query(&[("limit", limit)]);
+    }
+    if let Some(account) = account {
+        request = request.query(&[("account", account)]);
+    }
+    if let Some(kind) = kind {
+        request = request.query(&[("kind", kind)]);
+    }
+    if let Some(status) = status {
+        request = request.query(&[("status", status)]);
+    }
+    if let Some(before) = before {
+        request = request.query(&[("before", before)]);
     }
     request
         .send()
@@ -1324,15 +1921,56 @@ pub(crate) fn activity_history(
 fn activity_kind(activity: &ActivityHistoryEntry) -> &'static str {
     if activity.kind == "faucet" {
         "faucet"
+    } else if activity.direction.as_deref() == Some("incoming") {
+        "receive"
     } else {
         match (
-            activity.source_pool.as_str(),
-            activity.destination_pool.as_str(),
+            activity.source_pool.as_deref(),
+            activity.destination_pool.as_deref(),
         ) {
-            ("transparent", "ironwood") => "shield",
-            ("ironwood", "transparent") => "unshield",
+            (Some("transparent"), Some("ironwood")) => "shield",
+            (Some("ironwood"), Some("transparent")) => "unshield",
             _ => "send",
         }
+    }
+}
+
+fn activity_pool(primary: Option<&str>, pools: &[String]) -> String {
+    primary.map(str::to_owned).unwrap_or_else(|| {
+        if pools.is_empty() {
+            "unknown pool".to_owned()
+        } else {
+            pools.join("+")
+        }
+    })
+}
+
+fn activity_account(accounts: &[u8], account: Option<u8>) -> Option<String> {
+    match accounts {
+        [] => account.map(|account| format!("account {account}")),
+        [account] => Some(format!("account {account}")),
+        accounts => Some(format!(
+            "accounts {}",
+            accounts
+                .iter()
+                .map(u8::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+    }
+}
+
+fn activity_recipient(entry: &ActivityHistoryEntry) -> String {
+    let accounts = activity_account(&entry.to_accounts, entry.to_account);
+    if entry.external_addresses.is_empty() {
+        return accounts
+            .or_else(|| entry.to_address.clone())
+            .unwrap_or_else(|| "an unknown recipient".to_owned());
+    }
+    let addresses = entry.external_addresses.join(", ");
+    match accounts {
+        Some(accounts) => format!("{accounts} and {addresses}"),
+        None => addresses,
     }
 }
 
@@ -1346,15 +1984,24 @@ pub(crate) fn activity_lines(activity: &[serde_json::Value]) -> Result<String> {
         .map(|value| {
             let entry: ActivityHistoryEntry =
                 serde_json::from_value(value.clone()).context("decoding wallet activity entry")?;
+            let source_pool = activity_pool(entry.source_pool.as_deref(), &entry.source_pools);
+            let destination_pool =
+                activity_pool(entry.destination_pool.as_deref(), &entry.destination_pools);
             let source = if entry.kind == "faucet" {
-                format!("faucet ({})", entry.source_pool)
+                format!("faucet ({source_pool})")
+            } else if entry.direction.as_deref() == Some("incoming")
+                && entry.from_accounts.is_empty()
+                && entry.from_account.is_none()
+            {
+                format!("external ({source_pool})")
             } else {
-                match entry.from_account {
-                    Some(account) => format!("account {account} ({})", entry.source_pool),
-                    None => format!("unknown account ({})", entry.source_pool),
-                }
+                format!(
+                    "{} ({source_pool})",
+                    activity_account(&entry.from_accounts, entry.from_account)
+                        .unwrap_or_else(|| "unknown account".to_owned())
+                )
             };
-            let destination = recipient(entry.to_account, entry.to_address.as_deref());
+            let destination = activity_recipient(&entry);
             let mut lines = vec![
                 format!(
                     "{}  {}  {} ZEC",
@@ -1362,10 +2009,7 @@ pub(crate) fn activity_lines(activity: &[serde_json::Value]) -> Result<String> {
                     entry.status,
                     format_zec(entry.amount_zatoshi)
                 ),
-                format!(
-                    "  Route: {source} -> {destination} ({})",
-                    entry.destination_pool
-                ),
+                format!("  Route: {source} -> {destination} ({destination_pool})",),
             ];
             if !entry.txid.trim().is_empty() {
                 lines.push(format!("  Transaction: {}", entry.txid));
@@ -1376,11 +2020,154 @@ pub(crate) fn activity_lines(activity: &[serde_json::Value]) -> Result<String> {
             if let Some(error) = &entry.last_error {
                 lines.push(format!("  Error: {error}"));
             }
-            lines.push(format!("  Created: {}", entry.created_at));
+            if let Some(created_at) = &entry.created_at {
+                lines.push(format!("  Created: {created_at}"));
+            } else if let Some(height) = entry.mined_height {
+                lines.push(format!("  Mined at height: {height}"));
+            }
             Ok(lines.join("\n"))
         })
         .collect::<Result<Vec<_>>>()
         .map(|entries| entries.join("\n\n"))
+}
+
+pub(crate) fn wallet_transaction(
+    dashboard: &str,
+    client: &reqwest::blocking::Client,
+    name: &InstanceName,
+    txid: &str,
+    account: Option<u8>,
+) -> Result<serde_json::Value> {
+    let mut request = client.get(format!("{dashboard}/api/v1/transactions/{txid}/wallet"));
+    if let Some(account) = account {
+        request = request.query(&[("account", account)]);
+    }
+    request
+        .send()
+        .map_err(anyhow::Error::from)
+        .and_then(decode_response)
+        .with_context(|| format!("asking environment {name} for wallet transaction {txid}"))
+}
+
+#[derive(Deserialize)]
+struct WalletTransactionView {
+    txid: String,
+    status: String,
+    mined_height: Option<u64>,
+    confirmations: u64,
+    fee_zatoshi: Option<u64>,
+    details: String,
+    outputs: Vec<WalletTransactionOutput>,
+    spends: Vec<WalletTransactionSpend>,
+}
+
+#[derive(Deserialize)]
+struct WalletTransactionOutput {
+    pool: String,
+    index: u32,
+    value_zatoshi: u64,
+    from: Option<serde_json::Value>,
+    to: Option<serde_json::Value>,
+    to_address: Option<String>,
+    change: bool,
+    memo: Option<WalletTransactionMemo>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum WalletTransactionMemo {
+    Text(String),
+    Hex(String),
+}
+
+#[derive(Deserialize)]
+struct WalletTransactionSpend {
+    account: u8,
+    pool: String,
+    value_zatoshi: u64,
+}
+
+fn wallet_party(party: Option<&serde_json::Value>, unknown: &str) -> String {
+    match party {
+        Some(serde_json::Value::Number(account)) => format!("account {account}"),
+        Some(serde_json::Value::String(name)) => name.clone(),
+        _ => unknown.to_owned(),
+    }
+}
+
+/// `account` is the `--account` filter the view was read with, if any.
+pub(crate) fn wallet_transaction_lines(
+    value: &serde_json::Value,
+    account: Option<u8>,
+) -> Result<String> {
+    let view: WalletTransactionView =
+        serde_json::from_value(value.clone()).context("decoding wallet transaction")?;
+    let mut lines = vec![format!("Transaction: {}", view.txid)];
+    lines.push(match view.mined_height {
+        Some(height) => format!(
+            "  Status: {} at height {height} ({} confirmation{})",
+            view.status,
+            view.confirmations,
+            if view.confirmations == 1 { "" } else { "s" }
+        ),
+        None => format!("  Status: {}", view.status),
+    });
+    if view.outputs.is_empty() && view.spends.is_empty() {
+        lines.push(match account {
+            Some(account) => format!("Account {account} is not involved in this transaction."),
+            None => "No local account is involved in this transaction.".to_owned(),
+        });
+        return Ok(lines.join("\n"));
+    }
+    lines.push(match view.fee_zatoshi {
+        Some(fee) => format!("  Fee: {} ZEC", format_zec(fee)),
+        None => "  Fee: not recorded by the wallet".to_owned(),
+    });
+    lines.push(match view.details.as_str() {
+        "complete" => "  Details: complete".to_owned(),
+        "pending" => "  Details: pending. The wallet has not fetched the full transaction yet, so memos and change flags may still change.".to_owned(),
+        "unavailable" => "  Details: unavailable. The wallet could not fetch the full transaction, so memos and change flags may be missing.".to_owned(),
+        other => format!("  Details: {other}"),
+    });
+    if !view.outputs.is_empty() {
+        lines.push("Outputs:".to_owned());
+    }
+    for output in &view.outputs {
+        lines.push(format!(
+            "  {} #{}  {} -> {}  {} ZEC{}",
+            output.pool,
+            output.index,
+            wallet_party(output.from.as_ref(), "external"),
+            wallet_party(output.to.as_ref(), "external address"),
+            format_zec(output.value_zatoshi),
+            if output.change { "  (change)" } else { "" }
+        ));
+        if let Some(address) = &output.to_address {
+            lines.push(format!("    To: {address}"));
+        }
+        match &output.memo {
+            Some(WalletTransactionMemo::Text(text)) if text.is_empty() => {
+                lines.push("    Memo: (empty text)".to_owned())
+            }
+            Some(WalletTransactionMemo::Text(text)) => lines.push(format!("    Memo: {text}")),
+            Some(WalletTransactionMemo::Hex(hex)) => {
+                lines.push(format!("    Memo (not text): 0x{hex}"))
+            }
+            None => {}
+        }
+    }
+    if !view.spends.is_empty() {
+        lines.push("Spent:".to_owned());
+    }
+    for spend in &view.spends {
+        lines.push(format!(
+            "  account {}  {}  {} ZEC",
+            spend.account,
+            spend.pool,
+            format_zec(spend.value_zatoshi)
+        ));
+    }
+    Ok(lines.join("\n"))
 }
 
 pub(crate) fn render_activity_history(
@@ -1395,10 +2182,15 @@ pub(crate) fn render_activity_history(
 }
 
 impl Runtime {
+    #[allow(clippy::too_many_arguments)]
     pub fn wallet_activity(
         &self,
         name: &InstanceName,
         limit: Option<u32>,
+        account: Option<u8>,
+        kind: Option<&str>,
+        status: Option<&str>,
+        before: Option<&str>,
         json: bool,
     ) -> Result<()> {
         let (dashboard, client) = self.instance_client(name)?;
@@ -1408,10 +2200,15 @@ impl Runtime {
             &client,
             std::io::stdout().lock(),
             limit,
+            account,
+            kind,
+            status,
+            before,
             json,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn wallet_activity_with(
         &self,
         name: &InstanceName,
@@ -1419,10 +2216,33 @@ impl Runtime {
         client: &reqwest::blocking::Client,
         mut out: impl std::io::Write,
         limit: Option<u32>,
+        account: Option<u8>,
+        kind: Option<&str>,
+        status: Option<&str>,
+        before: Option<&str>,
         json: bool,
     ) -> Result<()> {
-        let activity = activity_history(dashboard, client, name, limit)?;
+        let activity = activity_history(
+            dashboard, client, name, limit, account, kind, status, before,
+        )?;
         writeln!(out, "{}", render_activity_history(&activity, json)?)?;
+        Ok(())
+    }
+
+    pub fn wallet_transaction(
+        &self,
+        name: &InstanceName,
+        txid: &str,
+        account: Option<u8>,
+        json: bool,
+    ) -> Result<()> {
+        let (dashboard, client) = self.instance_client(name)?;
+        let view = wallet_transaction(&dashboard, &client, name, txid, account)?;
+        if json {
+            println!("{}", serde_json::to_string_pretty(&view)?);
+        } else {
+            println!("{}", wallet_transaction_lines(&view, account)?);
+        }
         Ok(())
     }
 
@@ -1433,6 +2253,55 @@ impl Runtime {
             println!("{}", serde_json::to_string_pretty(&accounts)?);
         } else {
             println!("{}", balance_lines(&accounts));
+        }
+        Ok(())
+    }
+
+    pub fn wallet_quote(
+        &self,
+        name: &InstanceName,
+        from: u8,
+        source_pool: &str,
+        destination_pool: &str,
+        json: bool,
+    ) -> Result<()> {
+        let (dashboard, client) = self.instance_client(name)?;
+        self.wallet_quote_with(
+            name,
+            &dashboard,
+            &client,
+            std::io::stdout().lock(),
+            from,
+            source_pool,
+            destination_pool,
+            json,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn wallet_quote_with(
+        &self,
+        name: &InstanceName,
+        dashboard: &str,
+        client: &reqwest::blocking::Client,
+        mut out: impl std::io::Write,
+        from: u8,
+        source_pool: &str,
+        destination_pool: &str,
+        json: bool,
+    ) -> Result<()> {
+        require_wallet_ready(dashboard, client, name)?;
+        let quote = send_quote(dashboard, client, name, from, source_pool, destination_pool)?;
+        let route = RouteQuote {
+            from_account: from,
+            source_pool,
+            destination_pool,
+            quote: &quote,
+        };
+        if json {
+            writeln!(out, "{}", serde_json::to_string_pretty(&route)?)?;
+        } else {
+            writeln!(out, "{}", quote_lines(name, &route))?;
         }
         Ok(())
     }
@@ -1450,6 +2319,8 @@ pub(crate) struct Account {
 #[derive(Debug, Deserialize)]
 struct ServerStatus {
     wallet_sync: WalletSyncStatus,
+    #[serde(default)]
+    mining_mode: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1458,11 +2329,32 @@ struct WalletSyncStatus {
     error: Option<String>,
 }
 
-pub(crate) fn account_balances(
+/// The instance's mining mode. A server that predates mining modes only mined
+/// as part of payments, which is `auto`.
+fn mining_mode(
     dashboard: &str,
     client: &reqwest::blocking::Client,
     name: &InstanceName,
-) -> Result<Vec<Account>> {
+    deadline: Instant,
+) -> Result<String> {
+    let timeout = remaining(deadline)
+        .ok_or_else(|| anyhow!("timed out"))
+        .with_context(|| format!("checking the mining mode of environment {name}"))?;
+    let status: ServerStatus = client
+        .get(format!("{dashboard}/api/v1/status"))
+        .timeout(timeout)
+        .send()
+        .map_err(anyhow::Error::from)
+        .and_then(decode_response)
+        .with_context(|| format!("checking the mining mode of environment {name}"))?;
+    Ok(status.mining_mode.unwrap_or_else(|| "auto".to_owned()))
+}
+
+fn require_wallet_ready(
+    dashboard: &str,
+    client: &reqwest::blocking::Client,
+    name: &InstanceName,
+) -> Result<()> {
     let status: ServerStatus = client
         .get(format!("{dashboard}/api/v1/status"))
         .send()
@@ -1470,7 +2362,7 @@ pub(crate) fn account_balances(
         .and_then(decode_response)
         .with_context(|| format!("checking wallet sync for environment {name}"))?;
     match status.wallet_sync.state.as_str() {
-        "ready" => {}
+        "ready" => Ok(()),
         "syncing" => bail!("wallet for environment {name} is still syncing; try again later"),
         "error" => bail!(
             "wallet synchronization failed for environment {name}: {}",
@@ -1482,6 +2374,14 @@ pub(crate) fn account_balances(
         ),
         state => bail!("wallet for environment {name} has unknown sync state `{state}`"),
     }
+}
+
+pub(crate) fn account_balances(
+    dashboard: &str,
+    client: &reqwest::blocking::Client,
+    name: &InstanceName,
+) -> Result<Vec<Account>> {
+    require_wallet_ready(dashboard, client, name)?;
     client
         .get(format!("{dashboard}/api/v1/accounts"))
         .send()
@@ -1507,6 +2407,69 @@ pub(crate) fn balance_lines(accounts: &[Account]) -> String {
         .join("\n")
 }
 
+fn send_quote(
+    dashboard: &str,
+    client: &reqwest::blocking::Client,
+    name: &InstanceName,
+    from: u8,
+    source_pool: &str,
+    destination_pool: &str,
+) -> Result<SendQuote> {
+    send_quote_request(client, dashboard, from, source_pool, destination_pool)
+        .send()
+        .map_err(anyhow::Error::from)
+        .and_then(decode_response)
+        .with_context(|| {
+            format!(
+                "asking environment {name} to quote account {from} from {source_pool} to {destination_pool}"
+            )
+        })
+}
+
+#[derive(Serialize)]
+struct RouteQuote<'a> {
+    from_account: u8,
+    source_pool: &'a str,
+    destination_pool: &'a str,
+    #[serde(flatten)]
+    quote: &'a SendQuote,
+}
+
+fn quote_lines(name: &InstanceName, route: &RouteQuote) -> String {
+    let RouteQuote {
+        from_account,
+        source_pool,
+        destination_pool,
+        quote,
+    } = route;
+    let mut lines = vec![
+        format!(
+            "Maximum-spend quote for account {from_account} ({source_pool} -> {destination_pool}) on {name}"
+        ),
+        format!(
+            "  Available     {} ZEC",
+            format_zec(quote.available_zatoshi)
+        ),
+        format!("  Fee           {} ZEC", format_zec(quote.fee_zatoshi)),
+        format!("  Maximum send  {} ZEC", format_zec(quote.max_zatoshi)),
+    ];
+    if let Some(anchor_height) = quote.anchor_wait() {
+        lines.push(format!(
+            "{} ZEC received in the latest block becomes spendable at block {anchor_height}; \
+             `--max` includes it once that block is mined.",
+            format_zec(quote.pending_zatoshi)
+        ));
+    } else if quote.max_zatoshi == 0 {
+        lines.push(format!(
+            "Account {from_account} has nothing spendable in the {source_pool} pool after the fee."
+        ));
+    }
+    lines.push(
+        "This is a snapshot of the current wallet, not a reservation. Nothing was sent.".to_owned(),
+    );
+    lines.join("\n")
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct RuntimeStatus {
     pub(crate) node_height: Option<u64>,
@@ -1518,6 +2481,7 @@ pub(crate) struct RuntimeStatus {
 }
 pub(crate) fn runtime_status(endpoints: &Endpoints, timeout: Duration) -> Result<RuntimeStatus> {
     let response = reqwest::blocking::Client::builder()
+        .no_proxy()
         .timeout(timeout)
         .build()?
         .get(format!("{}/api/v1/status", endpoints.dashboard))

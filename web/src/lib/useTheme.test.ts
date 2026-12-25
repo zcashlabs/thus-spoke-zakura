@@ -54,13 +54,35 @@ describe('useTheme', () => {
       );
     });
     expect(result.current[0]).toBe('light');
+    expect(document.documentElement.getAttribute('data-theme')).toBe('light');
 
     act(() => {
       localStorage.removeItem(THEME_STORAGE_KEY);
       window.dispatchEvent(new StorageEvent('storage', { key: THEME_STORAGE_KEY, newValue: null }));
     });
     expect(result.current[0]).toBe('system');
+    expect(document.documentElement.hasAttribute('data-theme')).toBe(false);
   });
+
+  it.each(['light', 'dark', 'system'] as const)(
+    'applies %s when another tab stores it',
+    async (preference) => {
+      const { result } = await mountTheme();
+      act(() => result.current[1](preference === 'dark' ? 'light' : 'dark'));
+
+      act(() => {
+        localStorage.setItem(THEME_STORAGE_KEY, preference);
+        window.dispatchEvent(
+          new StorageEvent('storage', { key: THEME_STORAGE_KEY, newValue: preference }),
+        );
+      });
+
+      expect(result.current[0]).toBe(preference);
+      expect(document.documentElement.getAttribute('data-theme')).toBe(
+        preference === 'system' ? null : preference,
+      );
+    },
+  );
 
   it('keeps the selection when storage refuses reads and writes', async () => {
     refuseStorage('getItem');
@@ -137,12 +159,49 @@ describe('useTheme', () => {
     expect(result.current[0]).toBe('light');
   });
 
+  it('updates theme-color when the OS preference changes while following system', async () => {
+    const mediaListeners: Array<() => void> = [];
+    vi.spyOn(window, 'matchMedia').mockReturnValue({
+      matches: false,
+      media: '(prefers-color-scheme: dark)',
+      addEventListener: (_: string, fn: () => void) => mediaListeners.push(fn),
+      removeEventListener: vi.fn(),
+    } as unknown as MediaQueryList);
+
+    const meta = document.createElement('meta');
+    meta.name = 'theme-color';
+    meta.content = '#f2f0f1';
+    document.head.appendChild(meta);
+
+    await mountTheme();
+
+    // Simulate the OS switching to dark while the preference is system.
+    vi.spyOn(window, 'matchMedia').mockReturnValue({
+      matches: true,
+      media: '(prefers-color-scheme: dark)',
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    } as unknown as MediaQueryList);
+    act(() => mediaListeners.forEach((fn) => fn()));
+
+    expect(meta.content).toBe('#0e0f11');
+    document.head.removeChild(meta);
+  });
+
   it('keeps the selection when storage reads but refuses the write', async () => {
     refuseStorage('setItem');
     const { result } = await mountTheme();
 
     act(() => result.current[1]('dark'));
 
+    expect(result.current[0]).toBe('dark');
+    expect(document.documentElement.getAttribute('data-theme')).toBe('dark');
+
+    act(() => {
+      window.dispatchEvent(
+        new StorageEvent('storage', { key: THEME_STORAGE_KEY, newValue: 'light' }),
+      );
+    });
     expect(result.current[0]).toBe('dark');
     expect(document.documentElement.getAttribute('data-theme')).toBe('dark');
   });

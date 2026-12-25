@@ -1,13 +1,13 @@
 # AGENTS.md
 
-Thus Spoke Zakura runs a local Zcash Regtest environment. The `ths` launcher (`crates/ths-cli`) starts Zakura, lightwalletd, and an app container that serves `ths-server` (`crates/ths-server`) and the React dashboard (`web/`). Human-facing setup is in `CONTRIBUTING.md`; releases are in `RELEASING.md`.
+Thus Spoke Zakura runs a local Zcash Regtest environment. The `ths` launcher (`crates/ths-cli`) starts `ztreamerd` (Zakura with an embedded lightwalletd-compatible gRPC server) and an app container that serves `ths-server` (`crates/ths-server`) and the React dashboard (`web/`). Human-facing setup is in `CONTRIBUTING.md`; releases are in `RELEASING.md`.
 
 ## The book
 
 `book/` holds the documentation: how the environment is used, what each component owns, and what an API response does and does not prove. Read it before changing behaviour that it describes, and update it in the same change. `mdbook build && python3 tools/build_site.py` renders it; `python3 tests/book_links.py` checks every link.
 
-Published at <https://amiabix.github.io/thus-spoke-zakura-book/>. For reading rather than browsing, every page is also served as markdown, and
-<https://amiabix.github.io/thus-spoke-zakura-book/book.md> is the whole book in one file (about 21k tokens). <https://amiabix.github.io/thus-spoke-zakura-book/llms.txt> indexes both.
+Published at <https://ths.zypherpunk.xyz/book/>. For reading rather than browsing, every page is also served as markdown, and
+<https://ths.zypherpunk.xyz/book/book.md> is the whole book in one file (about 21k tokens). <https://ths.zypherpunk.xyz/book/llms.txt> indexes both.
 
 ## Commands
 
@@ -34,7 +34,7 @@ npm run build --prefix web
 - Run the Rust checks after changing `crates/`, and the web checks after changing `web/`.
 - Run `tests/install.sh` after changing `install.sh`.
 - Use `cargo run -p thus-spoke-zakura -- <args>` to run the launcher from source. The package is `thus-spoke-zakura`; `ths` is only the binary name.
-- Rebuild images with `cargo run -p thus-spoke-zakura -- build --dev` after changing `crates/ths-server` or `web/`. `ths` runs prebuilt Docker images and will not pick up source changes otherwise.
+- Rebuild images with `cargo run -p thus-spoke-zakura -- build --dev` after changing `crates/ths-server` or `web/`, then start with `start --docker`. `ths` runs prebuilt Docker images or native bundles and will not pick up source changes otherwise. Without `--docker`, `start` and `run` use a native bundle, which a source build must be given with `--runtime-dir`.
 - Use `THS_DEV_API=<dashboard-url> npm run dev --prefix web` for frontend work against a running instance. Get the URL from `ths endpoints`.
 - Expect `cargo test --workspace` to run without Docker. The live `activity_recovery` regression is `#[ignore]`d and needs Docker; read "Activity-recovery integration test" in `book/development.md` before running or changing it.
 
@@ -62,7 +62,7 @@ npm run build --prefix web
 Only change the following when required by the task. Explain the compatibility or release impact:
 
 - Changing exact-pinned versions (`=x.y.z`) in `crates/ths-server/Cargo.toml` or the `[patch.crates-io]` git revisions in `Cargo.toml`. The wallet crates are release candidates and must move together.
-- Changing image names or tags in `crates/ths-cli/src/runtime.rs`, `Dockerfile`, or `docker/lightwalletd.Dockerfile`.
+- Changing image names or tags in `crates/ths-cli/src/runtime/images.rs` or `Dockerfile`, or the ztreamer commit in `native/runtime.json`. The ztreamer image is also pinned in `crates/ths-server/tests/support/regtest.rs`, `.github/workflows/ci.yml`, `RELEASING.md`, and the book.
 - Adding dependencies to either crate or to `web/package.json`. Prefer the standard library, browser APIs, or existing dependencies when they already provide the required behavior.
 - Editing `.github/workflows/` or the release process.
 

@@ -67,6 +67,14 @@ impl Runtime {
         let observe = |instance: Instance, remaining: Duration| -> Result<RuntimeStatus> {
             let ownership = self.ownership_state(name)?;
             current(&instance)?;
+            let probe_started = Instant::now();
+            if instance.backend == Backend::Native {
+                self.native_validate_with_timeout(name, &instance, remaining)?;
+            }
+            let remaining = remaining.saturating_sub(probe_started.elapsed());
+            if remaining.is_zero() {
+                bail!("native status validation exceeded the settlement timeout");
+            }
             let status = read_status(&instance.endpoints, remaining)?;
             if self.ownership_state(name)? != ownership {
                 bail!("environment {name} changed owner while its status was read");
@@ -110,31 +118,40 @@ impl Runtime {
 
     pub fn run(&self, name: &InstanceName, timeout: Duration, command: &[OsString]) -> Result<u8> {
         let shutdown = Shutdown::install()?;
-        let mut context = LifecycleContext::new(LifecyclePolicy::default());
+        // The child owns stdout, so launcher progress and Docker output go to stderr.
+        let mut context = LifecycleContext::new_for_start(LifecyclePolicy::default(), true);
+        let mut ownership = self.own_start(name, &shutdown, &context)?;
+        ownership.remove_lifecycle_when_dropped();
+        let requested = || shutdown.try_interrupted();
+        // The timeout starts once Docker is reachable and the images are pulled: a first pull
+        // can take longer than the whole timeout.
+        let pulled = {
+            let docker = LifecycleDocker::production(
+                &context,
+                None,
+                context.policy.startup_docker,
+                Cancellation::Observe(&requested),
+            );
+            startup_docker_reachable(&docker, context.diagnostics_to_stderr)
+                .and_then(|()| pull_missing_images(&docker))
+        };
         let deadline = Deadline(
             Instant::now()
                 .checked_add(timeout)
                 .context("startup timeout is too large")?,
         );
         context.overall_deadline = Some(deadline);
-        host_ports(0)?;
-        let ownership = self.own_start(name, &shutdown, &context)?;
-        let prepared = {
-            let requested = || shutdown.try_interrupted();
+        let prepared = pulled.and_then(|()| {
             let docker = LifecycleDocker::production(
                 &context,
                 Some(deadline),
                 context.policy.startup_docker,
                 Cancellation::Observe(&requested),
             );
-            (|| {
-                startup_docker_reachable(&docker, false)?;
-                for image in [app_image(), lightwalletd_image(), ZAKURA_IMAGE.to_owned()] {
-                    startup_require_image(&docker, &image)?;
-                }
-                Ok(())
-            })()
-        };
+            [app_image(), ZTREAMER_IMAGE.to_owned()]
+                .iter()
+                .try_for_each(|image| startup_require_image(&docker, image))
+        });
         if let Err(error) = prepared {
             let error = ownership.session().explain(name, error);
             let failures = context.finish_helpers(Deadline::after(context.policy.cleanup));
@@ -170,7 +187,6 @@ impl Runtime {
         shutdown: &Shutdown,
         context: &LifecycleContext,
     ) -> Result<u8> {
-        host_ports(0)?;
         let ownership = self.own_start(name, shutdown, context)?;
         self.run_owned(
             name,
@@ -192,8 +208,9 @@ impl Runtime {
         host: &dyn StartHost,
         shutdown: &Shutdown,
         context: &LifecycleContext,
-        ownership: StartOwnership,
+        mut ownership: StartOwnership,
     ) -> Result<u8> {
+        ownership.remove_lifecycle_when_dropped();
         let session = ownership.session();
         let deadline = context.overall_deadline.context("missing run deadline")?;
         if deadline.expired() {
@@ -215,10 +232,19 @@ impl Runtime {
             context,
             state: CleanupGuard::Armed,
         };
-        println!("Preparing a fresh {name} environment…");
+        eprintln!("Preparing a fresh {name} environment…");
         let primary = (|| {
             let mut journal = recovery::RecoveryJournal::create(self.recovery_path(name), name)?;
-            let allocated = host.allocate(self, name, shutdown, 0, context, &mut journal)?;
+            let allocated = host.allocate(
+                self,
+                name,
+                shutdown,
+                None,
+                MiningConfig::default(),
+                DEFAULT_NU7_ACTIVATION_HEIGHT,
+                context,
+                &mut journal,
+            )?;
             if allocated.zakura_container_id.is_empty()
                 || allocated
                     .resources
@@ -243,7 +269,7 @@ impl Runtime {
                 shutdown,
                 true,
             )?;
-            println!("{name} is settled; running child command…");
+            eprintln!("{name} is settled; running child command…");
             let ready = self.mark_ready(name, session)?;
             let outcome =
                 host.run_child(command, current_dir, name, &allocated.endpoints, shutdown);
@@ -273,6 +299,11 @@ impl Runtime {
         let cleaned = host
             .delete_partial(self, name, context, Deadline::after(context.policy.cleanup))
             .and_then(CleanupReport::into_result);
+        let unlocked = ownership.finish_lifecycle();
+        let cleaned = match (cleaned, unlocked) {
+            (Ok(()), result) | (result, Ok(())) => result,
+            (Err(cleanup), Err(unlock)) => Err(anyhow!("{cleanup:#}; {unlock:#}")),
+        };
         match (primary, cleaned) {
             (Ok(ChildOutcome::Exited(code)), Ok(())) => Ok(code),
             (Ok(ChildOutcome::Signaled), Ok(())) => Ok(1),

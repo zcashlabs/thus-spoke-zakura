@@ -73,6 +73,7 @@ const BASE = {
   instance: 'dash',
   node: { chain: 'test', blocks: 104, bestblockhash: 'ab'.repeat(32), verificationprogress: 1 },
   account_count: 5,
+  mining_mode: 'auto',
   auto_mine: true,
   network: 'Regtest',
 };
@@ -114,6 +115,18 @@ describe('NetworkPage', () => {
     expect(screen.queryByText('Runtime endpoints')).not.toBeInTheDocument();
   });
 
+  it('names the exact block-production rule for each mining mode', async () => {
+    renderNetwork({ ...BASE, mining_mode: 'interval', block_time: 5 });
+    expect(await screen.findByText('Mining a block every 5 seconds')).toBeInTheDocument();
+  });
+
+  it('falls back to the legacy auto_mine flag without a mining_mode', async () => {
+    const legacy: Record<string, unknown> = { ...BASE };
+    delete legacy.mining_mode;
+    renderNetwork({ ...legacy, auto_mine: false });
+    expect(await screen.findByText('Mining only on demand')).toBeInTheDocument();
+  });
+
   it('claims all systems operational only when the node is reachable and the wallet is ready', async () => {
     renderNetwork({
       ...BASE,
@@ -132,13 +145,16 @@ describe('NetworkPage', () => {
   });
 
   it.each([
+    ['starting', 'Starting the environment'],
     ['node_unavailable', 'Waiting for Zakura'],
+    ['chain_operation', 'Chain operation in progress'],
     ['wallet_behind', 'Wallet is catching up'],
     ['wallet_error', 'Wallet synchronization failed'],
     ['wallet_syncing', 'Wallet is syncing'],
     ['lightwalletd_unavailable', 'Waiting for lightwalletd'],
     ['height_mismatch', 'Services are catching up'],
     ['chain_mismatch', 'Services disagree on the chain'],
+    ['unknown_blocker', 'Environment is not ready'],
   ])(
     'names the %s settlement blocker even when the wallet reports ready',
     async (blocker, label) => {

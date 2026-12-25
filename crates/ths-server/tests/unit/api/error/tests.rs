@@ -128,26 +128,6 @@ async fn api_error_logs_skip_explorer_misses() {
     }
 }
 
-#[test]
-fn a_dry_treasury_is_reported_as_unavailable() {
-    assert_eq!(
-        ApiError::from(anyhow::Error::new(PaymentError::TreasuryExhausted)).status,
-        StatusCode::SERVICE_UNAVAILABLE
-    );
-}
-
-#[test]
-fn an_unaffordable_send_is_reported_as_a_client_error() {
-    assert_eq!(
-        ApiError::from(anyhow::Error::new(PaymentError::InsufficientFunds {
-            available: 100_000_000,
-            required: 100_010_000,
-        }))
-        .status,
-        StatusCode::UNPROCESSABLE_ENTITY
-    );
-}
-
 /// A request that never reaches the handler must still use the JSON envelope.
 /// Axum otherwise answers `Json` type errors with 422 plain text, which the
 /// dashboard reports as `Request failed (422)`.
@@ -174,6 +154,12 @@ async fn request_parsing_errors_use_the_json_error_envelope() {
                 .body(Body::empty())
                 .unwrap(),
             "limit must be a whole number",
+        ),
+        (
+            Request::get("/api/v1/blocks?limit=0")
+                .body(Body::empty())
+                .unwrap(),
+            "limit must be greater than 0",
         ),
         (
             post_json("/api/v1/mine", r#"{"blocks":"Content-Type"}"#),

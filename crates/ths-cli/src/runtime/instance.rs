@@ -41,8 +41,18 @@ pub struct Endpoints {
     pub tls: bool,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Backend {
+    #[default]
+    Docker,
+    Native,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Instance {
+    #[serde(default)]
+    pub(crate) backend: Backend,
     pub(super) name: String,
     pub(super) version: u32,
     pub(crate) endpoints: Endpoints,
@@ -54,23 +64,29 @@ pub(crate) struct Instance {
 }
 
 impl Runtime {
-    pub fn status(&self, name: &InstanceName, json: bool) -> Result<()> {
-        let endpoints = self
-            .read_instance(name)
-            .map(|i| i.endpoints)
-            .or_else(|_| inspect_endpoints(&prefix(name)))?;
-        let running = container_running(&format!("{}-app", prefix(name)))?;
+    pub fn status(&self, name: &InstanceName, json: bool) -> Result<bool> {
+        let instance = match self.read_instance(name) {
+            Ok(instance) => instance,
+            Err(error) if self.instance_dir(name).join("native.json").exists() => {
+                return Err(error);
+            }
+            Err(_) => inspect_unrecorded_instance(name, &DockerCli)?,
+        };
+        let environment = if instance.backend == Backend::Native {
+            self.native_environment(instance)?
+        } else {
+            inspect_environment(instance, &DockerCli)?
+        };
+        let running = environment.state == "running";
         if json {
             println!(
                 "{}",
-                serde_json::to_string_pretty(
-                    &serde_json::json!({"name": name.to_string(), "running": running, "endpoints": endpoints})
-                )?
+                serde_json::to_string_pretty(&StatusOutput::from(&environment))?
             );
         } else {
-            println!("{}", status_text(name, running, &endpoints));
+            println!("{}", status_text(&environment));
         }
-        Ok(())
+        Ok(running)
     }
 
     pub fn endpoints(&self, name: &InstanceName, json: bool, env: bool) -> Result<()> {
@@ -104,6 +120,7 @@ impl Runtime {
     pub(super) fn write_instance(&self, name: &InstanceName, endpoints: &Endpoints) -> Result<()> {
         let instance = Instance {
             name: name.to_string(),
+            backend: Backend::Docker,
             version: 1,
             endpoints: endpoints.clone(),
             created_at: Some(now_unix()?),
@@ -129,7 +146,42 @@ impl Runtime {
     }
 }
 
-#[derive(Debug)]
+fn inspect_unrecorded_instance(
+    name: &InstanceName,
+    docker: &impl DockerResourceCommands,
+) -> Result<Instance> {
+    let containers = service_statuses(docker, name)?;
+    let has_owned_service = containers
+        .iter()
+        .any(|container| !matches!(container.state.as_str(), "missing" | "foreign"));
+    if !has_owned_service {
+        bail!("environment {name} is not running; start it with `ths --name {name}`");
+    }
+    Ok(Instance {
+        name: name.to_string(),
+        backend: Backend::Docker,
+        version: 1,
+        endpoints: {
+            let prefix = prefix(name);
+            // an earlier release served the lightwalletd port from its own container.
+            let lightwalletd = if containers.iter().any(|c| c.service == LEGACY_LIGHTWALLETD) {
+                format!("{prefix}-{LEGACY_LIGHTWALLETD}")
+            } else {
+                format!("{prefix}-zakura")
+            };
+            inspect_endpoints_with(
+                docker,
+                &format!("{prefix}-app"),
+                &format!("{prefix}-zakura"),
+                &lightwalletd,
+            )?
+        },
+        created_at: None,
+        session: None,
+    })
+}
+
+#[derive(Debug, Default)]
 pub(super) struct HostPorts {
     pub(super) dashboard: u16,
     pub(super) rpc: u16,
@@ -158,7 +210,11 @@ pub(super) fn host_ports(offset: u16) -> Result<HostPorts> {
 }
 
 pub(super) fn loopback_publish(host: u16, container: u16) -> String {
-    format!("127.0.0.1:{host}:{container}")
+    if host == 0 {
+        format!("127.0.0.1::{container}")
+    } else {
+        format!("127.0.0.1:{host}:{container}")
+    }
 }
 
 pub(super) fn require_free_loopback(port: u16) -> Result<()> {
@@ -167,8 +223,15 @@ pub(super) fn require_free_loopback(port: u16) -> Result<()> {
             drop(listener);
             Ok(())
         }
-        Err(_) => bail!("port {port} is already in use on 127.0.0.1"),
+        Err(_) => Err(port_in_use(port)),
     }
+}
+
+/// Fixed ports are never replaced by free ones, so the error names both ways out.
+pub(super) fn port_in_use(port: u16) -> anyhow::Error {
+    anyhow::anyhow!(
+        "port {port} is already in use on 127.0.0.1; another instance may hold it (see `ths list`), or start with a different --port-offset, such as 10"
+    )
 }
 
 pub(crate) fn prefix(name: &InstanceName) -> String {
@@ -189,15 +252,56 @@ pub(super) fn endpoints_for(ports: &HostPorts) -> Endpoints {
     }
 }
 
-pub(super) fn status_text(name: &InstanceName, running: bool, e: &Endpoints) -> String {
-    let state = if running { "running" } else { "stopped" };
-    format!("{name}: {state}\n{}", endpoint_lines(e))
-}
 pub(super) fn endpoint_lines(e: &Endpoints) -> String {
     format!(
         "  Dashboard    {}\n  Zakura RPC   {}\n  lightwalletd {}  (network={}, tls={})\n  P2P          {}",
         e.dashboard, e.rpc, e.lightwalletd, e.network, e.tls, e.p2p
     )
+}
+
+pub(super) struct InstanceLock {
+    file: File,
+    path: PathBuf,
+    remove_on_drop: bool,
+}
+
+fn lock_registry(path: &Path) -> Result<File> {
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(path)?;
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(TryLockError::WouldBlock) => bail!("instance lock registry is busy; try again"),
+            Err(TryLockError::Error(error)) => {
+                return Err(error).context("locking instance registry");
+            }
+        }
+    }
+}
+
+impl InstanceLock {
+    pub(super) fn remove_when_dropped(&mut self) {
+        self.remove_on_drop = true;
+    }
+
+    pub(super) fn finish(mut self) -> Result<()> {
+        self.remove_on_drop = false;
+        let _registry = lock_registry(&self.path.with_file_name(".registry.lock"))?;
+        match fs::remove_file(&self.path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error).context("removing the instance lock"),
+        }
+        self.file.unlock().context("releasing the instance lock")
+    }
 }
 
 /// Variables `ths run` passes to its child. `endpoints --env` prints this list.
@@ -225,10 +329,26 @@ pub(super) fn endpoint_exports(name: &InstanceName, endpoints: &Endpoints) -> St
         .join("\n")
 }
 
-pub(super) struct InstanceLock(File);
 impl Drop for InstanceLock {
     fn drop(&mut self) {
-        if let Err(error) = self.0.unlock() {
+        let registry = if self.remove_on_drop {
+            match lock_registry(&self.path.with_file_name(".registry.lock")) {
+                Ok(registry) => Some(registry),
+                Err(error) => {
+                    eprintln!("could not remove the instance lock: {error:#}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if registry.is_some()
+            && let Err(error) = fs::remove_file(&self.path)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!("could not remove the instance lock: {error}");
+        }
+        if let Err(error) = self.file.unlock() {
             eprintln!("could not release the instance lock: {error}");
         }
     }
@@ -440,7 +560,9 @@ impl Runtime {
                 let _stopping = self.mark_stopping(name)?;
                 remove_if_present(&self.session_path(name))?;
                 let _lock = self.lock_instance(name)?;
-                return cleanup();
+                let mut report = cleanup()?;
+                report.environment_found |= requested.is_some();
+                return Ok(report);
             }
             let session = self.read_session(name)?;
             if self.read_owner(name)? != claimed {
@@ -551,8 +673,8 @@ impl Runtime {
             let mut ready = self
                 .acquire(&format!("{name}.ready"), LOCK_PROBE_GRACE)?
                 .context("another command holds the readiness lock")?;
-            ready.0.set_len(0)?;
-            std::io::Write::write_all(&mut ready.0, session._session.id.as_bytes())?;
+            ready.file.set_len(0)?;
+            std::io::Write::write_all(&mut ready.file, session._session.id.as_bytes())?;
             *session.ready.lock().unwrap_or_else(PoisonError::into_inner) = Some(ready);
             Ok(())
         })()
@@ -610,7 +732,7 @@ impl Runtime {
             .is_some_and(|id| self.stop_request_path(name, &id).exists()))
     }
 
-    fn read_session(&self, name: &InstanceName) -> Result<Option<String>> {
+    pub(super) fn read_session(&self, name: &InstanceName) -> Result<Option<String>> {
         match fs::read_to_string(self.session_path(name)) {
             Ok(id) if !id.trim().is_empty() => Ok(Some(id.trim().to_owned())),
             Ok(_) => Ok(None),
@@ -633,14 +755,22 @@ impl Runtime {
     fn try_lock(&self, file_name: &str) -> Result<Option<InstanceLock>> {
         let lock_dir = self.root.join(".locks");
         fs::create_dir_all(&lock_dir)?;
+        // Serialize opening and unlinking locks so a contender cannot lock an
+        // unlinked inode while another command locks a newly created file.
+        let _registry = lock_registry(&lock_dir.join(".registry.lock"))?;
+        let path = lock_dir.join(file_name);
         let file = OpenOptions::new()
             .create(true)
             .read(true)
             .write(true)
             .truncate(false)
-            .open(lock_dir.join(file_name))?;
+            .open(&path)?;
         match file.try_lock() {
-            Ok(()) => Ok(Some(InstanceLock(file))),
+            Ok(()) => Ok(Some(InstanceLock {
+                file,
+                path,
+                remove_on_drop: false,
+            })),
             Err(TryLockError::WouldBlock) => Ok(None),
             Err(TryLockError::Error(error)) => Err(error).context("locking environment"),
         }
@@ -678,12 +808,11 @@ impl Runtime {
                 let path = entry?.path().join("instance.json");
                 if path.exists() {
                     let instance = serde_json::from_slice::<Instance>(&fs::read(&path)?)?;
-                    let name = instance.name.parse()?;
-                    let containers = SERVICES
-                        .into_iter()
-                        .map(|service| container_status(docker, &name, service))
-                        .collect::<Result<Vec<_>>>();
-                    environments.push(environment_status(instance, containers));
+                    environments.push(if instance.backend == Backend::Native {
+                        self.native_environment(instance)?
+                    } else {
+                        inspect_environment(instance, docker)?
+                    });
                 }
             }
         }
@@ -714,7 +843,64 @@ pub(super) struct EnvironmentStatus {
     pub(super) containers: Vec<ContainerStatus>,
 }
 
-pub(super) const SERVICES: [&str; 4] = ["app", "zakura", "lightwalletd", "init"];
+#[derive(Serialize)]
+pub(super) struct StatusOutput<'a> {
+    name: &'a str,
+    running: bool,
+    state: &'static str,
+    endpoints: &'a Endpoints,
+    containers: &'a [ContainerStatus],
+}
+
+impl<'a> From<&'a EnvironmentStatus> for StatusOutput<'a> {
+    fn from(environment: &'a EnvironmentStatus) -> Self {
+        Self {
+            name: &environment.instance.name,
+            running: environment.state == "running",
+            state: environment.state,
+            endpoints: &environment.instance.endpoints,
+            containers: &environment.containers,
+        }
+    }
+}
+
+pub(super) const SERVICES: [&str; 3] = ["app", "zakura", "init"];
+
+/// The separate lightwalletd container of an instance started by a release before ztreamer
+/// served lightwalletd's API from the zakura container. Such an instance can still be running
+/// when the launcher is upgraded, or be left behind by a launcher that died.
+pub(super) const LEGACY_LIGHTWALLETD: &str = "lightwalletd";
+
+/// The status of each of an instance's containers. A legacy lightwalletd container is listed
+/// before `init`, and only while it exists, so it counts towards the instance's state without
+/// changing the rows of a current instance.
+pub(super) fn service_statuses(
+    docker: &impl DockerResourceCommands,
+    name: &InstanceName,
+) -> Result<Vec<ContainerStatus>> {
+    let mut containers = SERVICES
+        .into_iter()
+        .map(|service| container_status(docker, name, service))
+        .collect::<Result<Vec<_>>>()?;
+    let legacy = container_status(docker, name, LEGACY_LIGHTWALLETD)?;
+    if legacy.state != "missing" {
+        let init = containers
+            .iter()
+            .position(|c| c.service == "init")
+            .unwrap_or(containers.len());
+        containers.insert(init, legacy);
+    }
+    Ok(containers)
+}
+
+fn inspect_environment(
+    instance: Instance,
+    docker: &impl DockerResourceCommands,
+) -> Result<EnvironmentStatus> {
+    let name = instance.name.parse()?;
+    let containers = service_statuses(docker, &name);
+    Ok(environment_status(instance, containers))
+}
 
 /// keeps an environment whose containers can't be read, such as while docker is stopped, with
 /// its live status unknown.
@@ -735,6 +921,15 @@ pub(super) fn environment_status(
         instance,
         containers,
     }
+}
+
+pub(super) fn status_text(environment: &EnvironmentStatus) -> String {
+    format!(
+        "{}: {}\n{}",
+        environment.instance.name,
+        environment.state,
+        endpoint_lines(&environment.instance.endpoints)
+    )
 }
 
 /// an environment's state from its long-running services; `init` is not one of them. a paused

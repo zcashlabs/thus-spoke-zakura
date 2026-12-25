@@ -5,6 +5,7 @@ use crate::{
     state::{WalletSyncStatus, now_unix, wallet_matches_tip},
     wallet::WALLET_BIRTHDAY_HEIGHT,
 };
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio::time::Instant;
 impl AppState {
@@ -30,30 +31,26 @@ impl AppState {
         }
         notify(self, "sync");
 
-        let result = async {
-            if let Some(target) = target_height {
-                self.0
-                    .wallet
-                    .wait_for_height(target, deadline.saturating_duration_since(Instant::now()))
-                    .await?;
+        // Each attempt reads a fresh target, so a sync that met a reorg, a rollback, or an index
+        // that briefly lagged or reported an orphaned tip converges on Zakura's current chain.
+        // Nothing here mines, broadcasts, or writes a payment journal, so retrying repeats no
+        // chain mutation.
+        let result = loop {
+            let Err(error) = self.synchronize_attempt(target_height, deadline).await else {
+                break Ok(());
+            };
+            // Return the real cause rather than a bare deadline error once no retry fits.
+            if !crate::reconcile::chain_view_changed(&error)
+                || Instant::now() + crate::reconcile::REORG_REPAIR_POLL >= deadline
+            {
+                break Err(error);
             }
-            let target = crate::reconcile::within_deadline(
-                deadline,
-                "reading the reconciliation target",
-                self.0.rpc.checkpoint(),
-            )
-            .await?;
-            if let Some(height) = target_height {
-                anyhow::ensure!(
-                    target.height >= height,
-                    "mined height is no longer canonical"
-                );
-            }
-            crate::reconcile::sync_wallet(&self.0.wallet, &self.0.rpc, &target, deadline).await?;
-            self.refresh_wallet_snapshot_until(&target, Some(deadline))
-                .await
-        }
-        .await;
+            tracing::debug!(
+                error = %format_args!("{error:#}"),
+                "retrying wallet synchronization after the chain view changed"
+            );
+            tokio::time::sleep(crate::reconcile::REORG_REPAIR_POLL).await;
+        };
 
         if let Err(error) = &result {
             let mut snapshot = self.0.wallet_snapshot.write().await;
@@ -62,6 +59,42 @@ impl AppState {
             notify(self, "sync");
         }
         result
+    }
+
+    /// One sync against Zakura's current tip: wait until the index serves it, scan to it, and
+    /// publish the snapshot. `target_height`, the height a caller just mined or observed, must
+    /// still be on the chain; its loss is final rather than retried, so a rolled-back mined
+    /// height releases the wallet lock promptly.
+    async fn synchronize_attempt(
+        &self,
+        target_height: Option<u64>,
+        deadline: Instant,
+    ) -> anyhow::Result<()> {
+        let target = crate::reconcile::within_deadline(
+            deadline,
+            "reading the reconciliation target",
+            self.0.rpc.checkpoint(),
+        )
+        .await?;
+        if let Some(height) = target_height {
+            anyhow::ensure!(
+                target.height >= height,
+                "mined height is no longer canonical"
+            );
+        }
+        // Zakura's tip can be ahead of the index right after mining or a chain change, and a
+        // scan that starts then would end short of the target.
+        self.0
+            .wallet
+            .wait_for_block(
+                &target,
+                deadline.saturating_duration_since(Instant::now()),
+                |height| self.0.rpc.canonical_hash(height),
+            )
+            .await?;
+        crate::reconcile::sync_wallet(&self.0.wallet, &self.0.rpc, &target, deadline).await?;
+        self.refresh_wallet_snapshot_until(&target, Some(deadline))
+            .await
     }
 
     pub(crate) async fn synchronize_latest(&self) -> anyhow::Result<()> {
@@ -77,7 +110,10 @@ impl AppState {
     }
 
     pub(crate) async fn sync_if_chain_advanced(&self) -> anyhow::Result<()> {
-        let observed = self.0.rpc.checkpoint().await?;
+        let (observed, lightwalletd) =
+            tokio::join!(self.0.rpc.checkpoint(), self.0.wallet.latest_checkpoint());
+        self.record_lightwalletd_reachability(lightwalletd.is_ok());
+        let observed = observed?;
         let status = self.0.wallet_snapshot.read().await.status.clone();
         let settled = wallet_matches_tip(&status, &observed);
         {
@@ -91,6 +127,18 @@ impl AppState {
         }
         Ok(())
     }
+
+    /// The status handler probes lightwalletd itself; this only tells subscribers to ask again
+    /// when the probe's answer changed while the chain stayed idle.
+    fn record_lightwalletd_reachability(&self, reachable: bool) {
+        let previous = self
+            .0
+            .lightwalletd_reachable
+            .swap(reachable, Ordering::AcqRel);
+        if previous != reachable {
+            notify(self, "sync");
+        }
+    }
 }
 
 /// a scan that reached its target stays publishable after other requests mine past it, as long as
@@ -103,12 +151,15 @@ async fn scan_is_publishable<F, Fut>(
 ) -> anyhow::Result<bool>
 where
     F: FnOnce(u32) -> Fut,
-    Fut: std::future::Future<Output = anyhow::Result<String>>,
+    Fut: std::future::Future<Output = anyhow::Result<Option<String>>>,
 {
     Ok(match scanned {
         Some(scanned) if scanned == observed => scanned.height >= target.height,
         Some(scanned) if (target.height..observed.height).contains(&scanned.height) => {
-            canonical_hash(u32::try_from(scanned.height)?).await? == scanned.hash
+            canonical_hash(u32::try_from(scanned.height)?)
+                .await?
+                .as_deref()
+                == Some(scanned.hash.as_str())
         }
         Some(_) => false,
         None => observed.height < u64::from(WALLET_BIRTHDAY_HEIGHT),
@@ -167,7 +218,7 @@ impl AppState {
             attempt.network(
                 Duration::from_secs(30),
                 "validating wallet snapshot checkpoint",
-                rpc.block_hash(height),
+                rpc.canonical_hash(height),
             )
         })
         .await?;

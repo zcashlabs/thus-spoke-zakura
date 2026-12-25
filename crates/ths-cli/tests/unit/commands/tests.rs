@@ -23,7 +23,7 @@ fn parses_wait_and_run_without_reusing_the_default_name() {
     assert!(run.name.is_none());
     assert!(matches!(
         run.command,
-        Some(Command::Run { timeout: 120, command })
+        Some(Command::Run { timeout: 120, command, .. })
             if command == [OsString::from("npm"), OsString::from("test")]
     ));
 
@@ -51,4 +51,24 @@ fn endpoints_env_rejects_json() {
         let error = run(cli).unwrap_err().to_string();
         assert!(error.contains("endpoints --env"), "{error}");
     }
+}
+
+#[test]
+fn removed_native_flag_explains_the_migration() {
+    for args in [
+        &["ths", "start", "--native"][..],
+        &["ths", "doctor", "--native"],
+        &["ths", "run", "--native", "--", "true"],
+        &["ths", "run", "--docker", "--native", "--", "true"],
+    ] {
+        let cli = Cli::try_parse_from(args).unwrap();
+        let error = run(cli).unwrap_err().to_string();
+        assert!(error.contains("--native was removed"), "{args:?}: {error}");
+    }
+    let child_flag = Cli::try_parse_from(["ths", "run", "node", "--native"]).unwrap();
+    assert!(matches!(
+        child_flag.command,
+        Some(Command::Run { native: false, command, .. })
+            if command == [OsString::from("node"), OsString::from("--native")]
+    ));
 }

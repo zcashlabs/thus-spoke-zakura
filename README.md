@@ -1,7 +1,7 @@
 # Thus Spoke Zakura 🌸
 
 Run a disposable Zcash Regtest network on your machine. `ths` starts Zakura,
-lightwalletd, and a wallet-backed dashboard in Docker.
+lightwalletd, and a wallet-backed dashboard as native processes or in Docker.
 
 ![Wallet dashboard with five development accounts](book/images/wallet.png)
 
@@ -11,14 +11,25 @@ lightwalletd, and a wallet-backed dashboard in Docker.
 
 ## Install and start
 
-On macOS or Linux (Intel or ARM), start Docker Desktop or Docker Engine. Run
-`docker version` and check that the **Server** section responds without `sudo`.
-Then install the launcher and start an instance:
+On macOS 12+ or Linux with glibc 2.35+ (Intel or ARM), install the launcher and
+its matching native runtime, then start an instance. This needs no Docker or
+Python:
 
 ```console
 curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/zcashlabs/thus-spoke-zakura/main/install.sh | sh
-ths
+ths start
 ```
+
+To run the same services in Docker instead, start Docker and add `--docker`:
+
+```console
+ths start --docker
+```
+
+`--docker` pulls any missing images first. To install only for Docker, set
+`THS_INSTALL_RUNTIME=docker` on the installer. Later commands such as
+`ths wallet` or `ths stop` find each instance's backend automatically. For a
+source checkout, see [native builds](book/development.md).
 
 Startup may take a few minutes while the chain and wallet are prepared.
 When `ths` prints `default is ready`, it opens the dashboard. Keep that terminal
@@ -43,7 +54,8 @@ Choose the dashboard steps **or** the commands for one payment of each kind.
 Running both makes additional payments. For your own application, run
 `ths endpoints --json` to get this instance's local API, Zakura RPC, and
 lightwalletd addresses. `eval "$(ths endpoints --env)"` exports the same
-variables `ths run` passes to its child. See
+variables `ths run` passes to its child. `ths rpc <METHOD>` calls that Zakura
+endpoint and prints the result. See
 [Connect your application](book/connect-an-app.md) for the request format.
 
 To test chain reorganizations, run `ths reorg --depth 3` to replace recent
@@ -53,18 +65,23 @@ blocks or `ths rollback --depth 3` to remove them. See the
 ## Stop and clean up
 
 Press Ctrl+C in the terminal running `ths`. It attempts to delete that
-instance's containers, chain, keys, and wallet data. Check the command result:
-if cleanup fails, keep its recovery files and follow the
+instance's processes or containers, chain, keys, and wallet data. Check the command result:
+if cleanup fails, keep any recovery files that exist and follow the
 [troubleshooting guide](book/troubleshooting.md).
 
 ## Documentation
 
-- [Read the book](book/README.md)
-- [Getting started](book/getting-started.md)
-- [Fund and send](book/using-the-dashboard.md)
-- [Connect your application and use the API](book/connect-an-app.md)
-- [CLI reference](book/cli.md)
-- [Develop from source and run tests](book/development.md)
-- [Troubleshooting](book/troubleshooting.md)
+- [Read the book](https://ths.zypherpunk.xyz/book/)
+- [Getting started](https://ths.zypherpunk.xyz/book/getting-started.html)
+- [Fund and send](https://ths.zypherpunk.xyz/book/using-the-dashboard.html)
+- [Connect your application and use the API](https://ths.zypherpunk.xyz/book/connect-an-app.html)
+- [CLI reference](https://ths.zypherpunk.xyz/book/cli.html)
+- [Develop from source and run tests](https://ths.zypherpunk.xyz/book/development.html)
+- [Troubleshooting](https://ths.zypherpunk.xyz/book/troubleshooting.html)
+
+Every book page is also available as Markdown by replacing `.html` with `.md`.
+Read the [whole book as Markdown](https://ths.zypherpunk.xyz/book/book.md),
+use the [Markdown index](https://ths.zypherpunk.xyz/book/llms.txt),
+or browse the [book sources](book/README.md).
 
 [Contributing](CONTRIBUTING.md) · [Releases](https://github.com/zcashlabs/thus-spoke-zakura/releases) · [MIT license](LICENSE)
