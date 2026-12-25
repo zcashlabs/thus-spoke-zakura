@@ -99,10 +99,10 @@ fn json_run_reaches_dispatch_before_runtime_discovery() {
     assert!(error.downcast_ref::<clap::Error>().is_none());
 }
 
+/// Runs `ths` against the fake docker with the reader of stdout already gone.
 #[cfg(unix)]
-#[test]
-fn binary_ends_quietly_when_the_reader_closes_stdout() {
-    use std::os::unix::{fs::PermissionsExt, process::ExitStatusExt};
+fn run_with_closed_stdout(command: &str) -> std::process::Output {
+    use std::os::unix::fs::PermissionsExt;
 
     let directory = tempfile::tempdir().unwrap();
     let docker = directory.path().join("docker");
@@ -110,8 +110,8 @@ fn binary_ends_quietly_when_the_reader_closes_stdout() {
     std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
     let (reader, writer) = std::io::pipe().unwrap();
     drop(reader);
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_ths"))
-        .arg("list")
+    std::process::Command::new(env!("CARGO_BIN_EXE_ths"))
+        .arg(command)
         .env("HOME", directory.path())
         .env("XDG_CONFIG_HOME", directory.path())
         .env(
@@ -125,8 +125,32 @@ fn binary_ends_quietly_when_the_reader_closes_stdout() {
         .stdout(writer)
         .stderr(std::process::Stdio::piped())
         .output()
-        .unwrap();
+        .unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn read_only_command_ends_quietly_when_the_reader_closes_stdout() {
+    use std::os::unix::process::ExitStatusExt;
+
+    let output = run_with_closed_stdout("list");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.signal(), Some(libc::SIGPIPE), "{stderr}");
     assert!(stderr.is_empty(), "{stderr}");
+}
+
+/// `pull` changes what is installed, so a closed reader must not end it by
+/// signal partway through its work.
+#[cfg(unix)]
+#[test]
+fn changing_command_is_not_killed_when_the_reader_closes_stdout() {
+    use std::os::unix::process::ExitStatusExt;
+
+    let output = run_with_closed_stdout("pull");
+    assert_eq!(
+        output.status.signal(),
+        None,
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
