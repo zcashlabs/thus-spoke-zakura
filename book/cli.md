@@ -242,10 +242,12 @@ ths pull
 ### `ths status [--json]`
 
 Shows the named environment's service state and endpoints. Like `ths list`, it
-checks the app, Zakura, and lightwalletd containers and reports `running`,
+checks the app and Zakura (`ztreamer`) containers and reports `running`,
 `paused`, `degraded`, `stopped`, `conflict`, or `unknown`; the one-shot `init`
-container does not decide the overall state. It exits nonzero unless the state
-is `running`. It is not `/health` or a wallet-settlement check; use `ths wait`
+container does not decide the overall state. An instance started by an
+earlier release also lists its separate `lightwalletd` container, which counts
+towards the state, so a stopped one makes the instance `degraded`. It exits
+nonzero unless the state is `running`. It is not `/health` or a wallet-settlement check; use `ths wait`
 when a script needs the node, index, and wallet settled at one tip. JSON keeps
 the existing `name`, `running`, and `endpoints` fields and adds `state` and
 `containers`.
@@ -313,12 +315,14 @@ ths rpc --yes stop
 ### `ths logs [app|zakura|lightwalletd] [-f|--follow] [--tail N | --head N]`
 
 Prints or streams logs for a service in the named environment. Defaults to the
-`app` (dashboard/server) service. Without `--tail` or `--head`, it prints
+`app` (dashboard/server) service; `lightwalletd` aliases the embedded `zakura`
+(`ztreamer`) service, except on an instance started by an earlier release,
+where it shows that instance's own `lightwalletd` container or log. Without `--tail` or `--head`, it prints
 all available Docker logs. Counts must be positive. `--head` conflicts with
 `--tail` and `--follow`; `--tail` can be combined with `--follow`. Output remains
-log text even with the global `--json` flag. App lines are plain text, without
-terminal color codes. If the reader closes the pipe, the command stops without an
-error.
+log text even with the global `--json` flag. App and node lines are plain text,
+without terminal color codes. If the reader closes the pipe, the command stops
+without an error.
 
 ```console
 ths logs                       # available logs from the app service
@@ -427,9 +431,8 @@ THS_CONFIG_DIR="$(ths doctor --json | python3 -c 'import json,sys; print(json.lo
 ths list
 ths stop                 # repeat with --name for each instance you intend to delete
 ths uninstall
-docker image rm ghcr.io/zcashlabs/thus-spoke-zakura-app:0.3.0 \
-                ghcr.io/zcashlabs/thus-spoke-zakura-lightwalletd:0.3.0 \
-                zakuracore/zakura:1.7.0
+docker image rm ghcr.io/zcashlabs/thus-spoke-zakura-app:0.5.0 \
+                ghcr.io/zcashlabs/ztreamer:sha-1213606@sha256:ad249e695d765d0253d79fc3141435b2021fe1b50d6423d3a6bd4616e8d63c0e
 ```
 
 Inspect `$THS_CONFIG_DIR` separately before deleting configuration. Retained
@@ -528,7 +531,8 @@ wallet snapshot restore: unexpired local transactions can still reserve inputs.
 The server owns admitted work after client disconnection. An error or lost
 response can follow a partial chain change; inspect the current tip before
 retrying. Neither invalidation nor replacement mining is automatically retried.
-Transient lightwalletd read failures during reorg repair are retried within the
+Transient lightwalletd read failures during reorg repair, and an index tip that
+briefly lags Zakura or still reports a removed block, are retried within the
 wallet synchronization deadline, without repeating the chain mutation.
 
 ---

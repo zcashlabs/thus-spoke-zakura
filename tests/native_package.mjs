@@ -13,27 +13,26 @@ test('native package includes executable components, web assets, pins and licens
     const output = join(dir, 'output');
     mkdirSync(bin);
     mkdirSync(web);
-    for (const name of ['zakurad', 'lightwalletd', 'ths-server']) {
+    for (const name of ['ztreamerd', 'ths-server']) {
       writeFileSync(join(bin, name), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
     }
     writeFileSync(join(web, 'index.html'), '<html>THS</html>');
     const pack = () => spawnSync(process.execPath, ['tools/package_native.mjs', bin, web, output], { encoding: 'utf8' });
-    chmodSync(join(bin, 'zakurad'), 0o644);
+    chmodSync(join(bin, 'ztreamerd'), 0o644);
     assert.notEqual(pack().status, 0);
     assert.equal(existsSync(output), false);
-    chmodSync(join(bin, 'zakurad'), 0o755);
+    chmodSync(join(bin, 'ztreamerd'), 0o755);
     const result = pack();
     assert.equal(result.status, 0, result.stderr);
     const manifest = JSON.parse(readFileSync(join(output, 'ths-runtime/manifest.json')));
     const pins = JSON.parse(readFileSync('native/runtime.json'));
     assert.equal(manifest.format, 1);
-    assert.equal(manifest.zakura_commit, pins.zakura_commit);
-    assert.equal(manifest.lightwalletd_commit, pins.lightwalletd_commit);
+    assert.equal(manifest.ztreamer_commit, pins.ztreamer_commit);
     const archive = readdirSync(output).find(name => name.endsWith('.tar.gz'));
     assert.equal(archive, `ths-runtime-${manifest.target}.tar.gz`);
     const contents = spawnSync('tar', ['-tzf', join(output, archive)], { encoding: 'utf8' });
     assert.equal(contents.status, 0, contents.stderr);
-    for (const path of ['bin/zakurad', 'bin/lightwalletd', 'bin/ths-server', 'web/index.html', 'manifest.json', 'licenses/ths', 'licenses/zakura-MIT', 'licenses/lightwalletd']) {
+    for (const path of ['bin/ztreamerd', 'bin/ths-server', 'web/index.html', 'manifest.json', 'licenses/ths', 'licenses/zakura-MIT', 'licenses/ztreamer-MIT', 'licenses/ztreamer-APACHE']) {
       assert(contents.stdout.split('\n').includes(`ths-runtime/${path}`), path);
     }
     assert(contents.stdout.trim().split('\n').every(path => path.startsWith('ths-runtime/')));

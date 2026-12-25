@@ -163,11 +163,21 @@ impl Runtime {
                 thread::sleep(Duration::from_millis(20));
             }
             drop(reservations[1].take());
+            drop(reservations[2].take());
             drop(reservations[3].take());
-            let mut node = service_command(&bundle.bin_dir.join("zakurad"), &state);
-            node.arg("--config")
+            let mut node = service_command(&bundle.bin_dir.join("ztreamerd"), &state);
+            node.arg("--zakura-config")
                 .arg(state.join("config/zakurad.toml"))
-                .arg("start");
+                .arg("--index-dir")
+                .arg(state.join("lightwalletd/index"))
+                .args([
+                    "--index-map-size",
+                    ZTREAMER_INDEX_MAP_SIZE,
+                    "--grpc-listen",
+                    &format!("127.0.0.1:{}", ports[2]),
+                    "--metrics-listen",
+                    "127.0.0.1:0",
+                ]);
             let node_id = processes.spawn("zakura", &mut node, Some(&state))?;
             processes.monitor(node_id);
             wait_listener(&mut processes, node_id, ports[1], deadline, &shutdown)?;
@@ -186,31 +196,7 @@ impl Runtime {
                 }
                 thread::sleep(Duration::from_millis(50));
             }
-            drop(reservations[2].take());
-            let mut indexer = service_command(&bundle.bin_dir.join("lightwalletd"), &state);
-            indexer
-                .args([
-                    "--no-tls-very-insecure",
-                    "--grpc-bind-addr",
-                    &format!("127.0.0.1:{}", ports[2]),
-                    "--http-bind-addr",
-                    "127.0.0.1:0",
-                    "--rpchost",
-                    "127.0.0.1",
-                    "--rpcport",
-                    &ports[1].to_string(),
-                    "--rpcuser",
-                    "unused",
-                    "--rpcpassword",
-                    "unused",
-                    "--log-file",
-                    "/dev/stdout",
-                ])
-                .arg("--data-dir")
-                .arg(state.join("lightwalletd"));
-            let indexer_id = processes.spawn("lightwalletd", &mut indexer, Some(&state))?;
-            processes.monitor(indexer_id);
-            wait_listener(&mut processes, indexer_id, ports[2], deadline, &shutdown)?;
+            wait_listener(&mut processes, node_id, ports[2], deadline, &shutdown)?;
             drop(reservations[0].take());
             let mut server = service_command(&bundle.bin_dir.join("ths-server"), &state);
             server
@@ -254,7 +240,7 @@ impl Runtime {
                 pids: [
                     ("app", server_id),
                     ("zakura", node_id),
-                    ("lightwalletd", indexer_id),
+                    ("lightwalletd", node_id),
                 ]
                 .into_iter()
                 .map(|(label, id)| (label.to_owned(), processes.pid(id)))
@@ -433,10 +419,10 @@ impl Runtime {
         tail: Option<u64>,
         head: Option<u64>,
     ) -> Result<()> {
-        let path = self
-            .instance_dir(name)
-            .join("logs")
-            .join(format!("{}.log", service.unwrap_or("app")));
+        let path = native_log_path(
+            &self.instance_dir(name).join("logs"),
+            service.unwrap_or("app"),
+        );
         let shutdown = Shutdown::install()?;
         let mut reader = BufReader::new(File::open(path)?);
         let mut text = String::new();
@@ -461,6 +447,17 @@ impl Runtime {
     }
 }
 
+/// The log file `ths logs <service>` shows. lightwalletd's API is served by the zakura process,
+/// except in an instance from an earlier release, which ran lightwalletd with its own log.
+pub(super) fn native_log_path(logs: &Path, service: &str) -> PathBuf {
+    let legacy = logs.join("lightwalletd.log");
+    match service {
+        "lightwalletd" if legacy.exists() => legacy,
+        "lightwalletd" => logs.join("zakura.log"),
+        other => logs.join(format!("{other}.log")),
+    }
+}
+
 fn service_command(binary: &Path, state: &Path) -> Command {
     let mut command = Command::new(binary);
     command
@@ -470,6 +467,8 @@ fn service_command(binary: &Path, state: &Path) -> Command {
         .env("HOME", state)
         .env("TMPDIR", state.join("tmp"))
         .env("LANG", "C")
+        // ztreamerd emits ANSI color codes without a TTY unless NO_COLOR is set.
+        .env("NO_COLOR", "1")
         .stdin(Stdio::null());
     command
 }
