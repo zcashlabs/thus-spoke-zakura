@@ -43,6 +43,11 @@ pub(crate) fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     if let Some(Command::Completions { shell }) = cli.command {
         return print_completions(shell);
     }
+    // A command that only reads leaves nothing half-done when it ends with
+    // its reader. The others keep SIGPIPE ignored and finish their work.
+    if cli.command.as_ref().is_some_and(only_reads) {
+        end_with_the_reader();
+    }
     if should_check_for_updates(&cli)
         && let Some(notice) = updater::startup_notice()
     {
@@ -275,6 +280,41 @@ pub(crate) fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     }?;
     Ok(ExitCode::SUCCESS)
 }
+
+/// Commands that change nothing in the environment or on disk. `logs` is
+/// absent because it already handles its reader leaving.
+fn only_reads(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Wait { .. }
+            | Command::Status
+            | Command::Endpoints { .. }
+            | Command::Tx { .. }
+            | Command::Block { .. }
+            | Command::List
+            | Command::Doctor { .. }
+            | Command::Wallet {
+                action: WalletCommand::Balances
+                    | WalletCommand::Activity { .. }
+                    | WalletCommand::Tx { .. }
+                    | WalletCommand::Quote { .. }
+            }
+    )
+}
+
+/// Rust starts with SIGPIPE ignored, so once the reader of `ths list | head -1`
+/// was gone the next print panicked with "failed printing to stdout". With the
+/// default disposition the process ends quietly, the way `docker logs` does.
+#[cfg(unix)]
+fn end_with_the_reader() {
+    // SAFETY: changes one signal disposition before the command starts a thread.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
+}
+
+#[cfg(not(unix))]
+fn end_with_the_reader() {}
 
 fn print_completions(shell: CompletionShell) -> anyhow::Result<ExitCode> {
     let mut script = Vec::new();
