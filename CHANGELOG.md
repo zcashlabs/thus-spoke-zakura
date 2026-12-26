@@ -4,6 +4,15 @@ For earlier releases, see [GitHub Releases](https://github.com/zcashlabs/thus-sp
 
 ## Unreleased
 
+- **Pull request previews:** A pull request can be deployed as a throwaway
+  Regtest environment that a reviewer opens in a browser. A maintainer
+  approves the exact commit with a `/preview approve` comment, the preview
+  gets its own instance, volumes, network, and loopback ports on a preview
+  host, and it is removed when the pull request closes. Pull request code
+  never runs with a deployment secret, and the removal can be run again by
+  hand.
+  [#112](https://github.com/zcashlabs/thus-spoke-zakura/issues/112)
+
 ## v0.5.1
 
 ![Thus Spoke Zakura v0.5.1 release artwork](docs/images/release-v0.5.1.png)
