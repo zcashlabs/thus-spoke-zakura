@@ -175,7 +175,10 @@ jobs:
           mkdir -p preview-artifact
           cp target/release/ths preview-artifact/ths
           docker save "ghcr.io/zcashlabs/thus-spoke-zakura-app:$version" -o preview-artifact/app.tar
-          docker save "$ztreamer" -o preview-artifact/ztreamer.tar
+          # A digest-only save loses its tag on load, and the launcher
+          # looks the image up by its full reference. Tag it first.
+          docker tag "$ztreamer" "${ztreamer%%@*}"
+          docker save "${ztreamer%%@*}" -o preview-artifact/ztreamer.tar
       - name: Upload the build
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
