@@ -92,11 +92,16 @@ jobs:
       instance: ${{ steps.plan.outputs.instance }}
     steps:
       # The tooling decides what happens, so it comes from the base branch and
-      # never from the pull request.
+      # never from the pull request. The one exception is a plain
+      # pull_request run, whose plan may only trigger the secret-less build:
+      # the deploy job never runs in a pull_request context.
       - name: Check out the trusted tooling
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: ${{ github.event.repository.default_branch }}
+          ref: >-
+            ${{ github.event_name == 'pull_request'
+              && github.event.pull_request.head.sha
+              || github.event.repository.default_branch }}
           persist-credentials: false
       - name: Decide what the payload asks for
         id: plan
@@ -182,7 +187,11 @@ jobs:
   deploy:
     name: Deploy the preview
     needs: [plan, build]
-    if: needs.plan.outputs.action == 'deploy'
+    # A plain pull_request run may build, but it may never deploy: only a
+    # trusted event with a recorded maintainer approval may reach here.
+    if: >-
+      needs.plan.outputs.action == 'deploy'
+      && github.event_name != 'pull_request'
     # This job runs on a GitHub-hosted runner and provisions a throwaway
     # machine for this pull request. It names no GitHub environment, so the
     # machine receives no secret, and the only credentials here are the provider
@@ -309,12 +318,14 @@ jobs:
           done
           scp "${ssh_opts[@]}" -r preview-artifact "ubuntu@$MACHINE_HOST:/tmp/preview-artifact"
           ssh "${ssh_opts[@]}" "ubuntu@$MACHINE_HOST" \
-            "chmod +x /tmp/preview-artifact/ths \
-            && docker load --input /tmp/preview-artifact/app.tar \
-            && docker load --input /tmp/preview-artifact/ztreamer.tar \
-            && setsid nohup /tmp/preview-artifact/ths --name '$INSTANCE' \
-              start --port-offset '$PORT_OFFSET' --no-open \
-              > /tmp/ths-preview.log 2>&1 &"
+            "INSTANCE='$INSTANCE' PORT_OFFSET='$PORT_OFFSET' bash -s" <<'REMOTE'
+            chmod +x /tmp/preview-artifact/ths
+            docker load --input /tmp/preview-artifact/app.tar
+            docker load --input /tmp/preview-artifact/ztreamer.tar
+            setsid nohup /tmp/preview-artifact/ths --name "$INSTANCE" \
+              start --port-offset "$PORT_OFFSET" --no-open \
+              > /tmp/ths-preview.log 2>&1 &
+            REMOTE
       - name: Wait for the dashboard and check that the preview answers
         env:
           INSTANCE: ${{ steps.configure.outputs.instance }}
