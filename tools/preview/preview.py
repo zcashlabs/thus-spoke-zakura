@@ -1478,7 +1478,7 @@ def provision_machine(
     label_arguments = [item for key, value in labels.items() for item in ("--label", f"{key}={value}")]
     run(
         [
-            "run", "-d", "--name", name, *label_arguments,
+            "docker", "run", "-d", "--name", name, *label_arguments,
             "-v", "/var/run/docker.sock:/var/run/docker.sock",
             "ubuntu:24.04", "sleep", "infinity",
         ]
@@ -1513,7 +1513,7 @@ def destroy_machine(
         return 1
     try:
         with contextlib.redirect_stdout(io.StringIO()):
-            run(["rm", "-f", name])
+            run(["docker", "rm", "-f", name])
     except PreviewError:
         print(f"machine {name} was not present")
         return 0
