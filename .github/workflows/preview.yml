@@ -293,9 +293,10 @@ jobs:
           # The local provider is a container on this runner host, used by
           # forks and CI. It receives the built artifact and nothing else.
           docker cp preview-artifact/ths "$MACHINE_NAME:/tmp/ths"
-          docker exec "$MACHINE_NAME" chmod +x /tmp/ths
-          docker exec -d "$MACHINE_NAME" /tmp/ths --name "$INSTANCE" \
-            start --docker --port-offset "$PORT_OFFSET" --no-open
+          docker exec "$MACHINE_NAME" bash -c \
+            "chmod +x /tmp/ths; setsid nohup /tmp/ths --name '$INSTANCE' \
+              start --docker --port-offset '$PORT_OFFSET' --no-open \
+              > /tmp/ths-start.log 2>&1 &"
       - name: Deploy to the cloud machine
         if: steps.provision.outputs.machine_provider == 'hetzner'
         env:
@@ -335,7 +336,11 @@ jobs:
           MACHINE_PROVIDER: ${{ steps.provision.outputs.machine_provider }}
         run: |
           if [ "$MACHINE_PROVIDER" = "local" ]; then
-            docker exec "$MACHINE_NAME" /tmp/ths --name "$INSTANCE" wait --timeout 300
+            if ! docker exec "$MACHINE_NAME" /tmp/ths --name "$INSTANCE" wait --timeout 300; then
+              echo "the launcher log inside the machine:" >&2
+              docker exec "$MACHINE_NAME" cat /tmp/ths-start.log >&2 || true
+              exit 1
+            fi
             docker exec "$MACHINE_NAME" /tmp/ths --name "$INSTANCE" endpoints
           else
             # The preview is only reported once it answers on the machine.
