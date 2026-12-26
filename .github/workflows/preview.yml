@@ -246,6 +246,7 @@ jobs:
           docker load --input preview-artifact/app.tar
           docker load --input preview-artifact/ztreamer.tar
           chmod +x preview-artifact/ths
+          docker images --digests | grep -E 'ztreamer|thus-spoke' || true
       - name: Stop the previous preview (local provider)
         if: steps.provision.outputs.machine_provider == 'local'
         env:
@@ -343,6 +344,8 @@ jobs:
             if ! docker exec "$MACHINE_NAME" /tmp/ths --name "$INSTANCE" wait --timeout 300; then
               echo "the launcher log inside the machine:" >&2
               docker exec "$MACHINE_NAME" cat /tmp/ths-start.log >&2 || true
+              echo "images visible inside the machine:" >&2
+              docker exec "$MACHINE_NAME" docker images --digests >&2 || true
               exit 1
             fi
             docker exec "$MACHINE_NAME" /tmp/ths --name "$INSTANCE" endpoints
