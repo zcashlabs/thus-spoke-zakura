@@ -19,6 +19,7 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.version.outputs.version }}
+      ztreamer_commit: ${{ steps.version.outputs.ztreamer_commit }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - id: version
@@ -30,20 +31,16 @@ jobs:
             echo "Tag $GITHUB_REF_NAME does not match Cargo version $version" >&2
             exit 1
           fi
+          ztreamer_commit="$(jq -r '.ztreamer_commit' native/runtime.json)"
+          test -n "$ztreamer_commit" && test "$ztreamer_commit" != "null"
           echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "ztreamer_commit=$ztreamer_commit" >> "$GITHUB_OUTPUT"
 
-  test:
+  web:
     needs: version
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - run: rustup toolchain install 1.98.0 --profile minimal --component rustfmt,clippy
-      - run: rustup default 1.98.0
-      - run: cargo fmt --all -- --check
-      - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
-      - run: cargo test --workspace
-      - run: cargo test -p thus-spoke-zakura --features release-distribution
-      - run: tests/install.sh
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24
@@ -53,9 +50,32 @@ jobs:
         working-directory: web
       - run: npm run build
         working-directory: web
+      - run: node --test tests/native_package.mjs
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: web-dist
+          path: web/dist
+          if-no-files-found: error
+          retention-days: 1
+
+  test:
+    needs: version
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de
+        with:
+          toolchain: 1.98.0
+          components: rustfmt,clippy
+      - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - run: cargo test --workspace
+      - run: cargo test -p thus-spoke-zakura --features release-distribution
+      - run: tests/install.sh
 
   launcher:
-    needs: [version, test]
+    needs: [version, web]
     strategy:
       fail-fast: false
       matrix:
@@ -71,9 +91,57 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - run: rustup toolchain install 1.98.0 --profile minimal --target "${{ matrix.target }}"
-      - run: rustup default 1.98.0
+      - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de
+        with:
+          toolchain: 1.98.0
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
+        with:
+          key: release-launcher-${{ matrix.target }}
+      - id: native-deps-cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/ths-native-prebuilt
+          key: native-deps-${{ matrix.target }}-rust-1.98.0-${{ needs.version.outputs.ztreamer_commit }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: web-dist
+          path: web/dist
       - run: cargo build --locked --release -p thus-spoke-zakura --features release-distribution --target "${{ matrix.target }}"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+      - name: Install native build dependencies
+        if: steps.native-deps-cache.outputs.cache-hit != 'true' && runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y clang libclang-dev cmake pkg-config protobuf-compiler
+      - name: Install native build dependencies
+        if: steps.native-deps-cache.outputs.cache-hit != 'true' && runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=37.0
+          archive="protoc-${version}-osx-universal_binary.zip"
+          sha256=98cdf5b2aabb6f02648b21e2940faca114997da183c758411000654990d60fce
+          curl --proto '=https' --tlsv1.2 -fsSL -o "$RUNNER_TEMP/$archive" \
+            "https://github.com/protocolbuffers/protobuf/releases/download/v${version}/${archive}"
+          echo "${sha256}  $RUNNER_TEMP/$archive" | shasum -a 256 -c -
+          mkdir -p "$HOME/.local"
+          unzip -qo "$RUNNER_TEMP/$archive" -d "$HOME/.local"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Build pinned native runtime
+        env:
+          THS_CARGO_TARGET: ${{ matrix.target }}
+          THS_NATIVE_BUILD_DIR: ${{ runner.temp }}/ths-native-build
+          THS_NATIVE_PREBUILT_DIR: ${{ runner.temp }}/ths-native-prebuilt
+          THS_WEB_DIST: ${{ github.workspace }}/web/dist
+        run: tools/build_native.sh native-dist
+      - name: Verify native runtime and wallet workflow
+        shell: bash
+        run: |
+          launcher="$PWD/target/${{ matrix.target }}/release/ths"
+          "$launcher" doctor --runtime-dir "$PWD/native-dist/ths-runtime"
+          "$launcher" --name release-smoke run --runtime-dir "$PWD/native-dist/ths-runtime" \
+            --timeout 300 -- node tests/native_smoke.mjs
       - name: Verify Linux launcher on Ubuntu 22.04 and Debian 12
         if: contains(matrix.target, 'unknown-linux-gnu')
         shell: bash
@@ -93,9 +161,14 @@ jobs:
           name: launcher-${{ matrix.target }}
           path: ths-${{ matrix.target }}.tar.gz
           if-no-files-found: error
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: native-runtime-${{ matrix.target }}
+          path: native-dist/ths-runtime-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
 
   image-platforms:
-    needs: [version, test]
+    needs: [version, test, web]
     strategy:
       fail-fast: false
       matrix:
@@ -109,18 +182,6 @@ jobs:
           - name: app
             image: ghcr.io/zcashlabs/thus-spoke-zakura-app
             file: Dockerfile
-            runner: ubuntu-24.04-arm
-            platform: linux/arm64
-            arch: arm64
-          - name: lightwalletd
-            image: ghcr.io/zcashlabs/thus-spoke-zakura-lightwalletd
-            file: docker/lightwalletd.Dockerfile
-            runner: ubuntu-24.04
-            platform: linux/amd64
-            arch: amd64
-          - name: lightwalletd
-            image: ghcr.io/zcashlabs/thus-spoke-zakura-lightwalletd
-            file: docker/lightwalletd.Dockerfile
             runner: ubuntu-24.04-arm
             platform: linux/arm64
             arch: arm64
@@ -177,8 +238,6 @@ jobs:
         include:
           - name: app
             image: ghcr.io/zcashlabs/thus-spoke-zakura-app
-          - name: lightwalletd
-            image: ghcr.io/zcashlabs/thus-spoke-zakura-lightwalletd
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -227,13 +286,18 @@ jobs:
 
   draft:
     if: github.event_name == 'push'
-    needs: [version, launcher, image-manifests]
+    needs: [version, test, web, launcher, image-manifests]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: launcher-*
+          path: dist
+          merge-multiple: true
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: native-runtime-*
           path: dist
           merge-multiple: true
       - name: Create checksums

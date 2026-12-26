@@ -1,10 +1,51 @@
 use super::accounts::derived_addresses;
+use super::address_faucet::UNKNOWN_CREATED_AT;
 use super::*;
 
 impl Store {
     pub fn initialize(&self) -> Result<()> {
+        self.create_or_migrate().map(|_| ())
+    }
+
+    /// Initializes the store for `init`. A new instance records
+    /// `nu7_activation_height`; an existing instance must already use it, because
+    /// its chain and wallet were built under the schedule it was created with.
+    pub fn initialize_instance(&self, nu7_activation_height: u32) -> Result<()> {
+        let created = self.create_or_migrate()?;
         let db = self.0.lock().unwrap();
-        db.execute_batch(
+        let stored = stored_nu7_activation_height(&db)?;
+        // Stores created before the height was configurable activated NU7 at height 1.
+        let existing = stored.or((!created).then_some(DEFAULT_NU7_ACTIVATION_HEIGHT));
+        if let Some(existing) = existing {
+            if existing != nu7_activation_height {
+                bail!(
+                    "this instance was created with NU7 activation height {existing} and cannot \
+                     change to {nu7_activation_height}; start a new instance to use another height"
+                );
+            }
+            if stored.is_some() {
+                return Ok(());
+            }
+        }
+        db.execute(
+            "INSERT INTO metadata(key, value) VALUES('nu7_activation_height', ?1)",
+            [nu7_activation_height.to_string()],
+        )?;
+        Ok(())
+    }
+
+    /// The NU7 activation height this instance was created with. Stores created
+    /// before the height was configurable record none and activated NU7 at 1.
+    pub fn nu7_activation_height(&self) -> Result<u32> {
+        let db = self.0.lock().unwrap();
+        Ok(stored_nu7_activation_height(&db)?.unwrap_or(DEFAULT_NU7_ACTIVATION_HEIGHT))
+    }
+
+    /// Creates or upgrades every table and returns whether this call created the
+    /// wallet seed, which is the moment a new instance comes into existence.
+    fn create_or_migrate(&self) -> Result<bool> {
+        let db = self.0.lock().unwrap();
+        db.execute_batch(&format!(
             r#"
             CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS accounts (
@@ -19,23 +60,60 @@ impl Store {
                 activity_id TEXT PRIMARY KEY, raw_transaction BLOB NOT NULL,
                 expiry_height INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS activity_outputs (
+                activity_id TEXT NOT NULL, position INTEGER NOT NULL, to_account INTEGER,
+                to_address TEXT, destination_pool TEXT NOT NULL,
+                amount_zatoshi INTEGER NOT NULL, memo TEXT,
+                PRIMARY KEY (activity_id, position)
+            );
             CREATE TABLE IF NOT EXISTS address_faucets (
                 key TEXT PRIMARY KEY, id TEXT UNIQUE NOT NULL, address TEXT NOT NULL,
                 amount_zatoshi INTEGER NOT NULL, txid TEXT NOT NULL DEFAULT '',
-                block_hash TEXT, status TEXT NOT NULL DEFAULT 'preparing', last_error TEXT
+                block_hash TEXT, status TEXT NOT NULL DEFAULT 'preparing', last_error TEXT,
+                created_at TEXT NOT NULL DEFAULT '{UNKNOWN_CREATED_AT}'
             );
-        "#,
-        )?;
+        "#
+        ))?;
         db.execute_batch(ACTIVITY_TABLE)?;
         add_missing_column(&db, "idempotency", "memo")?;
         add_missing_column(&db, "activity", "last_error")?;
         add_missing_column(&db, "address_faucets", "last_error")?;
+        add_address_faucets_created_at(&db)?;
         migrate_activity_recipients(&db)?;
+        db.execute_batch(ACTIVITY_ORDER_TABLE)?;
+        // Existing journals already have an immutable insertion order. Preserve
+        // it when first-seen ordering is introduced for an older database.
+        db.execute(
+            "INSERT OR IGNORE INTO activity_order(activity_id)
+             SELECT id FROM activity ORDER BY rowid ASC",
+            [],
+        )?;
+        // An external payment predating the `created_at` column (and so this
+        // merged feed) is backfilled with an explicit negative sequence,
+        // always older than any positive, autoincremented sequence already
+        // assigned above or earlier on a prior startup. Ordering the two
+        // statements would not be enough on its own: on an instance that
+        // already ran before address faucets joined this table,
+        // `activity_order` already holds rows, so a plain autoincremented
+        // backfill would still give these older payments the newest
+        // sequence numbers. A payment created after the column exists
+        // always carries a real `created_at` and is excluded here, so it
+        // gets a normal sequence the first time `/api/v1/activity` reads it,
+        // same as any other new activity.
+        db.execute(
+            &format!(
+                "INSERT OR IGNORE INTO activity_order(sequence,activity_id)
+                 SELECT -ROW_NUMBER() OVER (ORDER BY rowid DESC), id FROM address_faucets
+                 WHERE created_at = '{UNKNOWN_CREATED_AT}'"
+            ),
+            [],
+        )?;
         let stored_seed = db
             .query_row("SELECT value FROM metadata WHERE key='seed'", [], |r| {
                 r.get::<_, String>(0)
             })
             .optional()?;
+        let created = stored_seed.is_none();
         let seed = if let Some(seed) = stored_seed {
             hex::decode(seed).context("invalid wallet seed")?
         } else {
@@ -57,7 +135,7 @@ impl Store {
             let (ua, taddr) = derived_addresses(&seed, id)?;
             db.execute("INSERT OR IGNORE INTO accounts(id,name,unified_address,transparent_address) VALUES(?1,?2,?3,?4)", params![id, format!("Account {id}"), ua, taddr])?;
         }
-        Ok(())
+        Ok(created)
     }
 
     pub fn seed(&self) -> Result<String> {
@@ -79,6 +157,21 @@ impl Store {
     }
 }
 
+fn stored_nu7_activation_height(db: &Connection) -> Result<Option<u32>> {
+    db.query_row(
+        "SELECT value FROM metadata WHERE key='nu7_activation_height'",
+        [],
+        |r| r.get::<_, String>(0),
+    )
+    .optional()?
+    .map(|value| {
+        value
+            .parse()
+            .with_context(|| format!("invalid stored NU7 activation height {value:?}"))
+    })
+    .transpose()
+}
+
 fn add_missing_column(db: &Connection, table: &str, column: &str) -> Result<()> {
     let exists = db
         .prepare(&format!("PRAGMA table_info({table})"))?
@@ -92,12 +185,45 @@ fn add_missing_column(db: &Connection, table: &str, column: &str) -> Result<()> 
     Ok(())
 }
 
+/// Rows created before this column existed predate per-row creation times.
+/// SQLite refuses a non-constant `ADD COLUMN` default (`CURRENT_TIMESTAMP`)
+/// once the table holds rows, so backfill the `UNKNOWN_CREATED_AT` sentinel
+/// instead: the activity feed reports it as an unknown time rather than a
+/// real one, and treats it as older than anything already sequenced (see
+/// the `activity_order` backfill below). Every insert going forward
+/// supplies a real `created_at` explicitly, so this default otherwise only
+/// matters for this one-time backfill.
+fn add_address_faucets_created_at(db: &Connection) -> Result<()> {
+    let exists = db
+        .prepare("PRAGMA table_info(address_faucets)")?
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .iter()
+        .any(|existing| existing == "created_at");
+    if !exists {
+        db.execute(
+            &format!(
+                "ALTER TABLE address_faucets ADD COLUMN created_at TEXT NOT NULL DEFAULT '{UNKNOWN_CREATED_AT}'"
+            ),
+            [],
+        )?;
+    }
+    Ok(())
+}
+
 const ACTIVITY_TABLE: &str = r#"
     CREATE TABLE IF NOT EXISTS activity (
         id TEXT PRIMARY KEY, kind TEXT NOT NULL, from_account INTEGER, to_account INTEGER,
         to_address TEXT, source_pool TEXT NOT NULL, destination_pool TEXT NOT NULL,
         amount_zatoshi INTEGER NOT NULL, txid TEXT NOT NULL, block_hash TEXT, status TEXT NOT NULL,
         created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, last_error TEXT
+    );
+"#;
+
+const ACTIVITY_ORDER_TABLE: &str = r#"
+    CREATE TABLE IF NOT EXISTS activity_order (
+        sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+        activity_id TEXT NOT NULL UNIQUE
     );
 "#;
 

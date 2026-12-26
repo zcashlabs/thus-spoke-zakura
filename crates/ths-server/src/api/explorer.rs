@@ -1,10 +1,12 @@
 use super::error::{ApiError, ApiPath, ApiQuery, ApiResult, not_found};
+use crate::db::USER_ACCOUNT_COUNT;
 use crate::network::regtest_network;
 use crate::state::AppState;
 use axum::{Json, extract::State, http::StatusCode};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use zcash_keys::address::Address;
+use zcash_protocol::TxId;
 pub(crate) async fn block(
     State(state): State<AppState>,
     ApiPath(id): ApiPath<String>,
@@ -50,13 +52,16 @@ pub(crate) async fn blocks(
     State(state): State<AppState>,
     ApiQuery(query): ApiQuery<BlocksQuery>,
 ) -> ApiResult<Json<Value>> {
+    let limit = query.limit.unwrap_or(20).min(50) as u64;
+    if limit == 0 {
+        return Err(ApiError::bad_request("limit must be greater than 0"));
+    }
     let info = state.0.rpc.chain_info().await?;
     let end = query.before.unwrap_or(info.blocks).min(info.blocks);
-    let limit = query.limit.unwrap_or(20).clamp(1, 50) as u64;
     let start = end.saturating_sub(limit.saturating_sub(1));
     let mut page = Vec::new();
     for height in (start..=end).rev() {
-        page.push(state.0.rpc.block(&height.to_string()).await?);
+        page.push(state.0.rpc.block_summary(&height.to_string()).await?);
     }
     Ok(Json(
         json!({"blocks":page,"next_before":start.checked_sub(1)}),
@@ -156,6 +161,74 @@ pub(crate) async fn transaction(
     }
     Ok(Json(tx))
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct WalletTransactionQuery {
+    account: Option<i64>,
+}
+
+/// Parses a transaction ID in the byte-reversed hex form Zakura and the
+/// dashboard display.
+fn parse_txid(txid: &str) -> Option<TxId> {
+    let mut bytes: [u8; 32] = hex::decode(txid).ok()?.try_into().ok()?;
+    bytes.reverse();
+    Some(TxId::from_bytes(bytes))
+}
+
+/// What the local wallet recorded about one transaction for the development
+/// accounts: outputs, change, memos, spends and fee. Public chain data comes
+/// from `transaction`.
+pub(crate) async fn wallet_transaction(
+    State(state): State<AppState>,
+    ApiPath(txid): ApiPath<String>,
+    ApiQuery(query): ApiQuery<WalletTransactionQuery>,
+) -> ApiResult<Json<Value>> {
+    let account = query
+        .account
+        .map(|account| {
+            u8::try_from(account)
+                .ok()
+                .filter(|account| (1..=USER_ACCOUNT_COUNT).contains(account))
+                .ok_or_else(|| {
+                    ApiError::bad_request("account must be a development account from 1 to 5")
+                })
+        })
+        .transpose()?;
+    let not_found_error = || ApiError {
+        status: StatusCode::NOT_FOUND,
+        message: NO_TRANSACTION.into(),
+    };
+    let id = parse_txid(&txid).ok_or_else(not_found_error)?;
+    // Zakura answers with lowercase hex, whatever case the caller used.
+    let txid = id.to_string();
+    let tx = state
+        .0
+        .rpc
+        .lookup_transaction(&txid)
+        .await?
+        .ok_or_else(not_found_error)?;
+    // Zakura omits confirmations for a mempool transaction.
+    let confirmations = tx
+        .get("confirmations")
+        .and_then(Value::as_i64)
+        .filter(|confirmations| *confirmations > 0);
+    let mined_height = confirmations.and_then(|_| tx.get("height").and_then(Value::as_u64));
+    let mut view = state.0.wallet.wallet_transaction(id).await?;
+    if let Some(account) = account {
+        view = view.for_account(account);
+    }
+    Ok(Json(json!({
+        "txid": txid,
+        "status": if mined_height.is_some() { "confirmed" } else { "pending" },
+        "mined_height": mined_height,
+        "confirmations": confirmations.unwrap_or(0),
+        "fee_zatoshi": view.fee_zatoshi,
+        "details": view.details,
+        "outputs": view.outputs,
+        "spends": view.spends,
+    })))
+}
+
 pub(crate) async fn mempool(State(state): State<AppState>) -> ApiResult<Json<Value>> {
     Ok(Json(json!({"transactions":state.0.rpc.mempool().await?})))
 }
@@ -179,7 +252,18 @@ pub(crate) async fn search(
     State(state): State<AppState>,
     ApiQuery(query): ApiQuery<SearchQuery>,
 ) -> ApiResult<Json<Value>> {
-    if query.q.starts_with('t') {
+    // An empty value is not a height, hash, transaction id, or address.
+    // Asking Zakura would report that client mistake as a node failure.
+    let q = query.q.trim();
+    if q.is_empty() {
+        return Err(ApiError::bad_request(
+            "q must be a block height, block hash, transaction id, or transparent address",
+        ));
+    }
+    // Trim only to choose the address path. The raw query is what gets
+    // validated there, so an address with surrounding whitespace stays a
+    // client error instead of reaching `getaddressbalance`.
+    if q.starts_with('t') {
         return address(State(state), ApiPath(query.q)).await;
     }
     // Only a 64-character hash can also be a txid; anything else is answered by the block lookup.
@@ -207,8 +291,14 @@ pub(crate) const NO_TRANSACTION: &str =
     "No transaction with that ID on this chain. It may not have been mined yet.";
 const NO_BLOCK_OR_TRANSACTION: &str = "No block or transaction on this chain has that hash.";
 
-/// Zakura answers an unknown or unparseable block or transaction with -5 or -8.
 fn require_transparent_address(value: &str) -> ApiResult<()> {
+    // `Address::decode` trims, so a trailing newline would be accepted and
+    // then fail when the raw value is sent to Zakura.
+    if value.trim() != value {
+        return Err(ApiError::bad_request(
+            "address must not have leading or trailing whitespace",
+        ));
+    }
     match Address::decode(&regtest_network(), value) {
         Some(Address::Transparent(_)) => Ok(()),
         _ => Err(ApiError::bad_request(

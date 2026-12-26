@@ -41,8 +41,18 @@ pub struct Endpoints {
     pub tls: bool,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Backend {
+    #[default]
+    Docker,
+    Native,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Instance {
+    #[serde(default)]
+    pub(crate) backend: Backend,
     pub(super) name: String,
     pub(super) version: u32,
     pub(crate) endpoints: Endpoints,
@@ -55,10 +65,18 @@ pub(crate) struct Instance {
 
 impl Runtime {
     pub fn status(&self, name: &InstanceName, json: bool) -> Result<bool> {
-        let instance = self
-            .read_instance(name)
-            .or_else(|_| inspect_unrecorded_instance(name, &DockerCli))?;
-        let environment = inspect_environment(instance, &DockerCli)?;
+        let instance = match self.read_instance(name) {
+            Ok(instance) => instance,
+            Err(error) if self.instance_dir(name).join("native.json").exists() => {
+                return Err(error);
+            }
+            Err(_) => inspect_unrecorded_instance(name, &DockerCli)?,
+        };
+        let environment = if instance.backend == Backend::Native {
+            self.native_environment(instance)?
+        } else {
+            inspect_environment(instance, &DockerCli)?
+        };
         let running = environment.state == "running";
         if json {
             println!(
@@ -102,6 +120,7 @@ impl Runtime {
     pub(super) fn write_instance(&self, name: &InstanceName, endpoints: &Endpoints) -> Result<()> {
         let instance = Instance {
             name: name.to_string(),
+            backend: Backend::Docker,
             version: 1,
             endpoints: endpoints.clone(),
             created_at: Some(now_unix()?),
@@ -131,10 +150,7 @@ fn inspect_unrecorded_instance(
     name: &InstanceName,
     docker: &impl DockerResourceCommands,
 ) -> Result<Instance> {
-    let containers = SERVICES
-        .into_iter()
-        .map(|service| container_status(docker, name, service))
-        .collect::<Result<Vec<_>>>()?;
+    let containers = service_statuses(docker, name)?;
     let has_owned_service = containers
         .iter()
         .any(|container| !matches!(container.state.as_str(), "missing" | "foreign"));
@@ -143,8 +159,23 @@ fn inspect_unrecorded_instance(
     }
     Ok(Instance {
         name: name.to_string(),
+        backend: Backend::Docker,
         version: 1,
-        endpoints: inspect_endpoints(&prefix(name))?,
+        endpoints: {
+            let prefix = prefix(name);
+            // an earlier release served the lightwalletd port from its own container.
+            let lightwalletd = if containers.iter().any(|c| c.service == LEGACY_LIGHTWALLETD) {
+                format!("{prefix}-{LEGACY_LIGHTWALLETD}")
+            } else {
+                format!("{prefix}-zakura")
+            };
+            inspect_endpoints_with(
+                docker,
+                &format!("{prefix}-app"),
+                &format!("{prefix}-zakura"),
+                &lightwalletd,
+            )?
+        },
         created_at: None,
         session: None,
     })
@@ -192,8 +223,15 @@ pub(super) fn require_free_loopback(port: u16) -> Result<()> {
             drop(listener);
             Ok(())
         }
-        Err(_) => bail!("port {port} is already in use on 127.0.0.1"),
+        Err(_) => Err(port_in_use(port)),
     }
+}
+
+/// Fixed ports are never replaced by free ones, so the error names both ways out.
+pub(super) fn port_in_use(port: u16) -> anyhow::Error {
+    anyhow::anyhow!(
+        "port {port} is already in use on 127.0.0.1; another instance may hold it (see `ths list`), or start with a different --port-offset, such as 10"
+    )
 }
 
 pub(crate) fn prefix(name: &InstanceName) -> String {
@@ -694,7 +732,7 @@ impl Runtime {
             .is_some_and(|id| self.stop_request_path(name, &id).exists()))
     }
 
-    fn read_session(&self, name: &InstanceName) -> Result<Option<String>> {
+    pub(super) fn read_session(&self, name: &InstanceName) -> Result<Option<String>> {
         match fs::read_to_string(self.session_path(name)) {
             Ok(id) if !id.trim().is_empty() => Ok(Some(id.trim().to_owned())),
             Ok(_) => Ok(None),
@@ -770,7 +808,11 @@ impl Runtime {
                 let path = entry?.path().join("instance.json");
                 if path.exists() {
                     let instance = serde_json::from_slice::<Instance>(&fs::read(&path)?)?;
-                    environments.push(inspect_environment(instance, docker)?);
+                    environments.push(if instance.backend == Backend::Native {
+                        self.native_environment(instance)?
+                    } else {
+                        inspect_environment(instance, docker)?
+                    });
                 }
             }
         }
@@ -822,17 +864,41 @@ impl<'a> From<&'a EnvironmentStatus> for StatusOutput<'a> {
     }
 }
 
-pub(super) const SERVICES: [&str; 4] = ["app", "zakura", "lightwalletd", "init"];
+pub(super) const SERVICES: [&str; 3] = ["app", "zakura", "init"];
+
+/// The separate lightwalletd container of an instance started by a release before ztreamer
+/// served lightwalletd's API from the zakura container. Such an instance can still be running
+/// when the launcher is upgraded, or be left behind by a launcher that died.
+pub(super) const LEGACY_LIGHTWALLETD: &str = "lightwalletd";
+
+/// The status of each of an instance's containers. A legacy lightwalletd container is listed
+/// before `init`, and only while it exists, so it counts towards the instance's state without
+/// changing the rows of a current instance.
+pub(super) fn service_statuses(
+    docker: &impl DockerResourceCommands,
+    name: &InstanceName,
+) -> Result<Vec<ContainerStatus>> {
+    let mut containers = SERVICES
+        .into_iter()
+        .map(|service| container_status(docker, name, service))
+        .collect::<Result<Vec<_>>>()?;
+    let legacy = container_status(docker, name, LEGACY_LIGHTWALLETD)?;
+    if legacy.state != "missing" {
+        let init = containers
+            .iter()
+            .position(|c| c.service == "init")
+            .unwrap_or(containers.len());
+        containers.insert(init, legacy);
+    }
+    Ok(containers)
+}
 
 fn inspect_environment(
     instance: Instance,
     docker: &impl DockerResourceCommands,
 ) -> Result<EnvironmentStatus> {
     let name = instance.name.parse()?;
-    let containers = SERVICES
-        .into_iter()
-        .map(|service| container_status(docker, &name, service))
-        .collect::<Result<Vec<_>>>();
+    let containers = service_statuses(docker, &name);
     Ok(environment_status(instance, containers))
 }
 

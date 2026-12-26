@@ -1,6 +1,37 @@
 use super::*;
 
 #[test]
+fn run_and_wait_require_positive_timeouts() {
+    for args in [
+        &["ths", "run", "--timeout", "0", "--", "true"][..],
+        &["ths", "wait", "--timeout", "0"],
+        &["ths", "start", "--timeout", "0"],
+    ] {
+        let error = match Cli::try_parse_from(args) {
+            Ok(_) => panic!("accepted {args:?}"),
+            Err(error) => error,
+        };
+        let message = error.to_string();
+        assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
+        assert!(message.contains("not in 1.."), "{message}");
+        assert!(!message.contains("Docker"), "{message}");
+    }
+
+    let run = Cli::try_parse_from(["ths", "run", "--timeout", "1", "--", "true"]).unwrap();
+    assert!(matches!(run.command, Some(Command::Run { timeout: 1, .. })));
+    let wait = Cli::try_parse_from(["ths", "wait", "--timeout", "1"]).unwrap();
+    assert!(matches!(wait.command, Some(Command::Wait { timeout: 1 })));
+
+    let run = Cli::try_parse_from(["ths", "run", "--", "true"]).unwrap();
+    assert!(matches!(
+        run.command,
+        Some(Command::Run { timeout: 120, .. })
+    ));
+    let wait = Cli::try_parse_from(["ths", "wait"]).unwrap();
+    assert!(matches!(wait.command, Some(Command::Wait { timeout: 120 })));
+}
+
+#[test]
 fn parses_explorer_commands_with_global_options() {
     for args in [
         vec!["ths", "--name", "alice", "--json", "tx", "txid"],
@@ -118,10 +149,13 @@ fn separates_building_from_starting() {
         cli.command,
         Some(Command::Start {
             no_open: false,
-            port_offset: 10,
+            free_ports: false,
+            port_offset: Some(10),
             block_time: None,
             mine_on_mempool: false,
             no_auto_mine: false,
+            nu7_height: 1,
+            ..
         })
     ));
 
@@ -139,6 +173,32 @@ fn separates_building_from_starting() {
         cli.command,
         Some(Command::Endpoints { env: true })
     ));
+}
+
+#[test]
+fn start_chooses_fixed_defaults_free_ports_or_one_offset() {
+    let cli = Cli::try_parse_from(["ths", "start"]).unwrap();
+    assert!(matches!(
+        cli.command,
+        Some(Command::Start {
+            free_ports: false,
+            port_offset: None,
+            ..
+        })
+    ));
+
+    let cli = Cli::try_parse_from(["ths", "start", "--free-ports"]).unwrap();
+    assert!(matches!(
+        cli.command,
+        Some(Command::Start {
+            free_ports: true,
+            port_offset: None,
+            ..
+        })
+    ));
+
+    // Free ports and an offset both decide the host ports, so they are exclusive.
+    assert!(Cli::try_parse_from(["ths", "start", "--free-ports", "--port-offset", "10"]).is_err());
 }
 
 #[test]
@@ -183,6 +243,30 @@ fn start_selects_one_mining_mode() {
     );
     assert!(Cli::try_parse_from(["ths", "start", "--block-time", "2", "--no-auto-mine"]).is_err());
     assert!(Cli::try_parse_from(["ths", "start", "--mine-on-mempool", "--no-auto-mine"]).is_err());
+}
+
+#[test]
+fn start_selects_the_nu7_activation_height_and_defaults_to_one() {
+    let cli = Cli::try_parse_from(["ths", "start"]).unwrap();
+    assert!(matches!(
+        cli.command,
+        Some(Command::Start { nu7_height: 1, .. })
+    ));
+
+    let cli =
+        Cli::try_parse_from(["ths", "start", "--nu7-height", "150", "--no-auto-mine"]).unwrap();
+    assert!(matches!(
+        cli.command,
+        Some(Command::Start {
+            nu7_height: 150,
+            no_auto_mine: true,
+            ..
+        })
+    ));
+
+    // Genesis cannot carry an upgrade, so the earliest activation is block 1.
+    assert!(Cli::try_parse_from(["ths", "start", "--nu7-height", "0"]).is_err());
+    assert!(Cli::try_parse_from(["ths", "start", "--nu7-height", "later"]).is_err());
 }
 
 #[test]
@@ -347,7 +431,14 @@ fn parses_wallet_activity_flags_and_rejects_invalid_limits() {
     assert!(matches!(
         cli.command,
         Some(Command::Wallet {
-            action: WalletCommand::Activity { limit: None }
+            action: WalletCommand::Activity {
+                limit: None,
+                account: None,
+                kind: None,
+                status: None,
+                before: None,
+                watch: false,
+            }
         })
     ));
 
@@ -357,7 +448,30 @@ fn parses_wallet_activity_flags_and_rejects_invalid_limits() {
     assert!(matches!(
         cli.command,
         Some(Command::Wallet {
-            action: WalletCommand::Activity { limit: Some(20) }
+            action: WalletCommand::Activity {
+                limit: Some(20),
+                account: None,
+                kind: None,
+                status: None,
+                before: None,
+                watch: false,
+            }
+        })
+    ));
+
+    let cli =
+        Cli::try_parse_from(["ths", "wallet", "activity", "--watch", "--limit", "10"]).unwrap();
+    assert!(matches!(
+        cli.command,
+        Some(Command::Wallet {
+            action: WalletCommand::Activity {
+                limit: Some(10),
+                account: None,
+                kind: None,
+                status: None,
+                before: None,
+                watch: true,
+            }
         })
     ));
 
@@ -365,6 +479,61 @@ fn parses_wallet_activity_flags_and_rejects_invalid_limits() {
         assert!(
             Cli::try_parse_from(["ths", "wallet", "activity", "--limit", limit]).is_err(),
             "accepted activity limit {limit}"
+        );
+    }
+}
+
+#[test]
+fn parses_wallet_activity_filters_and_rejects_invalid_values() {
+    let cli = Cli::try_parse_from([
+        "ths",
+        "wallet",
+        "activity",
+        "--limit",
+        "10",
+        "--account",
+        "3",
+        "--kind",
+        "faucet",
+        "--status",
+        "confirmed",
+        "--before",
+        "wallet:send:abc",
+        "--json",
+    ])
+    .unwrap();
+    assert!(cli.json);
+    assert!(matches!(
+        cli.command,
+        Some(Command::Wallet {
+            action: WalletCommand::Activity {
+                limit: Some(10),
+                account: Some(3),
+                kind: Some(ActivityKind::Faucet),
+                status: Some(ActivityStatus::Confirmed),
+                before: Some(before),
+                watch: false,
+            }
+        }) if before == "wallet:send:abc"
+    ));
+
+    for args in [
+        vec!["ths", "wallet", "activity", "--account", "0"],
+        vec!["ths", "wallet", "activity", "--account", "6"],
+        vec!["ths", "wallet", "activity", "--kind", "receive"],
+        vec!["ths", "wallet", "activity", "--status", "unknown"],
+        vec![
+            "ths",
+            "wallet",
+            "activity",
+            "--before",
+            "wallet:send:abc",
+            "--watch",
+        ],
+    ] {
+        assert!(
+            Cli::try_parse_from(args.clone()).is_err(),
+            "accepted {args:?}"
         );
     }
 }
@@ -592,5 +761,101 @@ fn send_to_address_excludes_other_destinations() {
         &[][..],
     ] {
         assert!(send(conflicting).is_err(), "{conflicting:?}");
+    }
+}
+
+#[test]
+fn wallet_tx_takes_a_transaction_id_and_an_optional_account() {
+    let txid = "AB".repeat(32);
+    let cli = Cli::try_parse_from(["ths", "wallet", "tx", &txid, "--account", "2"]).unwrap();
+    let Some(Command::Wallet {
+        action: WalletCommand::Tx { txid, account },
+    }) = cli.command
+    else {
+        panic!("expected wallet tx");
+    };
+    assert_eq!(txid, "ab".repeat(32));
+    assert_eq!(account, Some(2));
+
+    let txid = "ab".repeat(32);
+    for args in [
+        vec!["ths", "wallet", "tx"],
+        vec!["ths", "wallet", "tx", "abc"],
+        vec!["ths", "wallet", "tx", &"zz".repeat(32)],
+        vec!["ths", "wallet", "tx", &txid, "--account", "6"],
+        vec!["ths", "wallet", "tx", &txid, "--account", "0"],
+    ] {
+        assert!(Cli::try_parse_from(&args).is_err(), "{args:?}");
+    }
+}
+
+#[test]
+fn native_flags_conflict_with_docker() {
+    for args in [
+        vec![
+            "ths",
+            "start",
+            "--runtime-dir",
+            "/bundle",
+            "--timeout",
+            "180",
+        ],
+        vec!["ths", "run", "--runtime-dir", "/bundle", "--", "true"],
+        vec!["ths", "doctor", "--runtime-dir", "/bundle"],
+        vec!["ths", "start", "--docker", "--port-offset", "10"],
+        vec!["ths", "run", "--docker", "--", "true"],
+        vec!["ths", "doctor", "--docker"],
+    ] {
+        assert!(Cli::try_parse_from(&args).is_ok(), "{args:?}");
+    }
+    for args in [
+        vec!["ths", "start", "--docker", "--runtime-dir", "/bundle"],
+        vec!["ths", "start", "--docker", "--timeout", "1"],
+        vec![
+            "ths",
+            "run",
+            "--docker",
+            "--runtime-dir",
+            "/bundle",
+            "--",
+            "true",
+        ],
+        vec!["ths", "doctor", "--docker", "--runtime-dir", "/bundle"],
+    ] {
+        assert!(Cli::try_parse_from(&args).is_err(), "{args:?}");
+    }
+}
+
+#[test]
+fn run_rejects_unknown_options_before_the_command() {
+    for flag in ["--frobnicate", "-x"] {
+        let error = match Cli::try_parse_from(["ths", "run", flag, "--", "true"]) {
+            Ok(_) => panic!("accepted {flag} as the command"),
+            Err(error) => error,
+        };
+        assert_eq!(error.kind(), clap::error::ErrorKind::UnknownArgument);
+    }
+    for (args, expected) in [
+        (&["ths", "run", "--", "--weird"][..], &["--weird"][..]),
+        (&["ths", "run", "node", "--help"], &["node", "--help"]),
+        (&["ths", "run", "--", "node", "--json"], &["node", "--json"]),
+        (
+            &["ths", "run", "--", "git", "log", "--", "file"],
+            &["git", "log", "--", "file"],
+        ),
+        (
+            &["ths", "run", "x", "--timeout", "5"],
+            &["x", "--timeout", "5"],
+        ),
+    ] {
+        let cli = Cli::try_parse_from(args).unwrap();
+        assert!(
+            matches!(
+                cli.command,
+                Some(Command::Run { timeout: 120, ref command, .. })
+                    if command.iter().map(|arg| arg.to_str().unwrap()).eq(expected.iter().copied())
+            ),
+            "{args:?}"
+        );
     }
 }

@@ -1,5 +1,6 @@
 use super::*;
 use crate::api::router;
+use crate::db::ActivityOutput;
 use crate::mining::MiningMode;
 use crate::network::regtest_network;
 use crate::state::tests::{state_with_local_wallet, state_with_mode};
@@ -36,6 +37,7 @@ fn journal_send(txid: &str) -> Activity {
         status: "confirmed".to_owned(),
         created_at: "2026-10-15 10:00:00".to_owned(),
         last_error: None,
+        outputs: Vec::new(),
     }
 }
 
@@ -47,6 +49,7 @@ fn canonical_activity(direction: &'static str, txid: &str) -> CanonicalActivity 
         from_accounts: vec![1],
         to_accounts: vec![2],
         recipient_addresses: Vec::new(),
+        external_addresses: Vec::new(),
         source_pools: vec!["ironwood".to_owned()],
         destination_pools: vec!["ironwood".to_owned()],
         amount_zatoshi: 100_000_000,
@@ -61,6 +64,62 @@ fn canonical_activity(direction: &'static str, txid: &str) -> CanonicalActivity 
         created_at: Some("2026-10-15 10:00:00".to_owned()),
         memos: Vec::new(),
     }
+}
+
+fn canonical_index(txid: &str, account: u8) -> CanonicalActivityIndex {
+    CanonicalActivityIndex {
+        txid: txid.to_owned(),
+        mined_height: Some(120),
+        tx_index: Some(0),
+        affected_accounts: vec![account],
+        created_at: None,
+    }
+}
+
+fn journal_entry(id: &str, status: &str, created_at: &str) -> Activity {
+    let mut activity = journal_send("");
+    activity.id = id.to_owned();
+    activity.status = status.to_owned();
+    activity.created_at = created_at.to_owned();
+    activity
+}
+
+#[test]
+fn unknown_created_at_is_reported_as_no_timestamp() {
+    // Regression for a review comment on #456: a payment carrying the
+    // sentinel the migration backfills for a real creation time that was
+    // never recorded must report no timestamp, not a literal 1970 date.
+    assert_eq!(known_created_at(UNKNOWN_CREATED_AT.to_owned()), None);
+    assert_eq!(
+        known_created_at("2026-01-01 00:00:00".to_owned()),
+        Some("2026-01-01 00:00:00".to_owned())
+    );
+}
+
+fn page(
+    limit: Option<u32>,
+    account: Option<u8>,
+    kind: Option<&str>,
+    status: Option<&str>,
+    before: Option<&str>,
+) -> Page {
+    Page {
+        limit,
+        idempotency_key: None,
+        account,
+        kind: kind.map(str::to_owned),
+        status: status.map(str::to_owned),
+        before: before.map(str::to_owned),
+    }
+}
+
+fn persist_first_seen_order(store: &crate::db::Store, activity: &mut [ActivityEntry]) {
+    let ids = activity
+        .iter()
+        .map(|entry| entry.id.clone())
+        .collect::<Vec<_>>();
+    let sequences = store.activity_sequences(&ids).unwrap();
+    order_activity_by_first_seen(activity, &sequences).unwrap();
 }
 
 fn transparent_receive(receiver: &str) -> Transaction {
@@ -115,6 +174,7 @@ fn internal_transfer_is_returned_once_with_both_accounts() {
     assert_eq!(activity[0].to_accounts, [2]);
     assert_eq!(activity[0].to_address, None);
     assert_eq!(activity[0].recipient_addresses, ["uregtest1account2"]);
+    assert!(activity[0].external_addresses.is_empty());
 }
 
 #[test]
@@ -269,6 +329,7 @@ fn canonical_activity_preserves_every_recipient_address() {
         "uregtest1external1".to_owned(),
         "uregtest1external2".to_owned(),
     ];
+    canonical.external_addresses = canonical.recipient_addresses.clone();
 
     let activity = unified_activity(Vec::new(), vec![canonical], 30);
 
@@ -277,10 +338,7 @@ fn canonical_activity_preserves_every_recipient_address() {
         activity[0].recipient_addresses,
         ["uregtest1external1", "uregtest1external2"]
     );
-    assert_eq!(
-        activity[0].to_address.as_deref(),
-        Some("uregtest1external1")
-    );
+    assert_eq!(activity[0].to_address, None);
 }
 
 #[test]
@@ -290,16 +348,16 @@ fn transparent_inputs_are_reported_as_a_public_source_pool() {
     incoming.from_accounts.clear();
     incoming.source_pools.clear();
 
+    let mut activity = ActivityEntry::canonical(incoming);
     add_public_source_pools(
-        &mut incoming,
+        &mut activity,
         &serde_json::json!({
             "vin": [{"txid": "previous-transaction", "vout": 0}]
         }),
     );
 
-    let activity = unified_activity(Vec::new(), vec![incoming], 30);
-    assert_eq!(activity[0].source_pool.as_deref(), Some("transparent"));
-    assert_eq!(activity[0].source_pools, ["transparent"]);
+    assert_eq!(activity.source_pool.as_deref(), Some("transparent"));
+    assert_eq!(activity.source_pools, ["transparent"]);
 }
 
 #[test]
@@ -309,14 +367,14 @@ fn coinbase_does_not_look_like_a_transparent_payment_source() {
     incoming.from_accounts.clear();
     incoming.source_pools.clear();
 
+    let mut activity = ActivityEntry::canonical(incoming);
     add_public_source_pools(
-        &mut incoming,
+        &mut activity,
         &serde_json::json!({"vin": [{"coinbase": "00"}]}),
     );
 
-    let activity = unified_activity(Vec::new(), vec![incoming], 30);
-    assert_eq!(activity[0].source_pool, None);
-    assert!(activity[0].source_pools.is_empty());
+    assert_eq!(activity.source_pool, None);
+    assert!(activity.source_pools.is_empty());
 }
 
 #[test]
@@ -358,6 +416,227 @@ fn confirmed_journal_outside_the_canonical_window_does_not_displace_recent_histo
     assert_eq!(activity[0].mined_height, Some(200));
 }
 
+#[test]
+fn activity_filters_combine_before_the_limit() {
+    let mut matching = canonical_activity("internal", "matching");
+    matching.to_account = None;
+    matching.to_accounts = vec![2, 3];
+    let wrong_account = canonical_activity("internal", "wrong-account");
+    let wrong_kind = journal_entry("wrong-kind", "confirmed", "2026-10-15 10:00:00");
+    let mut wrong_status = canonical_activity("internal", "wrong-status");
+    wrong_status.to_accounts = vec![2, 3];
+    wrong_status.mined_height = None;
+
+    let activity = unified_activity_with_prepared(
+        vec![wrong_kind],
+        vec![wrong_account, matching, wrong_status],
+        &HashMap::new(),
+    );
+    let filtered = page_activity(
+        activity,
+        &page(
+            Some(1),
+            Some(3),
+            Some("transaction"),
+            Some("confirmed"),
+            None,
+        ),
+    )
+    .unwrap();
+
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[0].txid, "matching");
+}
+
+#[test]
+fn activity_id_cursor_is_stable_when_newer_activity_arrives() {
+    let original = vec![
+        journal_entry("a", "preparing", "2026-10-15 10:03:00"),
+        journal_entry("b", "preparing", "2026-10-15 10:02:00"),
+        journal_entry("c", "preparing", "2026-10-15 10:01:00"),
+        journal_entry("d", "preparing", "2026-10-15 10:00:00"),
+    ];
+    let first = page_activity(
+        unified_activity_with_prepared(original.clone(), Vec::new(), &HashMap::new()),
+        &page(Some(2), None, None, None, None),
+    )
+    .unwrap();
+    assert_eq!(
+        first
+            .iter()
+            .map(|entry| entry.id.as_str())
+            .collect::<Vec<_>>(),
+        ["a", "b"]
+    );
+
+    let mut with_newer = original;
+    with_newer.push(journal_entry("new", "preparing", "2026-10-15 10:04:00"));
+    let second = page_activity(
+        unified_activity_with_prepared(with_newer, Vec::new(), &HashMap::new()),
+        &page(Some(2), None, None, None, Some("b")),
+    )
+    .unwrap();
+
+    assert_eq!(
+        second
+            .iter()
+            .map(|entry| entry.id.as_str())
+            .collect::<Vec<_>>(),
+        ["c", "d"]
+    );
+}
+
+#[test]
+fn confirming_an_activity_between_pages_does_not_repeat_it() {
+    let store = crate::db::Store::open(":memory:").unwrap();
+    store.initialize().unwrap();
+    let x = journal_entry("x", "preparing", "2026-10-15 10:03:00");
+    let y = journal_entry("y", "preparing", "2026-10-15 10:02:00");
+    let older = canonical_activity("incoming", "older");
+    let mut first_view = unified_activity_with_prepared(
+        vec![x.clone(), y.clone()],
+        vec![older.clone()],
+        &HashMap::new(),
+    );
+    persist_first_seen_order(&store, &mut first_view);
+    let first_page = page_activity(first_view, &page(Some(2), None, None, None, None)).unwrap();
+    assert_eq!(
+        first_page
+            .iter()
+            .map(|entry| entry.id.as_str())
+            .collect::<Vec<_>>(),
+        ["x", "y"]
+    );
+
+    let mut confirmed_x = x;
+    confirmed_x.status = "confirmed".to_owned();
+    confirmed_x.txid = "confirmed-x".to_owned();
+    let confirmed_x_wallet = canonical_activity("internal", "confirmed-x");
+    let mut second_view = unified_activity_with_prepared(
+        vec![confirmed_x, y],
+        vec![confirmed_x_wallet, older],
+        &HashMap::new(),
+    );
+    persist_first_seen_order(&store, &mut second_view);
+    let second_page =
+        page_activity(second_view, &page(Some(2), None, None, None, Some("y"))).unwrap();
+
+    assert_eq!(second_page.len(), 1);
+    assert_eq!(second_page[0].id, "wallet:older");
+}
+
+#[test]
+fn unmining_an_activity_between_pages_does_not_skip_it() {
+    let store = crate::db::Store::open(":memory:").unwrap();
+    store.initialize().unwrap();
+    let x = journal_entry("x", "preparing", "2026-10-15 10:03:00");
+    let y = journal_entry("y", "preparing", "2026-10-15 10:02:00");
+    let mut rollback = canonical_activity("incoming", "rollback");
+    rollback.created_at = Some("2026-10-15 10:04:00".to_owned());
+    let mut first_view = unified_activity_with_prepared(
+        vec![x.clone(), y.clone()],
+        vec![rollback.clone()],
+        &HashMap::new(),
+    );
+    persist_first_seen_order(&store, &mut first_view);
+    let first_page = page_activity(first_view, &page(Some(2), None, None, None, None)).unwrap();
+    assert_eq!(
+        first_page
+            .iter()
+            .map(|entry| entry.id.as_str())
+            .collect::<Vec<_>>(),
+        ["x", "y"]
+    );
+
+    rollback.mined_height = None;
+    rollback.tx_index = None;
+    rollback.block_hash = None;
+    rollback.confirmations = 0;
+    let mut second_view =
+        unified_activity_with_prepared(vec![x, y], vec![rollback], &HashMap::new());
+    persist_first_seen_order(&store, &mut second_view);
+    let second_page =
+        page_activity(second_view, &page(Some(2), None, None, None, Some("y"))).unwrap();
+
+    assert_eq!(second_page.len(), 1);
+    assert_eq!(second_page[0].id, "wallet:rollback");
+}
+
+#[test]
+fn activity_page_reports_more_only_when_an_older_row_exists() {
+    let rows = (0..11)
+        .map(|index| {
+            journal_entry(
+                &format!("row-{index}"),
+                "preparing",
+                &format!("2026-10-15 10:{:02}:00", 59 - index),
+            )
+        })
+        .collect::<Vec<_>>();
+    let activity = unified_activity_with_prepared(rows, Vec::new(), &HashMap::new());
+
+    let (full_page, has_more) =
+        activity_page(activity.clone(), &page(Some(10), None, None, None, None)).unwrap();
+    assert_eq!(full_page.len(), 10);
+    assert!(has_more);
+
+    let (exact_page, has_more) = activity_page(
+        activity[..10].to_vec(),
+        &page(Some(10), None, None, None, None),
+    )
+    .unwrap();
+    assert_eq!(exact_page.len(), 10);
+    assert!(!has_more);
+}
+
+#[test]
+fn changed_cursor_outside_the_filter_is_stale() {
+    let cursor = journal_entry("cursor", "confirmed", "2026-10-15 10:00:00");
+    let pending = journal_entry("pending", "preparing", "2026-10-15 09:59:00");
+
+    let error = page_activity(
+        unified_activity_with_prepared(vec![cursor, pending], Vec::new(), &HashMap::new()),
+        &page(None, None, None, Some("preparing"), Some("cursor")),
+    )
+    .unwrap_err();
+
+    assert_eq!(error.status, StatusCode::CONFLICT);
+    assert_eq!(
+        error.message,
+        "activity cursor is stale; reload from the first page"
+    );
+}
+
+#[test]
+fn activity_rejects_invalid_filters_and_empty_cursors() {
+    for (page, expected) in [
+        (
+            page(Some(0), None, None, None, None),
+            "limit must be greater than 0",
+        ),
+        (
+            page(None, Some(6), None, None, None),
+            "account must be between 1 and 5",
+        ),
+        (
+            page(None, None, Some("unknown"), None, None),
+            "kind must be send, faucet, or transaction",
+        ),
+        (
+            page(None, None, None, Some("unknown"), None),
+            "status must be preparing, prepared, broadcast, pending, confirmed, unconfirmed, or failed",
+        ),
+        (
+            page(None, None, None, None, Some("")),
+            "before must not be empty",
+        ),
+    ] {
+        let error = page_activity(Vec::new(), &page).unwrap_err();
+        assert_eq!(error.status, StatusCode::BAD_REQUEST);
+        assert_eq!(error.message, expected);
+    }
+}
+
 #[tokio::test]
 async fn stalled_node_uses_one_bounded_enrichment_budget() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -368,7 +647,7 @@ async fn stalled_node_uses_one_bounded_enrichment_budget() {
             activity.from_account = None;
             activity.from_accounts.clear();
             activity.source_pools.clear();
-            activity
+            ActivityEntry::canonical(activity)
         })
         .collect::<Vec<_>>();
 
@@ -383,6 +662,72 @@ async fn stalled_node_uses_one_bounded_enrichment_budget() {
             .iter()
             .all(|activity| activity.source_pools.is_empty())
     );
+}
+
+#[tokio::test]
+async fn source_pool_enrichment_is_limited_to_the_returned_page() {
+    async fn rpc_response(
+        State(requests): State<Arc<AtomicUsize>>,
+        Json(request): Json<Value>,
+    ) -> Json<Value> {
+        requests.fetch_add(1, Ordering::Relaxed);
+        Json(json!({
+            "jsonrpc": "2.0",
+            "id": request["id"],
+            "result": {"vin": []},
+            "error": null
+        }))
+    }
+
+    let requests = Arc::new(AtomicUsize::new(0));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let rpc = NodeRpc::new(format!("http://{}", listener.local_addr().unwrap()));
+    let app = axum::Router::new()
+        .route("/", axum::routing::post(rpc_response))
+        .with_state(requests.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let activity = (0..11)
+        .map(|index| {
+            let mut activity = canonical_activity("incoming", &format!("incoming-{index}"));
+            activity.from_account = None;
+            activity.from_accounts.clear();
+            activity.source_pools.clear();
+            ActivityEntry::canonical(activity)
+        })
+        .collect::<Vec<_>>();
+
+    let (entries, has_more) = enriched_activity_page(
+        &rpc,
+        activity,
+        &page(Some(3), None, None, None, None),
+        Duration::from_secs(1),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(entries.len(), 3);
+    assert!(has_more);
+    assert_eq!(requests.load(Ordering::Relaxed), 3);
+    server.abort();
+}
+
+#[test]
+fn full_wallet_details_are_selected_only_for_the_returned_page() {
+    let canonical = (0..25)
+        .map(|index| canonical_index(&format!("tx-{index}"), 1))
+        .collect::<Vec<_>>();
+    let candidates = activity_candidates(Vec::new(), canonical, &HashMap::new());
+
+    let (selected, has_more) =
+        candidate_page(candidates, &page(Some(10), None, None, None, None)).unwrap();
+    let selected_txids = selected
+        .iter()
+        .filter_map(|entry| entry.canonical_txid.as_deref())
+        .collect::<Vec<_>>();
+
+    assert!(has_more);
+    assert_eq!(selected.len(), 10);
+    assert_eq!(selected_txids.len(), 10);
 }
 
 #[tokio::test]
@@ -468,15 +813,80 @@ async fn status_reports_the_selected_mining_mode() {
         assert_eq!(status["block_time"], block_time, "{mode:?}");
     }
 }
+
+#[tokio::test]
+async fn status_reports_the_instance_nu7_activation_height() {
+    let (state, _dir) = state_with_mode(MiningMode::Auto);
+    let (code, status) = api_get(&state, "/api/v1/status").await;
+    assert_eq!(code, StatusCode::OK);
+    // Unit tests never select a height for the process, so the default applies.
+    assert_eq!(
+        status["nu7_activation_height"],
+        json!(crate::network::DEFAULT_NU7_ACTIVATION_HEIGHT)
+    );
+}
 use crate::wallet::WALLET_BIRTHDAY_HEIGHT;
+
+fn host(value: &str) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    headers.insert(HOST, value.parse().unwrap());
+    headers
+}
 
 #[test]
 fn public_dashboard_endpoint_uses_configured_port_or_loopback_default() {
     assert_eq!(
-        public_dashboard_endpoint(Some("http://127.0.0.1:32805")),
+        public_dashboard_endpoint(Some("http://127.0.0.1:32805"), &host("127.0.0.1:41234")),
         "http://127.0.0.1:32805"
     );
-    assert_eq!(public_dashboard_endpoint(None), "http://127.0.0.1:8080");
+    assert_eq!(
+        public_dashboard_endpoint(None, &HeaderMap::new()),
+        "http://127.0.0.1:8080"
+    );
+    assert_eq!(
+        public_dashboard_endpoint(None, &host("127.0.0.1:41234")),
+        "http://127.0.0.1:8080"
+    );
+}
+
+#[test]
+fn public_dashboard_endpoint_reports_the_reached_port_when_run_assigned_none() {
+    let unassigned = Some("http://127.0.0.1:0");
+    assert_eq!(
+        public_dashboard_endpoint(unassigned, &host("127.0.0.1:41234")),
+        "http://127.0.0.1:41234"
+    );
+    assert_eq!(
+        public_dashboard_endpoint(unassigned, &host("localhost:41234")),
+        "http://localhost:41234"
+    );
+    assert_eq!(
+        public_dashboard_endpoint(unassigned, &host("[::1]:41234")),
+        "http://[::1]:41234"
+    );
+    // Without a usable Host (an HTTP/1.0 client), keep the configured value.
+    assert_eq!(
+        public_dashboard_endpoint(unassigned, &HeaderMap::new()),
+        "http://127.0.0.1:0"
+    );
+    // A Host without a nonzero port doesn't name the reached port; `localhost` would
+    // otherwise become http://localhost, which is port 80.
+    for host_without_port in ["localhost", "127.0.0.1", "[::1]", "127.0.0.1:0"] {
+        assert_eq!(
+            public_dashboard_endpoint(unassigned, &host(host_without_port)),
+            "http://127.0.0.1:0",
+            "{host_without_port}"
+        );
+    }
+    assert_eq!(
+        public_dashboard_endpoint(unassigned, &host("not a host")),
+        "http://127.0.0.1:0"
+    );
+    // Only the host and port are reported, never other authority parts.
+    assert_eq!(
+        public_dashboard_endpoint(unassigned, &host("user@127.0.0.1:41234")),
+        "http://127.0.0.1:41234"
+    );
 }
 
 fn wallet_status(
@@ -642,7 +1052,7 @@ fn settlement_waits_for_startup_after_the_components_agree() {
 use crate::state::tests::{api_get, counting_rpc};
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 fn lightwalletd_probe(
@@ -806,6 +1216,145 @@ async fn health_returns_unavailable_when_lightwalletd_stalls() {
 }
 
 #[tokio::test]
+async fn external_address_faucet_payments_appear_in_activity_through_reorg() {
+    // Regression for https://github.com/zcashlabs/thus-spoke-zakura/issues/455:
+    // external-address faucet payments were stored but never surfaced in the
+    // unified activity feed.
+    let (state, _dir) = state_with_local_wallet();
+    let store = &state.0.store;
+    let address = "tm-external-activity";
+    let internal = store
+        .claim_faucet(2, "transparent", 1_000, "internal-sibling")
+        .unwrap();
+    let claimed = store
+        .claim_address_faucet(address, 2_500_000, "external-activity-key")
+        .unwrap();
+    store
+        .record_address_prepared(&claimed.id, "external-txid", b"raw", 140)
+        .unwrap();
+    store
+        .mark_address_broadcast(&claimed.id, "external-txid")
+        .unwrap();
+
+    let find = |body: &Value, id: &str| {
+        body.as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["id"] == json!(id))
+            .unwrap_or_else(|| panic!("{id} missing from activity"))
+            .clone()
+    };
+    let relative_order = |body: &Value| -> Vec<String> {
+        body.as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["id"].as_str().unwrap().to_owned())
+            .filter(|id| *id == claimed.id || *id == internal.id)
+            .collect()
+    };
+
+    let (status, body) = api_get(&state, "/api/v1/activity?kind=faucet").await;
+    assert_eq!(status, StatusCode::OK);
+    let entry = find(&body, &claimed.id);
+    assert_eq!(entry["to_address"], json!(address));
+    assert_eq!(entry["direction"], json!("outgoing"));
+    assert_eq!(entry["from_account"], Value::Null);
+    assert_eq!(entry["to_account"], Value::Null);
+    assert_eq!(entry["amount_zatoshi"], json!(2_500_000));
+    assert_eq!(entry["status"], json!("broadcast"));
+    assert_eq!(entry["txid"], json!("external-txid"));
+    assert_eq!(find(&body, &internal.id)["direction"], json!("incoming"));
+    let first_order = relative_order(&body);
+    assert_eq!(first_order.len(), 2, "both payments must be present");
+
+    // Account filters never match an external payment; it has none.
+    for account in 1..=5 {
+        let (_, body) = api_get(&state, &format!("/api/v1/activity?account={account}")).await;
+        assert!(
+            body.as_array()
+                .unwrap()
+                .iter()
+                .all(|entry| entry["id"] != json!(claimed.id))
+        );
+    }
+
+    store
+        .confirm_address(&claimed.id, "external-txid", "external-block")
+        .unwrap();
+    let (_, filtered) = api_get(&state, "/api/v1/activity?status=confirmed").await;
+    let entry = find(&filtered, &claimed.id);
+    assert_eq!(entry["status"], json!("confirmed"));
+    assert_eq!(entry["block_hash"], json!("external-block"));
+    let (_, body) = api_get(&state, "/api/v1/activity?limit=100").await;
+    assert_eq!(relative_order(&body), first_order);
+
+    // A reorg unconfirms it without losing the transaction, same as an
+    // internal payment, then a later block can reconfirm it.
+    store
+        .unconfirm_blocks(&["external-block".to_owned()])
+        .unwrap();
+    let (_, filtered) = api_get(&state, "/api/v1/activity?status=unconfirmed").await;
+    let entry = find(&filtered, &claimed.id);
+    assert_eq!(entry["status"], json!("unconfirmed"));
+    assert_eq!(entry["txid"], json!("external-txid"));
+    let (_, body) = api_get(&state, "/api/v1/activity?limit=100").await;
+    assert_eq!(relative_order(&body), first_order);
+
+    store
+        .confirm_reorged_transaction("external-txid", "reorged-block")
+        .unwrap();
+    let (_, body) = api_get(&state, "/api/v1/activity?limit=100").await;
+    let entry = find(&body, &claimed.id);
+    assert_eq!(entry["status"], json!("confirmed"));
+    assert_eq!(entry["block_hash"], json!("reorged-block"));
+    assert_eq!(relative_order(&body), first_order);
+}
+
+async fn activity_ids(state: &AppState, uri: &str) -> Vec<String> {
+    let (status, body) = api_get(state, uri).await;
+    assert_eq!(status, StatusCode::OK);
+    body.as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["id"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[tokio::test]
+async fn external_faucet_claim_keeps_newer_account_payment_ahead() {
+    // Regression for https://github.com/zcashlabs/thus-spoke-zakura/issues/462:
+    // the external claim must receive its first-seen sequence at admission,
+    // before any activity read can assign one lazily.
+    let (state, _dir) = state_with_local_wallet();
+    let store = &state.0.store;
+    let external = store
+        .claim_address_faucet("tm-external-order", 2_500_000, "external-order-key")
+        .unwrap();
+    let account = store
+        .claim_faucet(2, "transparent", 1_000, "account-order-key")
+        .unwrap();
+
+    let expected = vec![account.id.clone(), external.id.clone()];
+    assert_eq!(
+        activity_ids(&state, "/api/v1/activity?limit=4").await,
+        expected
+    );
+    assert_eq!(
+        activity_ids(&state, "/api/v1/activity?limit=4").await,
+        expected
+    );
+
+    let replay = store
+        .claim_address_faucet("tm-external-order", 2_500_000, "external-order-key")
+        .unwrap();
+    assert_eq!(replay.id, external.id);
+    assert_eq!(
+        activity_ids(&state, "/api/v1/activity?limit=4").await,
+        expected
+    );
+}
+
+#[tokio::test]
 async fn activity_lookup_by_key_returns_every_state_regardless_of_list_limits() {
     let (state, _dir) = state_with_local_wallet();
     let store = &state.0.store;
@@ -856,15 +1405,14 @@ async fn activity_lookup_by_key_returns_every_state_regardless_of_list_limits() 
     store
         .confirm(&confirmed.id, "confirmed-txid", "block")
         .unwrap();
-    store
+    let external = store
         .claim_address_faucet("tm-external", 5, "lookup-external")
         .unwrap();
 
     let (status, listed) = api_get(&state, "/api/v1/activity?limit=10").await;
     assert_eq!(status, StatusCode::OK);
-    let listed: Vec<_> = listed
-        .as_array()
-        .unwrap()
+    let listed_array = listed.as_array().unwrap();
+    let listed: Vec<_> = listed_array
         .iter()
         .map(|row| {
             (
@@ -874,22 +1422,60 @@ async fn activity_lookup_by_key_returns_every_state_regardless_of_list_limits() 
             )
         })
         .collect();
+    // The external claim's relative position depends on wall-clock timing
+    // (first-seen ordering falls back to `created_at`, second-resolution),
+    // so only its presence is asserted; the journaled entries' relative
+    // order does not depend on it.
+    assert_eq!(listed_array.len(), 5);
+    assert!(listed.contains(&(json!(external.id), json!("preparing"), json!(""))));
+    let listed: Vec<_> = listed
+        .into_iter()
+        .filter(|(id, _, _)| *id != json!(external.id))
+        .collect();
     assert_eq!(
         listed,
         [
-            (json!(failed.id), json!("failed"), json!("")),
-            (json!(pending.id), json!("broadcast"), json!("pending-txid")),
-            (json!(preparing.id), json!("preparing"), json!("")),
             (
                 json!(confirmed.id),
                 json!("confirmed"),
                 json!("confirmed-txid")
             ),
+            (json!(failed.id), json!("failed"), json!("")),
+            (json!(pending.id), json!("broadcast"), json!("pending-txid")),
+            (json!(preparing.id), json!("preparing"), json!("")),
         ]
     );
 
+    let (code, filtered) = api_get(
+        &state,
+        "/api/v1/activity?account=3&kind=faucet&status=confirmed",
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(filtered.as_array().unwrap().len(), 1);
+    assert_eq!(filtered[0]["id"], confirmed.id);
+
+    let (code, invalid_account) = api_get(&state, "/api/v1/activity?account=6").await;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        invalid_account["error"]["message"],
+        "account must be between 1 and 5"
+    );
+
+    let (code, stale) = api_get(
+        &state,
+        &format!("/api/v1/activity?status=preparing&before={}", failed.id),
+    )
+    .await;
+    assert_eq!(code, StatusCode::CONFLICT);
+    assert_eq!(
+        stale["error"]["message"],
+        "activity cursor is stale; reload from the first page"
+    );
+
+    let mut oldest_filler_id = None;
     for index in 0..101 {
-        store
+        let filler = store
             .claim_transfer(
                 1,
                 crate::db::Recipient::Account(3),
@@ -900,6 +1486,9 @@ async fn activity_lookup_by_key_returns_every_state_regardless_of_list_limits() 
                 None,
             )
             .unwrap();
+        if index == 0 {
+            oldest_filler_id = Some(filler.id);
+        }
     }
     let (_, listed) = api_get(&state, "/api/v1/activity?limit=100").await;
     assert_eq!(listed.as_array().unwrap().len(), 100);
@@ -910,6 +1499,16 @@ async fn activity_lookup_by_key_returns_every_state_regardless_of_list_limits() 
             .iter()
             .all(|row| row["id"] != json!(preparing.id))
     );
+    let (code, older) = api_get(
+        &state,
+        &format!(
+            "/api/v1/activity?limit=1&before={}",
+            oldest_filler_id.unwrap()
+        ),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(older.as_array().unwrap().len(), 1);
 
     for (key, id, status, txid, last_error) in [
         (
@@ -943,7 +1542,9 @@ async fn activity_lookup_by_key_returns_every_state_regardless_of_list_limits() 
     ] {
         let (code, found) = api_get(
             &state,
-            &format!("/api/v1/activity?limit=1&idempotency_key={key}"),
+            &format!(
+                "/api/v1/activity?limit=1&account=6&kind=unknown&status=unknown&before=&idempotency_key={key}"
+            ),
         )
         .await;
         assert_eq!(code, StatusCode::OK, "{key}");
@@ -1081,3 +1682,353 @@ async fn health_and_chain_effects_wait_until_startup_finishes() {
 }
 
 use crate::api::payments::tests::valid_send;
+
+fn journal_batch(txid: &str) -> Activity {
+    let output = |to_account, to_address: Option<&str>, destination_pool: &str| ActivityOutput {
+        to_account,
+        to_address: to_address.map(str::to_owned),
+        destination_pool: destination_pool.to_owned(),
+        amount_zatoshi: 100_000_000,
+        memo: None,
+    };
+    Activity {
+        id: "batch-1".to_owned(),
+        to_account: None,
+        destination_pool: "mixed".to_owned(),
+        amount_zatoshi: 300_000_000,
+        status: "broadcast".to_owned(),
+        block_hash: None,
+        outputs: vec![
+            output(Some(2), None, "ironwood"),
+            output(Some(3), None, "transparent"),
+            output(None, Some("uregtest1external"), "ironwood"),
+        ],
+        ..journal_send(txid)
+    }
+}
+
+#[test]
+fn pending_batch_lists_every_recipient_and_pool() {
+    let activity = unified_activity(vec![journal_batch("")], Vec::new(), 30);
+
+    assert_eq!(activity.len(), 1);
+    let entry = &activity[0];
+    assert_eq!(entry.id, "batch-1");
+    // Accounts 2 and 3 are paid, but so is an external address.
+    assert_eq!(entry.direction, "outgoing");
+    assert_eq!(entry.to_account, None);
+    assert_eq!(entry.to_accounts, [2, 3]);
+    assert_eq!(entry.to_address, None);
+    assert_eq!(entry.recipient_addresses, ["uregtest1external"]);
+    assert_eq!(entry.external_addresses, ["uregtest1external"]);
+    assert_eq!(entry.destination_pool, None);
+    assert_eq!(entry.destination_pools, ["ironwood", "transparent"]);
+    assert_eq!(entry.amount_zatoshi, 300_000_000);
+    let json = serde_json::to_value(entry).unwrap();
+    assert!(!json.to_string().contains("mixed"), "{json}");
+}
+
+#[test]
+fn mined_batch_keeps_every_recipient_and_pool() {
+    let mut canonical = canonical_activity("internal", "batch-tx");
+    canonical.to_account = None;
+    canonical.to_accounts = vec![2, 3];
+    canonical.destination_pools = vec!["ironwood".into(), "transparent".into()];
+    // The wallet lists every recipient address, development accounts included.
+    canonical.recipient_addresses = vec![
+        "tmaccount3".into(),
+        "uregtest1account2".into(),
+        "uregtest1external".into(),
+    ];
+    canonical.external_addresses = vec!["uregtest1external".into()];
+
+    let activity = unified_activity(vec![journal_batch("batch-tx")], vec![canonical], 30);
+
+    assert_eq!(activity.len(), 1);
+    let entry = &activity[0];
+    assert_eq!(entry.id, "batch-1");
+    assert_eq!(entry.direction, "outgoing");
+    assert_eq!(entry.to_accounts, [2, 3]);
+    assert_eq!(
+        entry.recipient_addresses,
+        ["tmaccount3", "uregtest1account2", "uregtest1external"]
+    );
+    assert_eq!(entry.external_addresses, ["uregtest1external"]);
+    assert_eq!(entry.destination_pool, None);
+    assert_eq!(entry.destination_pools, ["ironwood", "transparent"]);
+    assert_eq!(entry.amount_zatoshi, 300_000_000);
+}
+
+fn journal_external_batch(txid: &str) -> Activity {
+    let output = |to_address: &str| ActivityOutput {
+        to_account: None,
+        to_address: Some(to_address.to_owned()),
+        destination_pool: "ironwood".to_owned(),
+        amount_zatoshi: 100_000_000,
+        memo: None,
+    };
+    Activity {
+        id: "batch-external".to_owned(),
+        to_account: None,
+        to_address: None,
+        destination_pool: "ironwood".to_owned(),
+        amount_zatoshi: 200_000_000,
+        status: "broadcast".to_owned(),
+        block_hash: None,
+        outputs: vec![output("uregtest1first"), output("uregtest1second")],
+        ..journal_send(txid)
+    }
+}
+
+fn canonical_external_batch(txid: &str, mined_height: Option<u32>) -> CanonicalActivity {
+    let mut canonical = canonical_activity("outgoing", txid);
+    canonical.to_account = None;
+    canonical.to_accounts = Vec::new();
+    canonical.recipient_addresses = vec!["uregtest1first".into(), "uregtest1second".into()];
+    canonical.external_addresses = canonical.recipient_addresses.clone();
+    canonical.mined_height = mined_height;
+    canonical
+}
+
+fn assert_no_single_external_recipient(entry: &ActivityEntry) {
+    assert_eq!(entry.id, "batch-external");
+    assert_eq!(entry.to_account, None);
+    assert!(entry.to_accounts.is_empty());
+    assert_eq!(entry.to_address, None);
+    assert_eq!(
+        entry.recipient_addresses,
+        ["uregtest1first", "uregtest1second"]
+    );
+    assert_eq!(
+        entry.external_addresses,
+        ["uregtest1first", "uregtest1second"]
+    );
+    assert_eq!(entry.amount_zatoshi, 200_000_000);
+}
+
+#[test]
+fn pending_batch_to_several_addresses_has_no_single_to_address() {
+    let journal_only = unified_activity(vec![journal_external_batch("")], Vec::new(), 30);
+    assert_eq!(journal_only.len(), 1);
+    assert_no_single_external_recipient(&journal_only[0]);
+    assert_eq!(journal_only[0].status, "broadcast");
+
+    let in_mempool = unified_activity(
+        vec![journal_external_batch("batch-tx")],
+        vec![canonical_external_batch("batch-tx", None)],
+        30,
+    );
+    assert_eq!(in_mempool.len(), 1);
+    assert_no_single_external_recipient(&in_mempool[0]);
+    assert_eq!(in_mempool[0].status, "broadcast");
+}
+
+#[test]
+fn confirmed_batch_to_several_addresses_has_no_single_to_address() {
+    let activity = unified_activity(
+        vec![journal_external_batch("batch-tx")],
+        vec![canonical_external_batch("batch-tx", Some(120))],
+        30,
+    );
+
+    assert_eq!(activity.len(), 1);
+    assert_no_single_external_recipient(&activity[0]);
+    assert_eq!(activity[0].status, "confirmed");
+}
+
+/// Account 1 pays its own transparent pool and an external address in one
+/// transaction.
+fn journal_self_and_external_batch(txid: &str) -> Activity {
+    let output = |to_account, to_address: Option<&str>, destination_pool: &str| ActivityOutput {
+        to_account,
+        to_address: to_address.map(str::to_owned),
+        destination_pool: destination_pool.to_owned(),
+        amount_zatoshi: 100_000_000,
+        memo: None,
+    };
+    Activity {
+        id: "batch-self".to_owned(),
+        to_account: None,
+        to_address: None,
+        destination_pool: "mixed".to_owned(),
+        amount_zatoshi: 200_000_000,
+        status: "broadcast".to_owned(),
+        block_hash: None,
+        outputs: vec![
+            output(Some(1), None, "transparent"),
+            output(None, Some("uregtest1external"), "ironwood"),
+        ],
+        ..journal_send(txid)
+    }
+}
+
+fn assert_self_and_external_is_outgoing(entry: &ActivityEntry) {
+    assert_eq!(entry.id, "batch-self");
+    assert_eq!(entry.direction, "outgoing");
+    assert_eq!(entry.from_accounts, [1]);
+    assert_eq!(entry.to_accounts, [1]);
+    assert_eq!(entry.to_address, None);
+    assert_eq!(entry.external_addresses, ["uregtest1external"]);
+    assert_eq!(entry.amount_zatoshi, 200_000_000);
+}
+
+#[test]
+fn pending_batch_paying_the_sender_and_an_address_is_outgoing() {
+    let activity = unified_activity(vec![journal_self_and_external_batch("")], Vec::new(), 30);
+
+    assert_eq!(activity.len(), 1);
+    assert_self_and_external_is_outgoing(&activity[0]);
+    assert_eq!(activity[0].status, "broadcast");
+}
+
+#[test]
+fn confirmed_batch_paying_the_sender_and_an_address_is_outgoing() {
+    let mut canonical = canonical_activity("outgoing", "batch-self-tx");
+    canonical.to_account = Some(1);
+    canonical.to_accounts = vec![1];
+    canonical.recipient_addresses = vec!["tmaccount1".into(), "uregtest1external".into()];
+    canonical.external_addresses = vec!["uregtest1external".into()];
+    canonical.destination_pools = vec!["ironwood".into(), "transparent".into()];
+
+    let activity = unified_activity(
+        vec![journal_self_and_external_batch("batch-self-tx")],
+        vec![canonical],
+        30,
+    );
+
+    assert_eq!(activity.len(), 1);
+    assert_self_and_external_is_outgoing(&activity[0]);
+    assert_eq!(activity[0].status, "confirmed");
+    assert_eq!(
+        activity[0].recipient_addresses,
+        ["tmaccount1", "uregtest1external"]
+    );
+}
+
+#[test]
+fn a_send_between_the_senders_own_pools_is_still_self() {
+    let mut send = journal_send("");
+    send.to_account = Some(1);
+    send.status = "broadcast".to_owned();
+    send.block_hash = None;
+
+    let activity = unified_activity(vec![send], Vec::new(), 30);
+
+    assert_eq!(activity[0].direction, "self");
+}
+
+#[tokio::test]
+async fn account_filters_include_unmined_batch_recipients() {
+    // A batch row has no `to_account`; its recipients live in its outputs,
+    // and nothing canonical names them before the batch is mined.
+    let (state, _dir) = state_with_local_wallet();
+    let store = &state.0.store;
+    let output = |to_account| ActivityOutput {
+        to_account: Some(to_account),
+        to_address: None,
+        destination_pool: "ironwood".to_owned(),
+        amount_zatoshi: 100_000_000,
+        memo: None,
+    };
+    let batch = store
+        .claim_batch_transfer(1, "ironwood", &[output(2), output(3)], "batch-filter")
+        .unwrap();
+    // A newer unrelated payment, so the batch is not the only page entry.
+    store
+        .claim_faucet(4, "ironwood", 1_000, "unrelated-faucet")
+        .unwrap();
+
+    let ids = |body: &Value| -> Vec<String> {
+        body.as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let assert_listed_for = |status: &'static str| {
+        let state = state.clone();
+        let id = batch.id.clone();
+        async move {
+            for account in [1, 2, 3] {
+                let (code, body) = api_get(
+                    &state,
+                    &format!("/api/v1/activity?account={account}&status={status}&limit=1"),
+                )
+                .await;
+                assert_eq!(code, StatusCode::OK);
+                assert_eq!(
+                    ids(&body),
+                    [id.as_str()],
+                    "account {account} while {status}"
+                );
+            }
+            let (_, body) = api_get(
+                &state,
+                &format!("/api/v1/activity?account=5&status={status}"),
+            )
+            .await;
+            assert!(
+                !ids(&body).contains(&id),
+                "account 5 is not paid by the batch"
+            );
+        }
+    };
+
+    assert_listed_for("preparing").await;
+    store.fail(&batch.id, "insufficient funds").unwrap();
+    assert_listed_for("failed").await;
+}
+
+#[tokio::test]
+async fn activity_feed_carries_each_payment_of_a_batch() {
+    let (state, _dir) = state_with_local_wallet();
+    let store = &state.0.store;
+    let output = |to_account, amount_zatoshi, memo: Option<&str>| ActivityOutput {
+        to_account: Some(to_account),
+        to_address: None,
+        destination_pool: "ironwood".to_owned(),
+        amount_zatoshi,
+        memo: memo.map(str::to_owned),
+    };
+    let batch = store
+        .claim_batch_transfer(
+            1,
+            "ironwood",
+            &[
+                output(2, 10_000_000, Some("rent")),
+                output(3, 20_000_000, None),
+            ],
+            "batch-outputs",
+        )
+        .unwrap();
+
+    let (status, activity) = api_get(&state, "/api/v1/activity?limit=30").await;
+
+    assert_eq!(status, StatusCode::OK);
+    let entry = activity
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["id"] == batch.id.as_str())
+        .unwrap();
+    assert_eq!(entry["amount_zatoshi"], 30_000_000);
+    assert_eq!(
+        entry["outputs"],
+        json!([
+            {
+                "to_account": 2,
+                "to_address": null,
+                "destination_pool": "ironwood",
+                "amount_zatoshi": 10_000_000,
+                "memo": "rent",
+            },
+            {
+                "to_account": 3,
+                "to_address": null,
+                "destination_pool": "ironwood",
+                "amount_zatoshi": 20_000_000,
+                "memo": null,
+            },
+        ])
+    );
+}

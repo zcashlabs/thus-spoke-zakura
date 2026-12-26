@@ -1,15 +1,19 @@
 use super::*;
 
 impl Runtime {
+    /// `port_offset` is `None` when the caller asked for free loopback ports.
     pub fn start(
         &self,
         name: &InstanceName,
         no_open: bool,
         json: bool,
-        port_offset: u16,
+        port_offset: Option<u16>,
         mining: MiningConfig,
+        nu7_activation_height: u32,
     ) -> Result<()> {
-        host_ports(port_offset)?;
+        if let Some(offset) = port_offset {
+            host_ports(offset)?;
+        }
         let shutdown = Shutdown::install()?;
         let context = LifecycleContext::new_for_start(LifecyclePolicy::default(), json);
         let ownership = self.own_start(name, &shutdown, &context)?;
@@ -23,7 +27,8 @@ impl Runtime {
             );
             (|| {
                 startup_docker_reachable(&docker, json)?;
-                for image in [app_image(), lightwalletd_image(), ZAKURA_IMAGE.to_owned()] {
+                pull_missing_images(&docker)?;
+                for image in [app_image(), ZTREAMER_IMAGE.to_owned()] {
                     startup_require_image(&docker, &image)?;
                 }
                 Ok(())
@@ -50,6 +55,7 @@ impl Runtime {
             json,
             port_offset,
             mining,
+            nu7_activation_height,
             &DockerHost,
             &shutdown,
             &context,
@@ -132,6 +138,7 @@ impl Shutdown {
         let mut signals = signal_hook::iterator::Signals::new([
             signal_hook::consts::SIGINT,
             signal_hook::consts::SIGTERM,
+            signal_hook::consts::SIGHUP,
         ])
         .context("installing shutdown signal handlers")?;
         let handle = signals.handle();
@@ -329,6 +336,7 @@ pub(super) trait StartHost {
         shutdown: &Shutdown,
         port_offset: Option<u16>,
         mining: MiningConfig,
+        nu7_activation_height: u32,
         context: &LifecycleContext,
         journal: &mut recovery::RecoveryJournal,
     ) -> Result<AllocatedInstance>;
@@ -357,7 +365,7 @@ impl StartHost for DockerHost {
             context.policy.readiness_docker,
             Cancellation::Ignore,
         );
-        ["app", "zakura", "lightwalletd"]
+        ["app", "zakura"]
             .map(|service| {
                 let container = format!("{}-{service}", prefix(name));
                 let logs = readiness::diagnostic_logs(&docker, &container)
@@ -450,6 +458,7 @@ impl StartHost for DockerHost {
         shutdown: &Shutdown,
         port_offset: Option<u16>,
         mining: MiningConfig,
+        nu7_activation_height: u32,
         context: &LifecycleContext,
         journal: &mut recovery::RecoveryJournal,
     ) -> Result<AllocatedInstance> {
@@ -495,7 +504,8 @@ impl StartHost for DockerHost {
         let init_budget = context.startup_deadline(context.policy.startup_docker);
         let init_docker = docker.scoped(init_budget, context.policy.startup_docker);
         if owned_resource(&init_docker, "container", &init_name, name)?.is_none() {
-            let app = app_image();
+            let init_args = init_container_args(&prefix, name, nu7_activation_height);
+            let init_args: Vec<&str> = init_args.iter().map(String::as_str).collect();
             let init_id = create_container(
                 &init_name,
                 name,
@@ -503,23 +513,7 @@ impl StartHost for DockerHost {
                 journal,
                 init_budget,
                 volumes.clone(),
-                &[
-                    "create",
-                    "--name",
-                    &init_name,
-                    "--label",
-                    &label(name),
-                    "-v",
-                    &format!("{prefix}-wallet:/data"),
-                    "-v",
-                    &format!("{prefix}-config:/config"),
-                    &app,
-                    "init",
-                    "--data-dir",
-                    "/data",
-                    "--config-dir",
-                    "/config",
-                ],
+                &init_args,
             )?;
             shutdown.check()?;
             let start_budget = context.startup_deadline(context.policy.initialization);
@@ -554,17 +548,6 @@ impl StartHost for DockerHost {
             vec![network.clone()],
         )?;
         shutdown.check()?;
-        let lightwalletd_budget = context.startup_deadline(context.policy.startup_docker);
-        let lightwalletd_id = ensure_lightwalletd(
-            &prefix,
-            name,
-            &ports,
-            &docker.scoped(lightwalletd_budget, context.policy.startup_docker),
-            journal,
-            lightwalletd_budget,
-            vec![network.clone()],
-        )?;
-        shutdown.check()?;
         let zakura_start = context.startup_deadline(context.policy.startup_docker);
         start_container(
             &zakura_id,
@@ -591,21 +574,12 @@ impl StartHost for DockerHost {
             &context.policy,
             &docker.scoped(tip_deadline, context.policy.readiness_docker),
         )?;
-        let lightwalletd_start = context.startup_deadline(context.policy.startup_docker);
-        start_container(
-            &lightwalletd_id,
-            &format!("{prefix}-lightwalletd"),
-            &docker.scoped(lightwalletd_start, context.policy.startup_docker),
-            journal,
-            lightwalletd_start,
-        )?;
-        shutdown.check()?;
         let app_budget = context.startup_deadline(context.policy.startup_docker);
         if port_offset.is_none() {
             let docker = docker.scoped(app_budget, context.policy.startup_docker);
             ports.rpc = published_port_with(&docker, &zakura_id, "18232/tcp")?;
             ports.p2p = published_port_with(&docker, &zakura_id, "18233/tcp")?;
-            ports.lightwalletd = published_port_with(&docker, &lightwalletd_id, "9067/tcp")?;
+            ports.lightwalletd = published_port_with(&docker, &zakura_id, "9067/tcp")?;
         }
         let app_container = ensure_app(
             &prefix,
@@ -632,7 +606,7 @@ impl StartHost for DockerHost {
                 &docker.scoped(app_start, context.policy.startup_docker),
                 &app_container.id,
                 &zakura_id,
-                &lightwalletd_id,
+                &zakura_id,
             )?
         } else {
             endpoints_for(&ports)
@@ -730,7 +704,16 @@ impl Runtime {
         shutdown: &Shutdown,
     ) -> Result<()> {
         let context = LifecycleContext::new(LifecyclePolicy::default());
-        self.start_with_policy(name, no_open, json, port_offset, host, shutdown, &context)
+        self.start_with_policy(
+            name,
+            no_open,
+            json,
+            port_offset,
+            DEFAULT_NU7_ACTIVATION_HEIGHT,
+            host,
+            shutdown,
+            &context,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -741,6 +724,7 @@ impl Runtime {
         no_open: bool,
         json: bool,
         port_offset: u16,
+        nu7_activation_height: u32,
         host: &dyn StartHost,
         shutdown: &Shutdown,
         context: &LifecycleContext,
@@ -751,8 +735,9 @@ impl Runtime {
             name,
             no_open,
             json,
-            port_offset,
+            Some(port_offset),
             MiningConfig::default(),
+            nu7_activation_height,
             host,
             shutdown,
             context,
@@ -782,8 +767,9 @@ impl Runtime {
         name: &InstanceName,
         no_open: bool,
         json: bool,
-        port_offset: u16,
+        port_offset: Option<u16>,
         mining: MiningConfig,
+        nu7_activation_height: u32,
         host: &dyn StartHost,
         shutdown: &Shutdown,
         context: &LifecycleContext,
@@ -811,8 +797,9 @@ impl Runtime {
                 self,
                 name,
                 shutdown,
-                Some(port_offset),
+                port_offset,
                 mining,
+                nu7_activation_height,
                 context,
                 &mut journal,
             )?;

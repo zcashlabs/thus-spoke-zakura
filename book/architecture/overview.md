@@ -1,8 +1,14 @@
 # 2. Components and state
 
 Chapter 1 started an instance and printed four endpoints. Now we will
-follow those endpoints inward. The important question is not merely which
-container handles a request, but **which component owns the answer**.
+follow those endpoints inward. Each component owns a different answer.
+
+`ths start` runs `ztreamerd` (Zakura embedded alongside its lightwalletd-compatible
+gRPC indexer) and `ths-server` directly from a versioned runtime bundle. The same
+server serves the dashboard and wallet API. Every native listener binds to
+`127.0.0.1`, and each instance has its own data directory. The foreground launcher
+owns the child processes and cleans up their process groups on exit. `ths start --docker`,
+described in the diagram below, uses containers and volumes for those same components.
 
 A **block** is a unit of chain history. The **node tip** is Zakura's latest
 block height and hash. The **mempool** holds transactions the node knows
@@ -10,15 +16,17 @@ about before they are included in a block. A **wallet** scans chain data for
 funds it can spend. A wallet can lag the node even when both services are
 healthy.
 
-![Your machine holds the launcher, a browser and your own code; every published port binds to loopback. Inside a private Docker network sit the app, lightwalletd and Zakura containers, each backed by its own volume.](../images/architecture-topology.svg)
+![Your machine holds the launcher, a browser and your own code; every published port binds to loopback. Inside a private Docker network sit the app container and the embedded Zakura plus ztreamer container, backed by four volumes.](../images/architecture-topology.svg)
 
-1. `ths` supervises a Zakura container, a lightwalletd container, and an app
-   container on an instance-specific Docker network.
-2. Zakura owns Regtest blocks, mempool, and JSON-RPC. lightwalletd follows
-   Zakura and serves compact blocks to wallet clients over gRPC.
+1. `ths` supervises an embedded Zakura + `ztreamer` container (`zakura`, also
+   aliased as `lightwalletd`) and an app container on an instance-specific Docker
+   network.
+2. Embedded Zakura owns Regtest blocks, mempool, and JSON-RPC, while `ztreamer`
+   indexes the chain and serves compact blocks to wallet clients over
+   lightwalletd-compatible gRPC.
 3. The app runs `ths-server`. It serves both `/api/v1/` and the built React
-   dashboard, owns the wallet databases, and uses lightwalletd to scan and
-   broadcast.
+   dashboard, owns the wallet databases, and uses the `ztreamer` gRPC endpoint
+   to scan and broadcast.
 4. A browser or local program reaches only the loopback-published ports.
    Internal container listeners can use `0.0.0.0` inside the private network;
    every host-published service binds to `127.0.0.1`.
@@ -28,7 +36,7 @@ healthy.
 | Component | Owns | Read it through |
 | --- | --- | --- |
 | Zakura | Canonical chain, block height and hash, mempool, transaction lookup | JSON-RPC or the server's explorer API |
-| lightwalletd | Compact-block index and gRPC stream over the node's chain | A lightwalletd-compatible wallet client |
+| `ztreamer` (lightwalletd gRPC) | Compact-block index and gRPC stream over the embedded node's chain | A lightwalletd-compatible wallet client |
 | Wallet SDK in `ths-server` | Scanned notes, transparent outputs, and spendable balances in `wallet.db` | The server's wallet snapshot and accounts API |
 | Server SQLite store | Seed, derived account records, activity, and idempotency keys in `ths.db` | Server API and local development commands |
 | Browser | UI state and a query cache of server responses | Wallet, Explorer, and Network pages |

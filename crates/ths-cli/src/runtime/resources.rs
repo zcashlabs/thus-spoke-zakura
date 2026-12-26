@@ -358,6 +358,35 @@ pub(super) fn volume_dependency(
         .with_context(|| format!("missing allocated dependency {target}"))
 }
 
+/// The one-shot `init` container writes the node configuration and stores the NU7
+/// height with the instance. The app reads that stored height on every start, so
+/// only `init` receives it.
+pub(super) fn init_container_args(
+    prefix: &str,
+    name: &InstanceName,
+    nu7_activation_height: u32,
+) -> Vec<String> {
+    vec![
+        "create".into(),
+        "--name".into(),
+        format!("{prefix}-init"),
+        "--label".into(),
+        label(name),
+        "-v".into(),
+        format!("{prefix}-wallet:/data"),
+        "-v".into(),
+        format!("{prefix}-config:/config"),
+        app_image(),
+        "init".into(),
+        "--data-dir".into(),
+        "/data".into(),
+        "--config-dir".into(),
+        "/config".into(),
+        "--nu7-height".into(),
+        nu7_activation_height.to_string(),
+    ]
+}
+
 pub(super) fn ensure_zakura(
     prefix: &str,
     name: &InstanceName,
@@ -367,12 +396,13 @@ pub(super) fn ensure_zakura(
     deadline: Deadline,
     mut dependencies: Vec<recovery::ResourceRef>,
 ) -> Result<String> {
-    for suffix in ["chain", "config"] {
+    for suffix in ["chain", "lightwalletd", "config"] {
         dependencies.push(volume_dependency(journal, &format!("{prefix}-{suffix}"))?);
     }
 
     let rpc_bind = loopback_publish(ports.rpc, 18232);
     let p2p_bind = loopback_publish(ports.p2p, 18233);
+    let lightwalletd_bind = loopback_publish(ports.lightwalletd, 9067);
     create_container(
         &format!("{prefix}-zakura"),
         name,
@@ -388,56 +418,6 @@ pub(super) fn ensure_zakura(
             prefix,
             "--network-alias",
             "zakura",
-            "--label",
-            &label(name),
-            "-p",
-            &rpc_bind,
-            "-p",
-            &p2p_bind,
-            "-v",
-            &format!("{prefix}-chain:/data"),
-            "-v",
-            &format!("{prefix}-config:/config:ro"),
-            "-e",
-            "CONFIG_FILE_PATH=/config/zakurad.toml",
-            "-e",
-            "ZAKURA_STATE__CACHE_DIR=/data",
-            ZAKURA_IMAGE,
-            "zakurad",
-            "start",
-        ],
-    )
-}
-pub(super) fn ensure_lightwalletd(
-    prefix: &str,
-    name: &InstanceName,
-    ports: &HostPorts,
-    docker: &impl DockerResourceCommands,
-    journal: &mut recovery::RecoveryJournal,
-    deadline: Deadline,
-    mut dependencies: Vec<recovery::ResourceRef>,
-) -> Result<String> {
-    dependencies.push(volume_dependency(
-        journal,
-        &format!("{prefix}-lightwalletd"),
-    )?);
-
-    let image = lightwalletd_image();
-    let lightwalletd_bind = loopback_publish(ports.lightwalletd, 9067);
-    let target = format!("{prefix}-lightwalletd");
-    create_container(
-        &target,
-        name,
-        docker,
-        journal,
-        deadline,
-        dependencies,
-        &[
-            "create",
-            "--name",
-            &target,
-            "--network",
-            prefix,
             "--network-alias",
             "lightwalletd",
             "--label",
@@ -445,25 +425,33 @@ pub(super) fn ensure_lightwalletd(
             "--user",
             "0:0",
             "-p",
+            &rpc_bind,
+            "-p",
+            &p2p_bind,
+            "-p",
             &lightwalletd_bind,
             "-v",
-            &format!("{prefix}-lightwalletd:/var/lib/lightwalletd"),
-            &image,
-            "--no-tls-very-insecure",
-            "--grpc-bind-addr",
+            &format!("{prefix}-chain:/data"),
+            "-v",
+            &format!("{prefix}-lightwalletd:/var/lib/ztreamer"),
+            "-v",
+            &format!("{prefix}-config:/config:ro"),
+            "-e",
+            "ZAKURA_STATE__CACHE_DIR=/data",
+            // ztreamerd emits ANSI color codes without a TTY unless NO_COLOR is set.
+            "-e",
+            "NO_COLOR=1",
+            ZTREAMER_IMAGE,
+            "--zakura-config",
+            "/config/zakurad.toml",
+            "--index-dir",
+            "/var/lib/ztreamer/index",
+            "--index-map-size",
+            ZTREAMER_INDEX_MAP_SIZE,
+            "--grpc-listen",
             "0.0.0.0:9067",
-            "--rpchost",
-            "zakura",
-            "--rpcport",
-            "18232",
-            "--rpcuser",
-            "unused",
-            "--rpcpassword",
-            "unused",
-            "--data-dir",
-            "/var/lib/lightwalletd",
-            "--log-file",
-            "/dev/stdout",
+            "--metrics-listen",
+            "127.0.0.1:9999",
         ],
     )
 }
@@ -669,15 +657,8 @@ pub(super) fn start_container(
     Ok(())
 }
 
-pub(super) fn inspect_endpoints(prefix: &str) -> Result<Endpoints> {
-    inspect_endpoints_with(
-        &DockerCli,
-        &format!("{prefix}-app"),
-        &format!("{prefix}-zakura"),
-        &format!("{prefix}-lightwalletd"),
-    )
-}
-
+/// `lightwalletd` is the container that publishes the lightwalletd port: the zakura container,
+/// or the separate lightwalletd container of an instance from an earlier release.
 pub(super) fn inspect_endpoints_with(
     docker: &impl DockerResourceCommands,
     app: &str,

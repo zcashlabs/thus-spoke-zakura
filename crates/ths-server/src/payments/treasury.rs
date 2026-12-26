@@ -88,10 +88,14 @@ pub(crate) trait FaucetRuntime: Sync {
         self.mine_and_sync(1).await
     }
     async fn mine_and_sync(&self, blocks: u32) -> anyhow::Result<()>;
+    async fn mine_empty_and_sync(&self, blocks: u32) -> anyhow::Result<()> {
+        self.mine_and_sync(blocks).await
+    }
     async fn mine_to_height(&self, height: u64) -> anyhow::Result<()> {
         let current = self.chain_height().await?;
         if height > current {
-            self.mine_and_sync(u32::try_from(height - current)?).await?;
+            self.mine_empty_and_sync(u32::try_from(height - current)?)
+                .await?;
         }
         anyhow::ensure!(
             self.chain_height().await? >= height,
@@ -226,6 +230,16 @@ impl FaucetRuntime for AppState {
     }
     async fn mine_and_sync(&self, blocks: u32) -> anyhow::Result<()> {
         FaucetRuntime::mine_and_sync(
+            &PaymentAttempt {
+                state: self,
+                dispatch_deadline: None,
+            },
+            blocks,
+        )
+        .await
+    }
+    async fn mine_empty_and_sync(&self, blocks: u32) -> anyhow::Result<()> {
+        FaucetRuntime::mine_empty_and_sync(
             &PaymentAttempt {
                 state: self,
                 dispatch_deadline: None,
@@ -382,6 +396,11 @@ impl FaucetRuntime for PaymentAttempt<'_> {
 
     async fn mine_and_sync(&self, blocks: u32) -> anyhow::Result<()> {
         PaymentAttempt::mine_and_sync(self, blocks).await?;
+        Ok(())
+    }
+
+    async fn mine_empty_and_sync(&self, blocks: u32) -> anyhow::Result<()> {
+        PaymentAttempt::mine_empty_and_sync(self, blocks).await?;
         Ok(())
     }
 }
@@ -606,6 +625,7 @@ where
 {
     runtime.resume_shielding().await?;
     let mut reconciled_after_scan_required = false;
+    let mut advanced_anchor = false;
     loop {
         match runtime
             .prepare_payment(
@@ -620,6 +640,25 @@ where
         {
             Ok(prepared) => return Ok(prepared),
             Err(error) => {
+                if let Some(PaymentError::AnchorPending { height }) = error.downcast_ref() {
+                    if advanced_anchor {
+                        return Err(error);
+                    }
+                    let current = runtime.chain_height().await?;
+                    if current < *height {
+                        // Same path as maturity mining: mempool mode never
+                        // mines this block on its own with an empty mempool.
+                        runtime
+                            .mine_empty_and_sync(u32::try_from(*height - current)?)
+                            .await?;
+                    }
+                    if runtime.chain_height().await? < *height {
+                        return Err(error);
+                    }
+                    runtime.synchronize_latest().await?;
+                    advanced_anchor = true;
+                    continue;
+                }
                 if matches!(error.downcast_ref(), Some(PaymentError::ScanRequired)) {
                     if !reconciled_after_scan_required {
                         runtime.synchronize_latest().await?;
@@ -849,6 +888,30 @@ pub(crate) async fn provision_initial_balance_with_history(
         .synchronize_wallet(None)
         .await
         .context("synchronizing confirmed startup funding")?;
+    // A tip-level receipt is confirmed but has no spendable NU7 anchor yet.
+    // Recheck on every startup, including after a failed maturation attempt;
+    // the SDK excludes funding already reserved by a retained signed payment.
+    if state
+        .0
+        .wallet
+        .startup_anchor_height(&funding.txid)
+        .await?
+        .is_some()
+    {
+        attempt
+            .mine_and_sync(1)
+            .await
+            .context("advancing the startup funding anchor")?;
+        if state
+            .0
+            .wallet
+            .startup_anchor_height(&funding.txid)
+            .await?
+            .is_some()
+        {
+            return Err(crate::bootstrap::ReadinessError::FundingPending.into());
+        }
+    }
     // Completed provisioning survives user spending. The five-ZEC balance is
     // an initial readiness invariant, not a permanent account restriction.
     if already_provisioned {

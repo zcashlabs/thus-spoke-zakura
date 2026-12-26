@@ -49,6 +49,8 @@ export const activitySchema = z.object({
   to_accounts: z.array(z.number().int().min(1).max(5)).optional(),
   to_address: z.string().nullable().default(null),
   recipient_addresses: z.array(z.string()).optional(),
+  /** Recipients outside the development accounts; `recipient_addresses` may also list accounts. */
+  external_addresses: z.array(z.string()).optional(),
   source_pool: poolSchema.nullable(),
   destination_pool: poolSchema.nullable(),
   source_pools: z.array(poolSchema).optional(),
@@ -66,8 +68,52 @@ export const activitySchema = z.object({
 });
 export type Activity = z.infer<typeof activitySchema>;
 
+const developmentAccount = z.number().int().min(1).max(5);
+
+/** A memo as the wallet stored it: UTF-8 text, or any other memo's bytes as hex. */
+export const storedMemoSchema = z.union([
+  z.strictObject({ text: z.string() }),
+  z.strictObject({ hex: z.string().regex(/^[0-9a-f]*$/) }),
+]);
+export type StoredMemo = z.infer<typeof storedMemoSchema>;
+
+/** One output a development account sent or received, as the local wallet recorded it. */
+export const walletOutputSchema = z.object({
+  pool: z.enum(['transparent', 'sapling', 'orchard', 'ironwood']),
+  index: z.number().int().nonnegative(),
+  value_zatoshi: zatoshi,
+  /** `faucet` for an output the treasury paid; null for an address outside accounts 1-5. */
+  from: z.union([developmentAccount, z.literal('faucet')]).nullable(),
+  to: developmentAccount.nullable(),
+  to_address: z.string().nullable(),
+  change: z.boolean(),
+  memo: storedMemoSchema.nullable(),
+});
+export type WalletOutput = z.infer<typeof walletOutputSchema>;
+
+export const walletTransactionSchema = z.object({
+  txid: z.string(),
+  status: z.enum(['pending', 'confirmed']),
+  mined_height: z.number().int().nonnegative().nullable(),
+  confirmations: z.number().int().nonnegative(),
+  fee_zatoshi: zatoshi.nullable(),
+  /** Whether memos and change flags are final. */
+  details: z.enum(['pending', 'complete', 'unavailable']),
+  outputs: z.array(walletOutputSchema),
+  spends: z.array(
+    z.object({
+      account: developmentAccount,
+      pool: z.enum(['transparent', 'sapling', 'orchard', 'ironwood']),
+      value_zatoshi: zatoshi,
+    }),
+  ),
+});
+export type WalletTransaction = z.infer<typeof walletTransactionSchema>;
+
 export const addressFaucetSchema = z.object({
   address: z.string(),
+  /** `unknown` for a payment saved before a Sapling-only address was rejected. */
+  destination_pool: z.union([poolSchema, z.literal('unknown')]),
   amount_zatoshi: zatoshi,
   txid: z.string(),
   block_hash: z.string().nullable(),
@@ -85,6 +131,12 @@ export const paymentUriSchema = z.object({
   memo: z.string().nullable(),
 });
 export type PaymentUri = z.infer<typeof paymentUriSchema>;
+
+/** A Regtest address as resolved by the address faucet's own (looser) rule. */
+export const faucetAddressParsedSchema = z.object({
+  to_account: z.number().int().nullable(),
+});
+export type FaucetAddressParsed = z.infer<typeof faucetAddressParsedSchema>;
 
 export const chainInfoSchema = z.object({
   chain: z.string(),
@@ -132,6 +184,8 @@ export const statusSchema = z.object({
   endpoints: endpointsSchema.optional(),
   // Optional so a newer dashboard remains compatible with an older server.
   wallet_sync: walletSyncSchema.optional(),
+  // Optional so a dashboard built before #450 still loads; absent on older servers.
+  nu7_activation_height: z.number().int().nonnegative().optional(),
 });
 export type Status = z.infer<typeof statusSchema>;
 
@@ -267,17 +321,23 @@ export type Transaction = z.infer<typeof transactionSchema>;
 export const addressSchema = z.object({
   address: z.string(),
   balance: z.looseObject({
-    balance: z.number().int().nonnegative().default(0),
-    received: z.number().int().nonnegative().default(0),
+    balance: zatoshi.default(0n),
+    received: zatoshi.default(0n),
   }),
 });
 export type AddressInfo = z.infer<typeof addressSchema>;
 
-/** Fee and maximum spendable amount from a server-side dry-run proposal. */
+/**
+ * Fee and maximum spendable amount from a server-side dry-run proposal.
+ * `pending_zatoshi` is Ironwood mined at the tip, left out of `max_zatoshi`
+ * until the chain reaches `anchor_height`.
+ */
 export const sendQuoteSchema = z.object({
   available_zatoshi: zatoshi,
   fee_zatoshi: zatoshi,
   max_zatoshi: zatoshi,
+  pending_zatoshi: zatoshi.default(0n),
+  anchor_height: z.number().int().nullable().default(null),
 });
 export type SendQuote = z.infer<typeof sendQuoteSchema>;
 export interface SendQuoteInput {

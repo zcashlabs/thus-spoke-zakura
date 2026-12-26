@@ -33,6 +33,7 @@ const PROCESS_STOP_TIMEOUT: Duration = Duration::from_secs(10);
 const PROCESS_KILL_TIMEOUT: Duration = Duration::from_secs(5);
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
 const FALLBACK_COMMAND_TIMEOUT: Duration = Duration::from_secs(2);
+const ZTREAMER_IMAGE: &str = "ghcr.io/zcashlabs/ztreamer:sha-1213606@sha256:ad249e695d765d0253d79fc3141435b2021fe1b50d6423d3a6bd4616e8d63c0e";
 
 #[derive(Clone, Debug)]
 pub(crate) struct CommandOutput {
@@ -103,7 +104,6 @@ struct OwnedNames {
     chain_volume: String,
     lightwalletd_volume: String,
     node_container: String,
-    lightwalletd_container: String,
 }
 
 impl OwnedNames {
@@ -114,7 +114,6 @@ impl OwnedNames {
             chain_volume: format!("{prefix}-chain"),
             lightwalletd_volume: format!("{prefix}-lightwalletd"),
             node_container: format!("{prefix}-zakura"),
-            lightwalletd_container: format!("{prefix}-lightwalletd"),
             prefix,
         }
     }
@@ -122,7 +121,6 @@ impl OwnedNames {
     fn as_json(&self) -> Value {
         json!({
             "chain_volume": self.chain_volume,
-            "lightwalletd_container": self.lightwalletd_container,
             "lightwalletd_volume": self.lightwalletd_volume,
             "network": self.network,
             "node_container": self.node_container,
@@ -302,6 +300,7 @@ pub struct RegtestStack {
     lightwalletd_port: Option<u16>,
     mining_mode: Option<&'static str>,
     block_time: Option<u64>,
+    nu7_activation_height: Option<u32>,
     start_attempted: bool,
     shutdown_complete: bool,
     cleanup_errors: Vec<String>,
@@ -356,6 +355,7 @@ impl RegtestStack {
             lightwalletd_port: None,
             mining_mode: None,
             block_time: None,
+            nu7_activation_height: None,
             start_attempted: false,
             shutdown_complete: false,
             cleanup_errors: Vec::new(),
@@ -373,6 +373,13 @@ impl RegtestStack {
     pub fn configure_mining(&mut self, mode: &'static str, block_time: Option<u64>) -> &mut Self {
         self.mining_mode = Some(mode);
         self.block_time = block_time;
+        self
+    }
+
+    /// Selects the NU7 activation height that `init` records with the fixture
+    /// instance, as `ths start --nu7-height` does for a launched one.
+    pub fn configure_nu7_activation_height(&mut self, height: u32) -> &mut Self {
+        self.nu7_activation_height = Some(height);
         self
     }
 
@@ -394,18 +401,18 @@ impl RegtestStack {
             "checking Docker",
         )
         .await?;
-        self.server_checked(
-            vec![
-                "init".into(),
-                "--data-dir".into(),
-                self.data_dir.display().to_string(),
-                "--config-dir".into(),
-                self.config_dir.display().to_string(),
-            ],
-            INIT_TIMEOUT,
-            "initializing the isolated server data",
-        )
-        .await?;
+        let mut init = vec![
+            "init".into(),
+            "--data-dir".into(),
+            self.data_dir.display().to_string(),
+            "--config-dir".into(),
+            self.config_dir.display().to_string(),
+        ];
+        if let Some(height) = self.nu7_activation_height {
+            init.extend(["--nu7-height".into(), height.to_string()]);
+        }
+        self.server_checked(init, INIT_TIMEOUT, "initializing the isolated server data")
+            .await?;
 
         let network = DockerResource::Network(self.names.network.clone());
         let chain_volume = DockerResource::Volume(self.names.chain_volume.clone());
@@ -452,81 +459,48 @@ impl RegtestStack {
                 self.names.network.clone(),
                 "--network-alias".into(),
                 "zakura".into(),
+                "--network-alias".into(),
+                "lightwalletd".into(),
+                // The private host-mounted config is mode 0700. Run as root inside
+                // the container so embedded ztreamer can read that config and write
+                // its LMDB index volume while preserving private host permissions.
+                "--user".into(),
+                "0:0".into(),
                 "--volume".into(),
                 format!("{}:/data", self.names.chain_volume),
                 "--volume".into(),
+                format!("{}:/var/lib/ztreamer", self.names.lightwalletd_volume),
+                "--volume".into(),
                 format!("{}:/config:ro", self.config_dir.display()),
                 "--env".into(),
-                "CONFIG_FILE_PATH=/config/zakurad.toml".into(),
-                "--env".into(),
                 "ZAKURA_STATE__CACHE_DIR=/data".into(),
-                // The private host-mounted config is mode 0700. Keep the
-                // image entrypoint from dropping to its default UID so the
-                // isolated node can read that config while preserving its
-                // private host permissions.
-                "--env".into(),
-                "UID=0".into(),
-                "--env".into(),
-                "GID=0".into(),
                 "--publish".into(),
                 "127.0.0.1::18232".into(),
-                "zakuracore/zakura:1.6.0".into(),
-                "zakurad".into(),
-                "start".into(),
+                "--publish".into(),
+                "127.0.0.1::9067".into(),
+                ZTREAMER_IMAGE.into(),
+                "--zakura-config".into(),
+                "/config/zakurad.toml".into(),
+                "--index-dir".into(),
+                "/var/lib/ztreamer/index".into(),
+                "--index-map-size".into(),
+                "1073741824".into(),
+                "--grpc-listen".into(),
+                "0.0.0.0:9067".into(),
+                "--metrics-listen".into(),
+                "127.0.0.1:9999".into(),
             ],
             COMMAND_TIMEOUT,
             false,
-            "starting the fixture Zakura node",
+            "starting the fixture Zakura and ztreamer node",
         )
         .await?;
         let node_inspect = self.inspect_container(&self.names.node_container).await?;
         let node_port = published_loopback_port(&node_inspect, "18232/tcp")?;
+        let lightwalletd_port = published_loopback_port(&node_inspect, "9067/tcp")?;
         self.node_url = format!("http://127.0.0.1:{node_port}");
-        self.wait_for_node_ready().await?;
-
-        let lightwalletd = DockerResource::Container(self.names.lightwalletd_container.clone());
-        self.claim_docker_resource(lightwalletd).await?;
-        self.docker_checked(
-            vec![
-                "run".into(),
-                "--detach".into(),
-                "--name".into(),
-                self.names.lightwalletd_container.clone(),
-                "--network".into(),
-                self.names.network.clone(),
-                "--user".into(),
-                "0:0".into(),
-                "--volume".into(),
-                format!("{}:/var/lib/lightwalletd", self.names.lightwalletd_volume),
-                "--publish".into(),
-                "127.0.0.1::9067".into(),
-                "ths-recovery-lightwalletd:local".into(),
-                "--no-tls-very-insecure".into(),
-                "--grpc-bind-addr".into(),
-                "0.0.0.0:9067".into(),
-                "--rpchost".into(),
-                "zakura".into(),
-                "--rpcport".into(),
-                "18232".into(),
-                "--rpcuser".into(),
-                "unused".into(),
-                "--rpcpassword".into(),
-                "unused".into(),
-                "--data-dir".into(),
-                "/var/lib/lightwalletd".into(),
-                "--log-file".into(),
-                "/dev/stdout".into(),
-            ],
-            COMMAND_TIMEOUT,
-            false,
-            "starting fixture lightwalletd",
-        )
-        .await?;
-        let lightwalletd_inspect = self
-            .inspect_container(&self.names.lightwalletd_container)
-            .await?;
-        let lightwalletd_port = published_loopback_port(&lightwalletd_inspect, "9067/tcp")?;
         self.lightwalletd_port = Some(lightwalletd_port);
+        self.wait_for_node_ready().await?;
 
         self.cleanup.push(CleanupResource::Proxy);
         self.proxy = Some(GenerateFaultProxy::start(self.node_url.clone()).await?);
@@ -809,11 +783,6 @@ impl RegtestStack {
         self.assert_server_running()?;
         self.assert_container_running_with_timeout(
             &self.names.node_container,
-            remaining_timeout(deadline, COMMAND_TIMEOUT)?,
-        )
-        .await?;
-        self.assert_container_running_with_timeout(
-            &self.names.lightwalletd_container,
             remaining_timeout(deadline, COMMAND_TIMEOUT)?,
         )
         .await
@@ -1241,7 +1210,6 @@ impl RecoveryFailureReporter {
             None => (
                 json!({
                     "chain_volume": "not-reached",
-                    "lightwalletd_container": "not-reached",
                     "lightwalletd_volume": "not-reached",
                     "network": "not-reached",
                     "node_container": "not-reached",

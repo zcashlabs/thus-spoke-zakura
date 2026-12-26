@@ -144,16 +144,14 @@ jobs:
       - name: Export the build
         run: |
           version="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\([^"]*\)"/\1/p' Cargo.toml)"
-          zakura="$(sed -n 's/^pub\(crate\)\? *const ZAKURA_IMAGE: &str = "\(.*\)";$/\2/p' \
+          ztreamer="$(sed -n 's/^pub(\([^)]*\)) *const ZTREAMER_IMAGE: &str = "\(.*\)";$/\2/p' \
             crates/ths-cli/src/runtime/images.rs)"
           test -n "$version"
-          test -n "$zakura"
+          test -n "$ztreamer"
           mkdir -p preview-artifact
           cp target/release/ths preview-artifact/ths
           docker save "ghcr.io/zcashlabs/thus-spoke-zakura-app:$version" -o preview-artifact/app.tar
-          docker save "ghcr.io/zcashlabs/thus-spoke-zakura-lightwalletd:$version" \
-            -o preview-artifact/lightwalletd.tar
-          docker save "$zakura" -o preview-artifact/zakura.tar
+          docker save "$ztreamer" -o preview-artifact/ztreamer.tar
       - name: Upload the build
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -197,8 +195,7 @@ jobs:
       - name: Load the images
         run: |
           docker load --input preview-artifact/app.tar
-          docker load --input preview-artifact/lightwalletd.tar
-          docker load --input preview-artifact/zakura.tar
+          docker load --input preview-artifact/ztreamer.tar
           chmod +x preview-artifact/ths
       - name: Stop the previous preview
         env:

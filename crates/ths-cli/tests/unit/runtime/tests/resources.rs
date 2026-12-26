@@ -7,21 +7,29 @@ fn endpoint_inspection_uses_each_containers_actual_published_ports() {
         ("app-id", "8080/tcp", "41001"),
         ("zakura-id", "18232/tcp", "41002"),
         ("zakura-id", "18233/tcp", "41003"),
-        ("lightwalletd-id", "9067/tcp", "41004"),
+        ("zakura-id", "9067/tcp", "41004"),
     ] {
         docker.extra_output.insert(
             format!("inspect --format {{{{(index (index .NetworkSettings.Ports \"{internal}\") 0).HostPort}}}} {container}"),
             published.into(),
         );
     }
-    let endpoints =
-        inspect_endpoints_with(&docker, "app-id", "zakura-id", "lightwalletd-id").unwrap();
+    let endpoints = inspect_endpoints_with(&docker, "app-id", "zakura-id", "zakura-id").unwrap();
     assert_eq!(endpoints.dashboard, "http://127.0.0.1:41001");
     assert_eq!(endpoints.rpc, "http://127.0.0.1:41002");
     assert_eq!(endpoints.p2p, "127.0.0.1:41003");
     assert_eq!(endpoints.lightwalletd, "http://127.0.0.1:41004");
+    // an instance from an earlier release publishes lightwalletd from its own container.
+    docker.extra_output.insert(
+        "inspect --format {{(index (index .NetworkSettings.Ports \"9067/tcp\") 0).HostPort}} lightwalletd-id".into(),
+        "41005".into(),
+    );
+    let endpoints =
+        inspect_endpoints_with(&docker, "app-id", "zakura-id", "lightwalletd-id").unwrap();
+    assert_eq!(endpoints.lightwalletd, "http://127.0.0.1:41005");
+    assert_eq!(endpoints.rpc, "http://127.0.0.1:41002");
     docker.extra_output.clear();
-    assert!(inspect_endpoints_with(&docker, "app-id", "zakura-id", "lightwalletd-id").is_err());
+    assert!(inspect_endpoints_with(&docker, "app-id", "zakura-id", "zakura-id").is_err());
 }
 
 #[test]
@@ -629,6 +637,31 @@ fn app_container_receives_the_selected_mining_mode() {
     });
     assert!(manual.contains(&"THS_MINING_MODE=manual".to_owned()));
     assert!(!manual.iter().any(|arg| arg.starts_with("THS_BLOCK_TIME=")));
+}
+
+#[test]
+fn init_container_receives_the_selected_nu7_activation_height() {
+    for height in [DEFAULT_NU7_ACTIVATION_HEIGHT, 150] {
+        let args = init_container_args("ths-alpha", &name("alpha"), height);
+        let init = args
+            .iter()
+            .position(|arg| arg == "init")
+            .expect("the init container runs the server's init command");
+        assert_eq!(
+            &args[init..],
+            [
+                "init",
+                "--data-dir",
+                "/data",
+                "--config-dir",
+                "/config",
+                "--nu7-height",
+                &height.to_string(),
+            ]
+        );
+        assert!(args.contains(&"ths-alpha-wallet:/data".to_owned()));
+        assert!(args.contains(&"ths-alpha-config:/config".to_owned()));
+    }
 }
 
 #[test]

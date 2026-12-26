@@ -6,7 +6,7 @@ use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
 
 use crate::runtime::InstanceName;
-pub(crate) use amount::{SendAmount, ZecAmount};
+pub(crate) use amount::{SendAmount, ZecAmount, parse_zec_zatoshi};
 
 #[derive(Parser)]
 #[command(
@@ -29,11 +29,27 @@ pub(crate) struct Cli {
 pub(crate) enum Command {
     /// Start an environment in the foreground; interrupting deletes it.
     Start {
+        /// Removed when native became the default; kept hidden only so it is
+        /// rejected with a migration message.
+        #[arg(long, hide = true)]
+        native: bool,
+        /// Start Docker containers instead of the native runtime.
+        #[arg(long)]
+        docker: bool,
+        /// Native runtime bundle to use instead of the installed one.
+        #[arg(long, conflicts_with = "docker")]
+        runtime_dir: Option<PathBuf>,
+        /// Native startup and settlement deadline in seconds (default 180).
+        #[arg(long, conflicts_with = "docker", value_parser = clap::value_parser!(u64).range(1..))]
+        timeout: Option<u64>,
         #[arg(long)]
         no_open: bool,
+        /// Take unused loopback ports instead of the fixed defaults.
+        #[arg(long, conflicts_with = "port_offset")]
+        free_ports: bool,
         /// Add this many to the default loopback ports. Must be a multiple of 10.
-        #[arg(long, default_value_t = 0)]
-        port_offset: u16,
+        #[arg(long, value_name = "OFFSET")]
+        port_offset: Option<u16>,
         /// Mine a block every SECS seconds, even when there are no transactions.
         #[arg(
             long,
@@ -48,20 +64,41 @@ pub(crate) enum Command {
         /// Never mine automatically; confirmed work waits for `ths mine`.
         #[arg(long)]
         no_auto_mine: bool,
+        /// Activate NU7 at this block height. Fixed for the life of the instance.
+        #[arg(
+            long,
+            value_name = "HEIGHT",
+            default_value_t = crate::runtime::DEFAULT_NU7_ACTIVATION_HEIGHT,
+            value_parser = clap::value_parser!(u32).range(1..)
+        )]
+        nu7_height: u32,
     },
     /// Wait until an existing environment is settled.
     Wait {
         /// Maximum time for settlement, in seconds.
-        #[arg(long, default_value_t = 120)]
+        #[arg(long, default_value_t = 120, value_parser = clap::value_parser!(u64).range(1..))]
         timeout: u64,
     },
     /// Run a command in a fresh, settled environment and delete it afterward.
     Run {
+        /// Removed when native became the default; kept hidden only so it is
+        /// rejected with a migration message.
+        #[arg(long, hide = true)]
+        native: bool,
+        /// Start Docker containers instead of the native runtime.
+        #[arg(long)]
+        docker: bool,
+        /// Native runtime bundle to use instead of the installed one.
+        #[arg(long, conflicts_with = "docker")]
+        runtime_dir: Option<PathBuf>,
         /// Maximum time for startup and settlement, in seconds.
-        #[arg(long, default_value_t = 120)]
+        #[arg(long, default_value_t = 120, value_parser = clap::value_parser!(u64).range(1..))]
         timeout: u64,
         /// Command and arguments to execute.
-        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        // Without `allow_hyphen_values`, an unknown option before the command is
+        // rejected instead of being executed as the program. Arguments after the
+        // program name, and anything after `--`, still pass through unchanged.
+        #[arg(required = true, trailing_var_arg = true)]
         command: Vec<OsString>,
     },
     /// Build the runtime images from the current source.
@@ -179,8 +216,19 @@ pub(crate) enum Command {
     },
     /// List known environments.
     List,
-    /// Check local Docker and configuration prerequisites.
-    Doctor,
+    /// Check local runtime and configuration prerequisites.
+    Doctor {
+        /// Removed when native became the default; kept hidden only so it is
+        /// rejected with a migration message.
+        #[arg(long, hide = true)]
+        native: bool,
+        /// Check Docker instead of the native runtime.
+        #[arg(long)]
+        docker: bool,
+        /// Native runtime bundle to check instead of the installed one.
+        #[arg(long, conflicts_with = "docker")]
+        runtime_dir: Option<PathBuf>,
+    },
     /// Print a shell completion script.
     Completions {
         /// Shell that will load the script.
@@ -198,6 +246,31 @@ pub(crate) enum WalletCommand {
         /// Maximum number of entries to print (1-100).
         #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..=100))]
         limit: Option<u32>,
+        /// Only show activity involving this account (1-5).
+        #[arg(long, value_parser = clap::value_parser!(u8).range(1..=5))]
+        account: Option<u8>,
+        /// Only show activity of this kind.
+        #[arg(long, value_enum)]
+        kind: Option<ActivityKind>,
+        /// Only show activity in this state.
+        #[arg(long, value_enum)]
+        status: Option<ActivityStatus>,
+        /// Show entries older than this activity ID; not usable with --watch.
+        #[arg(long, value_name = "ACTIVITY_ID", conflicts_with = "watch")]
+        before: Option<String>,
+        /// Keep the recent-activity view updated until interrupted.
+        #[arg(long)]
+        watch: bool,
+    },
+    /// Show what the local wallet recorded about one transaction for accounts
+    /// 1-5: outputs, change, memos, spent notes, and fee.
+    Tx {
+        /// Transaction ID.
+        #[arg(value_parser = parse_txid)]
+        txid: String,
+        /// Only show outputs and spends of this account (1-5).
+        #[arg(long, value_parser = clap::value_parser!(u8).range(1..=5))]
+        account: Option<u8>,
     },
     /// Show an account's spendable funds, fee, and maximum send for one pool
     /// route, without sending.
@@ -288,7 +361,8 @@ pub(crate) struct SendArgs {
     )]
     pub(crate) to_address: Option<String>,
     /// ZIP-321 payment URI to pay instead of --to. It sets the destination,
-    /// pool, and memo, and the amount unless it omits one.
+    /// pool, and memo, and the amount unless it omits one. A multi-recipient URI
+    /// pays every recipient in one transaction and must set each amount.
     #[arg(long, conflicts_with_all = ["destination_pool", "memo"])]
     pub(crate) uri: Option<String>,
     /// Amount of ZEC to send, up to 8 decimal places. With --uri, only for a
@@ -351,7 +425,58 @@ impl Pool {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+#[value(rename_all = "lower")]
+pub(crate) enum ActivityKind {
+    Send,
+    Faucet,
+    Transaction,
+}
+
+impl ActivityKind {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Send => "send",
+            Self::Faucet => "faucet",
+            Self::Transaction => "transaction",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+#[value(rename_all = "lower")]
+pub(crate) enum ActivityStatus {
+    Preparing,
+    Prepared,
+    Broadcast,
+    Pending,
+    Confirmed,
+    Unconfirmed,
+    Failed,
+}
+
+impl ActivityStatus {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Preparing => "preparing",
+            Self::Prepared => "prepared",
+            Self::Broadcast => "broadcast",
+            Self::Pending => "pending",
+            Self::Confirmed => "confirmed",
+            Self::Unconfirmed => "unconfirmed",
+            Self::Failed => "failed",
+        }
+    }
+}
+
 fn _assert_pathbuf_send(_: PathBuf) {}
+
+fn parse_txid(value: &str) -> Result<String> {
+    if value.len() != 64 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        bail!("transaction ID must be 64 hexadecimal characters");
+    }
+    Ok(value.to_ascii_lowercase())
+}
 
 /// `--memo ""` is allowed and sends an explicit empty text memo.
 fn parse_memo(value: &str) -> Result<String> {

@@ -20,7 +20,15 @@ case "$1 $2" in
             printf 'error: no such object: %s\n' "$target" >&2
             exit 1
         fi
-        printf '%s\n' "$THS_TEST_PORT"
+        # Per-port overrides let each fixture instance report distinct host ports.
+        container_port=$(printf '%s' "$3" | sed -n 's/.*Ports "\([0-9]*\)\/.*/\1/p')
+        case "$container_port" in
+            8080) printf '%s\n' "${THS_TEST_DASHBOARD:-$THS_TEST_PORT}" ;;
+            18232) printf '%s\n' "${THS_TEST_RPC:-$THS_TEST_PORT}" ;;
+            18233) printf '%s\n' "${THS_TEST_P2P:-$THS_TEST_PORT}" ;;
+            9067) printf '%s\n' "${THS_TEST_LIGHTWALLETD:-$THS_TEST_PORT}" ;;
+            *) printf '%s\n' "$THS_TEST_PORT" ;;
+        esac
         ;;
     'container ls'|'volume ls'|'network ls')
         for resource in "$THS_TEST_STATE/$1"/*; do

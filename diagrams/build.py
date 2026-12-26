@@ -139,13 +139,13 @@ class D:
 def instance_lifecycle():
     d = D("instance-lifecycle", 1000, 412, "Starting an instance, and throwing it away",
           "Five startup stages left to right: ths start, checking Docker and images, claiming the "
-          "fixed loopback ports, starting Zakura then lightwalletd then the app, and funded readiness. "
+          "fixed loopback ports, starting embedded Zakura plus ztreamer then the app, and funded readiness. "
           "HTTP serves local saved status during startup. Interruption or failure triggers bounded, "
           "instance-scoped cleanup; incomplete deletion retains lifecycle-recovery.json.")
     xs, w = d.row(5, gap=24)
     y, h = 96, 64
-    for x, (t, s) in zip(xs, [("ths start", "--name, --port-offset"), ("Check Docker", "all three images"),
-                              ("Claim ports", "fixed, or +offset"), ("Start services", "node, index, app"),
+    for x, (t, s) in zip(xs, [("ths start", "--name, --port-offset"), ("Check Docker", "both images"),
+                              ("Claim ports", "fixed, or +offset"), ("Start services", "node+index, app"),
                               ("Ready", "endpoints printed")]):
         d.card(x, y, w, h, t, s, kind="accent" if t == "Ready" else "plain")
     for a, b in zip(xs, xs[1:]):
@@ -165,10 +165,10 @@ def instance_lifecycle():
 
 
 def architecture_topology():
-    d = D("architecture-topology", 1000, 520, "One instance: three containers, four volumes",
+    d = D("architecture-topology", 1000, 520, "One instance: two containers, four volumes",
           "Your machine holds the launcher, a browser and your own code; every published port binds "
-          "to loopback. Inside a private Docker network sit the app, lightwalletd and Zakura "
-          "containers, each backed by its own volume.")
+          "to loopback. Inside a private Docker network sit the app container and the embedded "
+          "Zakura plus ztreamer container, backed by four volumes.")
     xs, w = d.row(3)
     d.zone(48, 72, 904, 116, "YOUR MACHINE")
     for x, t, s in zip(xs, ["ths launcher", "Browser", "Your app or scripts"],
@@ -178,15 +178,15 @@ def architecture_topology():
     for x in (xs[0] + w / 2, xs[2] + w / 2):
         d.arrow([(x, 188), (x, 236)], cls="lead", head=False)
     d.zone(48, 248, 904, 152, "PRIVATE DOCKER NETWORK  ths-&lt;name&gt;")
-    for x, t, s in zip(xs, ["app", "lightwalletd", "zakura"],
-                       ["ths-server + React · :8080", "compact blocks · :9067", "Regtest node · :18232"]):
-        d.card(x, 284, w, 64, t, s, kind="accent" if t == "app" else "plain")
-    d.arrow([(xs[0] + w, 316), (xs[1] - 8, 316)])
-    d.arrow([(xs[1] + w, 316), (xs[2] - 8, 316)])
+    cx, cw = d.row(2, gap=48)
+    for x, t, s in zip(cx, ["app", "zakura (embedded ztreamer)"],
+                       ["ths-server + React · :8080", "Regtest RPC :18232 · gRPC :9067"]):
+        d.card(x, 284, cw, 64, t, s, kind="accent" if t == "app" else "plain")
+    d.arrow([(cx[0] + cw, 316), (cx[1] - 8, 316)])
     vx, vw = d.row(4, gap=20)
     d.text(500, 428, "VOLUMES — DELETED WITH THE INSTANCE", "k")
     for x, t, s in zip(vx, ["wallet", "lightwalletd", "chain", "config"],
-                       ["ths.db + wallet.db", "block cache", "Zakura state", "zakurad.toml"]):
+                       ["ths.db + wallet.db", "ztreamer index", "Zakura state", "zakurad.toml"]):
         d.card(x, 444, vw, 52, t, s, kind="note")
     return d
 
@@ -297,25 +297,24 @@ def send_choices():
 
 def payment_flow():
     d = D("payment-flow", 1000, 420, "Save the payment before submitting it",
-          "A validated payment is durably claimed as preparing. The wallet and server save "
-          "prepared transaction bytes before broadcast, then the server checks confirmation. "
-          "Identical keys resume the saved payment; changed details or memo conflict.")
+          "A validated payment is durably claimed as preparing, and the POST returns that stored "
+          "claim. Background work saves prepared transaction bytes before broadcast, then checks "
+          "confirmation. An identical key returns the recorded outcome and leaves confirmation to "
+          "background work; changed details or memo conflict.")
     xs, w = d.row(4)
     y, h = 92, 64
     for x, (t, sub), kind in zip(xs, [("Payment request", "send or either faucet"),
                                       ("Validate intent", "recipient, pools, key"),
                                       ("Claim in ths.db", "durable preparing state"),
-                                      ("Resume saved state", "same key + same details")],
+                                      ("Return the claim", "202 pending, 200 terminal")],
                                  ["plain", "plain", "accent", "note"]):
         d.card(x, y, w, h, t, sub, kind=kind)
-    for i in range(2):
+    for i in range(3):
         d.arrow([(xs[i] + w, y + 32), (xs[i + 1] - 8, y + 32)])
-    d.arrow([(xs[2] + w, y + 32), (xs[3] - 8, y + 32)], "same key",
-            lxy=((xs[2] + w + xs[3]) / 2, y - 12))
     bx, bw = d.row(3)
     d.arrow([(xs[2] + w / 2, y + h), (xs[2] + w / 2, 196),
              (bx[0] + bw / 2, 196), (bx[0] + bw / 2, 232)],
-            "new key", lxy=(500, 188))
+            "background", lxy=(500, 188))
     for x, (t, sub) in zip(bx, [("Save prepared bytes", "wallet journal + ths.db"),
                                ("Submit saved transaction", "known txid or broadcast"),
                                ("Check confirmation", "mine one block if needed")]):
@@ -390,10 +389,10 @@ def wallet_sync():
 
 def retry_decisions():
     d = D("retry-decisions", 1000, 420, "Retain the caller's payment identity",
-          "After a lost payment response, direct API callers reuse their saved key, dashboard "
-          "callers resume retained payments, and CLI callers rerun the same command and instance. "
-          "A new key requests a new payment. Activity omits keys and external faucet records; "
-          "inspect txids and wallet snapshots separately.")
+          "After a lost payment response, direct API callers reuse their saved key and read the "
+          "recorded outcome, dashboard callers resume retained payments, and CLI callers rerun the "
+          "same command and instance. A new key requests a new payment. A replay returns that "
+          "outcome. Activity omits keys; a stored row is not proof nothing happened.")
     d.card(290, 76, 420, 54, "A payment response is uncertain", "which caller and result?", kind="accent")
     xs, w = d.row(3)
     for x, (t, sub) in zip(xs, [("API: saved key", "same request details"),
@@ -401,13 +400,13 @@ def retry_decisions():
                                ("CLI: same command", "same arguments and instance")]):
         d.card(x, 184, w, 64, t, sub)
         d.arrow([(500, 130), (500, 154), (x + w / 2, 154), (x + w / 2, 176)])
-    for x, (t, sub), kind in zip(xs, [("Resume same intent", "same key + same details"),
+    for x, (t, sub), kind in zip(xs, [("Read recorded outcome", "replay returns that result"),
                                      ("Keep pending payment", "broadcast is not terminal"),
                                      ("Resume saved intent", "terminal observation clears key")],
                                 ["accent", "note", "note"]):
         d.card(x, 288, w, 64, t, sub, kind=kind)
         d.arrow([(x + w / 2, 248), (x + w / 2, 280)])
-    d.text(500, 380, "activity omits keys and external faucets; no row is not proof nothing happened", "s")
+    d.text(500, 380, "activity omits keys; no matching row is not proof nothing happened", "s")
     d.text(500, 400, "observe chain inclusion and wallet balances separately", "s")
     return d
 
@@ -433,22 +432,20 @@ def interface_selection():
 
 def source_to_runtime():
     d = D("source-to-runtime", 1000, 440, "Source reaches a run only through an image",
-          "The web and server sources build the app image, the lightwalletd Dockerfile builds the "
-          "lightwalletd image, and Zakura is pinned and pulled. ths start refuses to run until all "
-          "three exist. Editing source changes neither a running container nor an existing image.")
-    xs, w = d.row(3)
+          "The web and server sources build the app image, and the embedded ztreamer image is "
+          "pinned and pulled. ths start --docker refuses to run until both exist. Editing source "
+          "changes neither a running container nor an existing image.")
+    xs, w = d.row(2, gap=36)
     d.zone(48, 72, 904, 116, "SOURCE IN THIS REPOSITORY")
-    for x, t, s in zip(xs, ["web/", "crates/ths-server/", "docker/lightwalletd.Dockerfile"],
-                       ["React dashboard", "HTTP API and wallet", None]):
+    for x, t, s in zip(xs, ["web/", "crates/ths-server/"],
+                       ["React dashboard", "HTTP API and wallet"]):
         d.card(x, 104, w, 62, t, s)
-    for x in (xs[0] + w / 2, xs[1] + w / 2, xs[2] + w / 2):
+    for x in (xs[0] + w / 2, xs[1] + w / 2):
         d.arrow([(x, 166), (x, 236)])
-    d.text(xs[0] + w / 2 + 70, 206, "ths build", "a")
-    d.text(xs[2] + w / 2 + 70, 206, "ths build", "a")
+    d.text(500, 206, "ths build", "a")
     d.zone(48, 236, 904, 172, "IMAGES — THE ONLY THING A RUN USES")
-    d.card(xs[0], 268, w * 2 + 28, 60, "app:&lt;version&gt;", "web/ and the server crate, together")
-    d.card(xs[2], 268, w, 60, "lightwalletd:&lt;version&gt;", "from that Dockerfile")
-    d.card(xs[1], 344, w, 52, "zakuracore/zakura:1.6.0", "pinned — ths pull, never built")
+    d.card(xs[0], 268, w * 2 + 36, 60, "app:&lt;version&gt;", "web/ and the server crate, together")
+    d.card(xs[0] + w / 2, 344, w, 52, "ghcr.io/zcashlabs/ztreamer:sha-1213606", "pinned — ths pull, never built")
     d.text(500, 432, "editing source changes neither a running container nor an existing image", "s")
     return d
 

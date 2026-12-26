@@ -57,10 +57,11 @@ is a property of the two current responses, not two different nodes.
 
 The four ports are fixed defaults — dashboard `32805`, Zakura RPC `18232`,
 P2P `18233`, lightwalletd `9067` — shifted as a block by whatever
-`--port-offset` that instance was started with. So they are stable across
-runs of one instance, but they are not a constant of the system: read
-`ths endpoints --json` rather than hard-code them, because you cannot know
-another developer's offset.
+`--port-offset` that instance was started with. So only a fixed-port start
+keeps the same ports across runs. `ths start --free-ports` takes unused ports
+and records them instead. Either way they are not a constant of the system:
+read `ths endpoints --json` rather than hard-code them, because you cannot know
+another developer's offset or free-port choice.
 
 ## Build a small read client
 
@@ -107,8 +108,11 @@ prints only user Accounts 1–5. `100000000` zatoshi is 1 ZEC.
 `GET /api/v1/accounts` carries more than balances. Each account object also
 has `name`, `unified_address`, `transparent_address`, and
 `unified_full_viewing_key`. The addresses are what you pay from outside the
-dashboard; the viewing key is the only way to read an Ironwood memo this
-environment sent, since nothing in the API or UI shows one back. Because the
+dashboard; the viewing key lets an external wallet read the Ironwood memos
+sent to that account. Inside this environment, the Explorer's
+**Decrypt actions** button and
+[`GET /api/v1/transactions/{txid}/wallet`](#read-what-the-wallet-recorded-about-a-transaction)
+show the memos the wallet recorded. Because the
 seed is fixed (see [Chapter 3](accounts-and-balances.md#an-account-is-a-wallet-identity)),
 these values are identical in every instance — convenient for fixtures, and
 a reason never to reuse them anywhere real.
@@ -125,6 +129,52 @@ Use `wallet_sync.observed_height`, `observed_hash`,
 `fully_scanned_height`, and `fully_scanned_hash` if your application
 needs to explain why the node and wallet differ. A same-height
 reorganization can change a hash without changing a height.
+
+## Start THS from JavaScript tests
+
+[`@zcashlabs/thsjs`](https://github.com/zcashlabs/thus-spoke-zakura/tree/main/packages/thsjs)
+is a separate Node.js testing package maintained with THS. It starts a fresh
+native Regtest sandbox, exposes its endpoints and chain controls, and waits
+for cleanup after the test. It has no runtime dependencies and does not add
+THS process management to ZcashJS or another wallet SDK.
+
+Build and install its archive using the package README; it has not been
+published to npm yet. Install a compatible [native runtime](development.md#native-runtime-no-docker)
+before running a test. Node 22.23.4 or newer is required.
+
+```javascript
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { withTestTHS } from '@zcashlabs/thsjs';
+
+test('application chain control', { timeout: 240_000 }, async t => {
+  await withTestTHS(async ths => {
+    const before = await ths.rpc('getblockcount');
+    await ths.produceBlock(3);
+    assert.equal(await ths.rpc('getblockcount'), before + 3);
+    // Connect your application wallet to ths.config().lightwalletd.
+  }, { signal: t.signal });
+});
+```
+
+`fundAddress` accepts bigint zatoshi and a retry key. Mine the confirmations
+your application needs, then sync its wallet. If a reorg or rollback removes
+the confirming block, replaying the funding key can return `unconfirmed` with
+the original transaction ID. `produceBlock`, `reorg`, and `rollback` wait for
+THS settlement; they do not sync external wallets. A timed-out mutation might
+already have taken effect and is not automatically retried. The helper
+connects directly to its own instance, bypassing Node's global proxy settings,
+and never attaches to an existing environment.
+
+Use `createTestTHSClient` with explicit `start()` and `stop()` for test-runner
+setup/teardown hooks. The package README covers cancellation and cleanup
+errors, and its separate ZcashJS integration test demonstrates a real wallet
+using both packages.
+
+A private Node supervisor also stops the owned launcher if the JavaScript
+worker exits or is killed. That cleanup runs after the worker is gone; use
+`stop()` when the calling test needs to wait for confirmed shutdown. Other
+instances and the application's signal handlers are left alone.
 
 ## Listen for changes, then fetch state
 
@@ -181,6 +231,67 @@ same `ths endpoints --json` that gave you the address reports `"tls": false`
 alongside it. Some clients expect `host:port` rather than an `http://` URL;
 use the form your client library requires.
 
+## Read what the wallet recorded about a transaction
+
+The explorer routes return public chain data, which never includes memo
+plaintext or Ironwood recipients. To check that a payment between development
+accounts arrived with the right amount and memo, read the local wallet's
+record of it:
+
+```console
+curl -fsS "$DASHBOARD_URL/api/v1/transactions/$TXID/wallet?account=2"
+```
+
+```json
+{
+  "txid": "…",
+  "status": "confirmed",
+  "mined_height": 107,
+  "confirmations": 1,
+  "fee_zatoshi": 10000,
+  "details": "complete",
+  "outputs": [
+    { "pool": "ironwood", "index": 0, "value_zatoshi": 10000000,
+      "from": 1, "to": 2, "to_address": "uregtest1…",
+      "change": false, "memo": { "text": "order 42" } }
+  ],
+  "spends": []
+}
+```
+
+- `account` is optional. Without it, the response covers every development
+  account involved; with it, only the outputs where `from` or `to` is that
+  account, and the notes it spent. Any value other than 1–5, or any other
+  query parameter, returns 400.
+- A transaction ID the node doesn't know returns 404. A transaction no
+  development account is involved in returns 200 with empty `outputs` and
+  `spends`.
+- `from` and `to` are an account number, `"faucet"` for an output the faucet
+  paid, or `null` for an address outside the development accounts. The
+  faucet's own change and spends are never returned.
+- `to_address` is the address the wallet recorded when it built the output, or
+  the receiving account's address for an output it only received.
+- `change` is true only for change returned to the account that sent it.
+- `memo` is `{"text": …}` for a text memo (`{"text": ""}` for an explicit
+  empty text memo), `{"hex": …}` with the stored bytes for any other memo, or
+  `null` for no memo (`0xF6`) or a transparent output.
+- `status`, `mined_height` and `confirmations` come from the node: `"pending"`,
+  `null` and `0` while the transaction is in the mempool.
+- `fee_zatoshi` is the fee the wallet stored, or `null`.
+
+`details` says whether memos and change flags are final:
+
+| `details` | Meaning |
+| --- | --- |
+| `complete` | The wallet has the full transaction. Also `complete` when nothing can be missing: the wallet has no record of the transaction for accounts 1–5, or every output and spend is transparent. |
+| `pending` | The wallet found the transaction by scanning and still has to fetch it in full, so `memo` can be `null` until then. An Ironwood transaction stays `pending` while the wallet keeps retrying. |
+| `unavailable` | The wallet gave up fetching the full transaction, so memos may be missing. |
+
+The wallet records a transaction it built as soon as it builds it. A payment
+from outside the development accounts appears only after it is mined and the
+wallet has scanned its block; before that, the response has empty `outputs`
+and `spends`.
+
 ## The rest of the API surface
 
 These are every route the server serves today, from
@@ -191,10 +302,10 @@ These are every route the server serves today, from
 | `GET /api/v1/health` | 200 after startup finishes, Zakura and lightwalletd answer, and the wallet has published at least one snapshot; 503 otherwise. The natural readiness probe. |
 | `GET /api/v1/status` | Node tip, account count, network, endpoints, `wallet_sync`, and settlement status. |
 | `GET /api/v1/accounts` | Accounts 1–5 with balances, addresses, and viewing keys. |
-| `GET /api/v1/activity` | Unified development-wallet history. Each transaction appears once; account arrays retain every affected user account and treasury outputs are hidden. See [Chapter 6](architecture/operations.md#call-the-api-with-a-deliberate-key). |
+| `GET /api/v1/activity` | Unified development-wallet history. Supports `limit`, `account`, `kind`, `status`, and activity-ID `before` pagination using immutable first-seen order. Each transaction appears once; account arrays retain every affected user account and treasury outputs are hidden. See [Chapter 6](architecture/operations.md#call-the-api-with-a-deliberate-key). |
 | `GET /api/v1/activity?idempotency_key=<key>` | Read one payment's stored activity as a one-item array, or `[]`; the read does not resume it. |
 | `POST /api/v1/send/quote` | Dry run: `available_zatoshi`, `fee_zatoshi`, `max_zatoshi` for one account and pool pair. Builds and broadcasts nothing. Check an intended amount against `max_zatoshi` before calling `send`. Returns 503 while the environment is still starting, like `send` and `faucet`. |
-| `POST /api/v1/send` | Payment to a user account or supported Regtest address. Needs an idempotency key. |
+| `POST /api/v1/send` | Payment to a user account or supported Regtest address, or every payment of a ZIP-321 `uri` in one transaction. Needs an idempotency key. |
 | `POST /api/v1/faucet` | Treasury payment to an account. Needs an idempotency key. |
 | `POST /api/v1/faucet/address` | Treasury payment to a supported Regtest address. Needs an idempotency key; external recipients have a separate stored faucet record. |
 | `GET /api/v1/faucet/address?idempotency_key=<key>` | Read an internal or external address-faucet result, or 404 if none is stored. |
@@ -205,8 +316,10 @@ These are every route the server serves today, from
 | `GET /api/v1/mining/jobs`, `/mining/jobs/{id}` | Read the latest job or a specific job; see [Chapter 5](mining-and-sync.md). |
 | `POST /api/v1/zip321/parse` | Parse one Regtest payment URI into its address, pool, optional amount, and memo; moves no funds. |
 | `POST /api/v1/zip321/request` | Generate a payment URI from `{account_id}` and an optional amount and memo; moves no funds. |
+| `POST /api/v1/transactions/decode` | Decode one raw transaction from `{hex}` into its txid, version, branch ID, expiry height, transparent inputs and outputs, and shielded counts and value balances; broadcasts nothing. |
 | `POST /api/v1/dev/seed` | Returns the raw seed hex. Refuses unless the body carries `"confirmation": "I understand this seed is for regtest only"`. |
-| `GET /api/v1/blocks`, `/blocks/{id}`, `/transactions/{txid}`, `/mempool`, `/addresses/{address}`, `/search` | Read-only explorer views of public chain data. |
+| `GET /api/v1/blocks`, `/blocks/{id}`, `/transactions/{txid}`, `/mempool`, `/addresses/{address}`, `/search` | Read-only explorer views of public chain data. Block lists include transaction IDs in `tx`; block detail includes full transaction objects. Block lists default to 20 blocks, cap `limit` at 50, and return HTTP 400 with `limit must be greater than 0` for `limit=0`. An empty or whitespace-only `/search` query is HTTP 400 and is not sent to Zakura. An address with surrounding whitespace is HTTP 400 from `/addresses/{address}` and from `/search`. |
+| `GET /api/v1/transactions/{txid}/wallet[?account=N]` | What the local wallet recorded about one transaction for accounts 1–5: outputs, change, memos, spends, and fee. See [above](#read-what-the-wallet-recorded-about-a-transaction). |
 | `GET /api/v1/events` | The server-sent stream described above. |
 
 Accepted payment intents now progress in the background, including payments

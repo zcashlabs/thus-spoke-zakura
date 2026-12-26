@@ -661,6 +661,28 @@ fn activity_output_distinguishes_routes_and_hides_the_treasury() {
 }
 
 #[test]
+fn activity_output_names_external_recipients_of_a_batch() {
+    let activity: Vec<serde_json::Value> = serde_json::from_str(
+        r#"[
+            {"id":"m","kind":"send","direction":"outgoing","from_accounts":[1],"to_accounts":[2,3],"to_address":null,"external_addresses":["tmexternal"],"source_pool":"ironwood","destination_pool":null,"destination_pools":["ironwood","transparent"],"amount_zatoshi":35000000,"txid":"mixed-tx","block_hash":null,"status":"broadcast","last_error":null},
+            {"id":"x","kind":"send","direction":"outgoing","from_accounts":[1],"to_accounts":[],"to_address":null,"external_addresses":["tmfirst","tmsecond"],"source_pool":"ironwood","destination_pool":"transparent","amount_zatoshi":20000000,"txid":"external-tx","block_hash":null,"status":"broadcast","last_error":null}
+        ]"#,
+    )
+    .unwrap();
+
+    let output = activity_lines(&activity).unwrap();
+    for expected in [
+        "account 1 (ironwood) -> accounts 2, 3 and tmexternal (ironwood+transparent)",
+        "account 1 (ironwood) -> tmfirst, tmsecond (transparent)",
+    ] {
+        assert!(
+            output.contains(expected),
+            "missing `{expected}` from {output}"
+        );
+    }
+}
+
+#[test]
 fn activity_output_handles_empty_history_and_preserves_json_fields() {
     assert_eq!(activity_lines(&[]).unwrap(), "No wallet activity yet.");
 
@@ -759,12 +781,100 @@ fn activity_history_forwards_only_explicit_limits() {
             &reqwest::blocking::Client::new(),
             &name("alpha"),
             limit,
+            None,
+            None,
+            None,
+            None,
         )
         .unwrap();
 
         assert!(activity.is_empty());
         assert_eq!(requests.recv().unwrap().0, expected_request);
     }
+}
+
+#[test]
+fn activity_history_forwards_filters_and_fetches_older_pages() {
+    let entry = |id: &str| {
+        serde_json::json!({
+            "id": id,
+            "kind": "send",
+            "from_account": 2,
+            "to_account": 3,
+            "status": "confirmed",
+            "amount_zatoshi": 100,
+            "txid": id,
+        })
+        .to_string()
+    };
+    let (url, requests) = serve(vec![
+        ("200 OK", format!("[{}]", entry("page-one"))),
+        ("200 OK", format!("[{}]", entry("page-zero"))),
+    ]);
+    let client = reqwest::blocking::Client::new();
+
+    let first = activity_history(
+        &url,
+        &client,
+        &name("alpha"),
+        Some(1),
+        Some(2),
+        Some("send"),
+        Some("confirmed"),
+        None,
+    )
+    .unwrap();
+    let before = first[0]["id"].as_str().unwrap();
+    let older = activity_history(
+        &url,
+        &client,
+        &name("alpha"),
+        Some(1),
+        Some(2),
+        Some("send"),
+        Some("confirmed"),
+        Some(before),
+    )
+    .unwrap();
+
+    assert_eq!(older[0]["id"], "page-zero");
+    assert_ne!(older[0]["id"], first[0]["id"]);
+    assert_eq!(
+        requests.recv().unwrap().0,
+        "GET /api/v1/activity?limit=1&account=2&kind=send&status=confirmed HTTP/1.1"
+    );
+    assert_eq!(
+        requests.recv().unwrap().0,
+        format!(
+            "GET /api/v1/activity?limit=1&account=2&kind=send&status=confirmed&before={before} HTTP/1.1"
+        )
+    );
+}
+
+#[test]
+fn activity_history_reports_a_stale_cursor_from_the_server() {
+    let (url, _requests) = serve(vec![(
+        "409 Conflict",
+        r#"{"error":{"message":"activity cursor is stale; reload from the first page","status":409}}"#,
+    )]);
+
+    let error = activity_history(
+        &url,
+        &reqwest::blocking::Client::new(),
+        &name("alpha"),
+        None,
+        None,
+        None,
+        None,
+        Some("wallet:send:old"),
+    )
+    .unwrap_err();
+
+    assert!(format!("{error:#}").contains("409"), "{error:#}");
+    assert!(
+        format!("{error:#}").contains("activity cursor is stale"),
+        "{error:#}"
+    );
 }
 
 #[test]
@@ -938,6 +1048,8 @@ fn quote_prints_the_route_and_server_fields_without_submitting_a_payment() {
             "available_zatoshi": 500_000_000,
             "fee_zatoshi": 15_000,
             "max_zatoshi": 499_985_000,
+            "pending_zatoshi": 0,
+            "anchor_height": null,
         })
     );
     let requests: Vec<_> = requests.try_iter().collect();
@@ -1158,6 +1270,222 @@ fn max_send_quotes_then_submits_the_quoted_amount() {
     let submitted: serde_json::Value = serde_json::from_str(&requests[1].1).unwrap();
     assert_eq!(submitted["amount_zatoshi"], 490);
     assert_eq!(json_stdout(&out)["amount_zatoshi"], 490);
+}
+
+const AUTO_STATUS: &str = r#"{"wallet_sync":{"state":"ready","error":null},"mining_mode":"auto"}"#;
+const ANCHOR_JOB: &str = r#"{"id":"anchor-job","requested_blocks":1,"completed_blocks":1,"state":"completed","error":null,"progress_uncertain":false,"hashes":["anchor"]}"#;
+
+#[test]
+fn max_send_mines_the_anchor_block_in_auto_mode_and_sends_everything() {
+    let (_dir, runtime, alpha) = payment_runtime();
+    let confirmed = r#"{"id":"max-send","kind":"send","from_account":4,"to_account":5,"to_address":null,"source_pool":"ironwood","destination_pool":"ironwood","amount_zatoshi":149990000,"txid":"max-txid","block_hash":"block","status":"confirmed","last_error":null}"#;
+    let (url, requests) = serve(vec![
+        // 0.5 ZEC is spendable now; the 1 ZEC note mined at the tip is not.
+        (
+            "200 OK",
+            r#"{"available_zatoshi":50000000,"fee_zatoshi":10000,"max_zatoshi":49990000,"pending_zatoshi":100000000,"anchor_height":108}"#,
+        ),
+        ("200 OK", AUTO_STATUS),
+        ("201 Created", ANCHOR_JOB),
+        (
+            "200 OK",
+            r#"{"available_zatoshi":150000000,"fee_zatoshi":10000,"max_zatoshi":149990000,"pending_zatoshi":0,"anchor_height":null}"#,
+        ),
+        ("200 OK", confirmed),
+    ]);
+    let mut out = Vec::new();
+
+    runtime
+        .wallet_send_with(
+            &alpha,
+            &url,
+            &reqwest::blocking::Client::new(),
+            &mut out,
+            Instant::now() + Duration::from_secs(5),
+            4,
+            5,
+            "ironwood",
+            "ironwood",
+            TransferAmount::Max,
+            None,
+            true,
+        )
+        .unwrap();
+
+    let requests: Vec<_> = requests.try_iter().collect();
+    let lines: Vec<_> = requests.iter().map(|request| request.0.as_str()).collect();
+    assert_eq!(lines.len(), 5, "{lines:?}");
+    assert!(lines[0].starts_with("POST /api/v1/send/quote "));
+    assert!(lines[1].starts_with("GET /api/v1/status "));
+    assert!(lines[2].starts_with("POST /api/v1/mining/jobs "));
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&requests[2].1).unwrap()["blocks"],
+        1
+    );
+    assert!(lines[3].starts_with("POST /api/v1/send/quote "));
+    assert!(lines[4].starts_with("POST /api/v1/send "));
+    let submitted: serde_json::Value = serde_json::from_str(&requests[4].1).unwrap();
+    assert_eq!(submitted["amount_zatoshi"], 149_990_000);
+    assert_eq!(json_stdout(&out)["amount_zatoshi"], 149_990_000);
+}
+
+const ANCHOR_WAIT_QUOTE: &str = r#"{"available_zatoshi":0,"fee_zatoshi":10000,"max_zatoshi":0,"pending_zatoshi":10000000,"anchor_height":108}"#;
+
+/// Responses for `blocks` anchor rounds in which the quote still waits.
+fn anchor_rounds(blocks: usize) -> Vec<(&'static str, &'static str)> {
+    (0..blocks)
+        .flat_map(|_| {
+            [
+                ("200 OK", ANCHOR_WAIT_QUOTE),
+                ("200 OK", AUTO_STATUS),
+                ("201 Created", ANCHOR_JOB),
+            ]
+        })
+        .collect()
+}
+
+fn send_max_from_one(
+    runtime: &Runtime,
+    alpha: &InstanceName,
+    url: &str,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    runtime.wallet_send_with(
+        alpha,
+        url,
+        &reqwest::blocking::Client::new(),
+        out,
+        Instant::now() + Duration::from_secs(5),
+        1,
+        3,
+        "ironwood",
+        "ironwood",
+        TransferAmount::Max,
+        None,
+        true,
+    )
+}
+
+#[test]
+fn max_send_quotes_again_after_its_last_anchor_block() {
+    let (_dir, runtime, alpha) = payment_runtime();
+    let confirmed = r#"{"id":"max-send","kind":"send","from_account":1,"to_account":3,"to_address":null,"source_pool":"ironwood","destination_pool":"ironwood","amount_zatoshi":9990000,"txid":"max-txid","block_hash":"block","status":"confirmed","last_error":null}"#;
+    let mut responses = anchor_rounds(3);
+    responses.push((
+        "200 OK",
+        r#"{"available_zatoshi":10000000,"fee_zatoshi":10000,"max_zatoshi":9990000,"pending_zatoshi":0,"anchor_height":null}"#,
+    ));
+    responses.push(("200 OK", confirmed));
+    let (url, requests) = serve(responses);
+    let mut out = Vec::new();
+
+    send_max_from_one(&runtime, &alpha, &url, &mut out).unwrap();
+
+    let lines: Vec<_> = requests.try_iter().map(|request| request.0).collect();
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| line.starts_with("POST /api/v1/mining/jobs "))
+            .count(),
+        3,
+        "{lines:?}"
+    );
+    assert!(
+        lines[9].starts_with("POST /api/v1/send/quote "),
+        "{lines:?}"
+    );
+    assert!(lines[10].starts_with("POST /api/v1/send "), "{lines:?}");
+    assert_eq!(json_stdout(&out)["amount_zatoshi"], 9_990_000);
+}
+
+#[test]
+fn max_send_stops_without_a_fourth_anchor_block_or_a_short_send() {
+    let (_dir, runtime, alpha) = payment_runtime();
+    let mut responses = anchor_rounds(3);
+    responses.push(("200 OK", ANCHOR_WAIT_QUOTE));
+    responses.push(("200 OK", AUTO_STATUS));
+    let (url, requests) = serve(responses);
+
+    let error = send_max_from_one(&runtime, &alpha, &url, &mut Vec::new()).unwrap_err();
+
+    assert!(
+        format!("{error:#}").contains("after mining 3 blocks"),
+        "{error:#}"
+    );
+    let lines: Vec<_> = requests.try_iter().map(|request| request.0).collect();
+    assert_eq!(lines.len(), 11, "{lines:?}");
+    assert!(
+        !lines
+            .iter()
+            .any(|line| line.starts_with("POST /api/v1/send "))
+    );
+}
+
+#[test]
+fn max_send_explains_an_anchor_wait_instead_of_sending_short_outside_auto_mode() {
+    for mode in ["manual", "interval", "mempool"] {
+        let (_dir, runtime, alpha) = payment_runtime();
+        let (url, requests) = serve(vec![
+            (
+                "200 OK",
+                r#"{"available_zatoshi":0,"fee_zatoshi":10000,"max_zatoshi":0,"pending_zatoshi":10000000,"anchor_height":108}"#
+                    .to_owned(),
+            ),
+            (
+                "200 OK",
+                format!(r#"{{"wallet_sync":{{"state":"ready","error":null}},"mining_mode":"{mode}"}}"#),
+            ),
+        ]);
+
+        let error = runtime
+            .wallet_send_with(
+                &alpha,
+                &url,
+                &reqwest::blocking::Client::new(),
+                Vec::new(),
+                Instant::now() + Duration::from_secs(5),
+                1,
+                3,
+                "ironwood",
+                "ironwood",
+                TransferAmount::Max,
+                None,
+                true,
+            )
+            .unwrap_err();
+
+        let message = format!("{error:#}");
+        assert!(message.contains("0.1 ZEC"), "{mode}: {message}");
+        assert!(message.contains("block 108"), "{mode}: {message}");
+        assert!(message.contains("ths mine 1"), "{mode}: {message}");
+        // No mining job and no send: the command must not pay a partial Max.
+        assert_eq!(requests.try_iter().count(), 2, "{mode}");
+    }
+}
+
+#[test]
+fn quote_reports_funds_waiting_for_the_anchor_block() {
+    let (_dir, runtime, alpha) = payment_runtime();
+    const WAITING: &str = r#"{"available_zatoshi":50000000,"fee_zatoshi":10000,"max_zatoshi":49990000,"pending_zatoshi":100000000,"anchor_height":108}"#;
+
+    let (url, _requests) = serve(vec![("200 OK", READY), ("200 OK", WAITING)]);
+    let (result, out) = quote_with(&runtime, &alpha, &url, "ironwood", "ironwood", false);
+    result.unwrap();
+    assert!(
+        out.contains(
+            "  Maximum send  0.4999 ZEC\n\
+             1 ZEC received in the latest block becomes spendable at block 108; \
+             `--max` includes it once that block is mined.\n"
+        ),
+        "{out}"
+    );
+
+    let (url, _requests) = serve(vec![("200 OK", READY), ("200 OK", WAITING)]);
+    let (result, out) = quote_with(&runtime, &alpha, &url, "ironwood", "ironwood", true);
+    result.unwrap();
+    let output = json_stdout(out.as_bytes());
+    assert_eq!(output["pending_zatoshi"], 100_000_000);
+    assert_eq!(output["anchor_height"], 108);
 }
 
 #[test]
@@ -2327,4 +2655,440 @@ fn address_send_submits_the_address_and_its_pool() {
         json_stdout(&out)["to_address"],
         "tmXzrDnkD3c38xn8CRzSqg8azgK24iuvzFZ"
     );
+}
+
+const BATCH_URI: &str = "zcash:?address=uregtest1a&amount=0.1&address.1=tmB&amount.1=0.2";
+/// The same two payments, written in the other order.
+const SWAPPED_BATCH_URI: &str = "zcash:?address=tmB&amount=0.2&address.1=uregtest1a&amount.1=0.1";
+/// The same two payments, renumbered from index 1.
+const RENUMBERED_BATCH_URI: &str =
+    "zcash:?address.1=uregtest1a&amount.1=0.1&address.2=tmB&amount.2=0.2";
+/// The same recipients and amounts, with the amounts paid to the other address.
+const CHANGED_BATCH_URI: &str = "zcash:?address=tmB&amount=0.1&address.1=uregtest1a&amount.1=0.2";
+const CONFIRMED_BATCH: &str = r#"{"id":"batch-send","kind":"send","from_account":1,"to_account":null,"to_address":null,"source_pool":"ironwood","destination_pool":null,"amount_zatoshi":30000000,"txid":"batch-txid","block_hash":"block","status":"confirmed","last_error":null,"outputs":[{"to_account":2,"to_address":null,"destination_pool":"ironwood","amount_zatoshi":10000000,"memo":"payroll"},{"to_account":null,"to_address":"tmB","destination_pool":"transparent","amount_zatoshi":20000000,"memo":null}]}"#;
+
+/// A batch that stays pending, so the CLI keeps its key for the next attempt.
+fn pending_batch() -> Vec<(&'static str, String)> {
+    vec![
+        ("200 OK", activity_json("preparing", "", None)),
+        (
+            "200 OK",
+            format!("[{}]", activity_json("broadcast", "t", None)),
+        ),
+    ]
+}
+
+/// Submits a batch that stays pending, then returns the idempotency key it used. The short
+/// deadline keeps the poll loop brief; the payment is still unresolved when it returns.
+fn send_batch(runtime: &Runtime, alpha: &InstanceName, uri: &str) -> String {
+    let (url, requests) = serve(pending_batch());
+    let mut out = Vec::new();
+    let result = runtime.submit_send_uri(
+        alpha,
+        &url,
+        &reqwest::blocking::Client::new(),
+        &mut out,
+        Instant::now() + Duration::from_millis(1200),
+        1,
+        "ironwood",
+        uri,
+        serde_json::json!({
+            "from_account": 1,
+            "source_pool": "ironwood",
+            "uri": uri,
+        }),
+        true,
+    );
+    assert_eq!(
+        result.unwrap_err().to_string(),
+        "payment is pending; run the same command to check it again"
+    );
+    let request = requests.recv().unwrap();
+    assert!(request.0.starts_with("POST /api/v1/send "), "{}", request.0);
+    sent_key(&request)
+}
+
+#[test]
+fn reordered_and_renumbered_batch_uris_resume_the_same_payment() {
+    let (_dir, runtime, alpha) = payment_runtime();
+    let key = send_batch(&runtime, &alpha, BATCH_URI);
+    for equivalent in [
+        SWAPPED_BATCH_URI,
+        RENUMBERED_BATCH_URI,
+        // Equivalent ZIP-321 decimal spellings for the same zatoshi amounts.
+        "zcash:?address=uregtest1a&amount=0.10&address.1=tmB&amount.1=0.20000000",
+        "zcash:?address=uregtest1a&amount=.1&address.1=tmB&amount.1=.2",
+        // Explicit empty memo (0xf6) resolves to None on the server, same as omitting memo.
+        "zcash:?address=uregtest1a&amount=0.1&memo=9g&address.1=tmB&amount.1=0.2",
+        "zcash:?address=uregtest1a&amount=0.1&memo=9gAA&address.1=tmB&amount.1=0.2",
+    ] {
+        assert_eq!(
+            send_batch(&runtime, &alpha, equivalent),
+            key,
+            "{equivalent} did not resume the payment"
+        );
+    }
+    let journal = IntentJournal::open(&runtime.instance_dir(&alpha), "send").unwrap();
+    assert_eq!(journal.read().unwrap().len(), 1, "one intent, not seven");
+}
+
+#[test]
+fn equivalent_batch_memo_encodings_resume_the_same_payment() {
+    let (_dir, runtime, alpha) = payment_runtime();
+    // "a" (0x61) encoded without vs with trailing zero padding both decode to "a".
+    let key = send_batch(
+        &runtime,
+        &alpha,
+        "zcash:?address=uregtest1a&amount=0.1&memo=YQ&address.1=tmB&amount.1=0.2",
+    );
+    assert_eq!(
+        send_batch(
+            &runtime,
+            &alpha,
+            "zcash:?address=uregtest1a&amount=0.1&memo=YQA&address.1=tmB&amount.1=0.2",
+        ),
+        key
+    );
+    // "@" (0x40 -> "QA") must not collide with "a" or an omitted memo.
+    assert_ne!(
+        send_batch(
+            &runtime,
+            &alpha,
+            "zcash:?address=uregtest1a&amount=0.1&memo=QA&address.1=tmB&amount.1=0.2",
+        ),
+        key
+    );
+}
+
+#[test]
+fn a_changed_batch_payment_gets_a_new_key() {
+    let (_dir, runtime, alpha) = payment_runtime();
+    let first = send_batch(&runtime, &alpha, BATCH_URI);
+    for changed in [
+        // The same recipients and amounts, paid to the other address.
+        CHANGED_BATCH_URI,
+        // The same payments, with a memo added to the first.
+        "zcash:?address=uregtest1a&amount=0.1&memo=YQ&address.1=tmB&amount.1=0.2",
+    ] {
+        assert_ne!(
+            send_batch(&runtime, &alpha, changed),
+            first,
+            "{changed} reused the key"
+        );
+    }
+}
+
+#[test]
+fn a_batch_journaled_by_an_older_launcher_still_resumes() {
+    let (_dir, runtime, alpha) = payment_runtime();
+    // Older launchers keyed a batch by its raw request body, so rerunning the same text must
+    // still find that key instead of starting a second payment.
+    let body = serde_json::json!({
+        "from_account": 1,
+        "source_pool": "ironwood",
+        "uri": BATCH_URI,
+    });
+    let saved = IntentJournal::open(&runtime.instance_dir(&alpha), "send")
+        .unwrap()
+        .key_for(&serde_json::to_string(&body).unwrap())
+        .unwrap();
+    assert_eq!(send_batch(&runtime, &alpha, BATCH_URI), saved);
+    let journal = IntentJournal::open(&runtime.instance_dir(&alpha), "send").unwrap();
+    assert_eq!(
+        journal.read().unwrap().len(),
+        1,
+        "a second intent was saved"
+    );
+}
+
+#[test]
+fn a_multi_recipient_uri_is_journaled_by_its_payments() {
+    let (_dir, runtime, alpha) = payment_runtime();
+    // A rejected post returns at once and keeps the key, so the saved intent is observable.
+    let refused = r#"{"error":{"message":"conflict","status":409}}"#;
+    let (url, requests) = serve(vec![("409 Conflict", refused)]);
+    let result = runtime.wallet_send_uri_with(
+        &alpha,
+        &url,
+        &reqwest::blocking::Client::new(),
+        1,
+        "ironwood",
+        BATCH_URI,
+        None,
+        true,
+    );
+    assert!(result.is_err());
+    let key = sent_key(&requests.recv().unwrap());
+    let journal = IntentJournal::open(&runtime.instance_dir(&alpha), "send").unwrap();
+    let entries = journal.read().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries.values().next(), Some(&key));
+    let intent: serde_json::Value = serde_json::from_str(entries.keys().next().unwrap()).unwrap();
+    assert_eq!(intent["from_account"], 1);
+    assert_eq!(intent["source_pool"], "ironwood");
+    assert_eq!(
+        intent["payments"],
+        serde_json::json!([
+            "address=tmB&amount=20000000",
+            "address=uregtest1a&amount=10000000"
+        ])
+    );
+}
+
+#[test]
+fn multi_recipient_uris_are_sent_whole() {
+    let (_dir, runtime, alpha) = payment_runtime();
+    let (url, requests) = serve(vec![("200 OK", CONFIRMED_BATCH)]);
+
+    runtime
+        .wallet_send_uri_with(
+            &alpha,
+            &url,
+            &reqwest::blocking::Client::new(),
+            1,
+            "ironwood",
+            BATCH_URI,
+            None,
+            true,
+        )
+        .unwrap();
+
+    let requests: Vec<_> = requests.try_iter().collect();
+    assert_eq!(requests.len(), 1);
+    assert!(
+        requests[0].0.starts_with("POST /api/v1/send "),
+        "{}",
+        requests[0].0
+    );
+    let body: serde_json::Value = serde_json::from_str(&requests[0].1).unwrap();
+    assert_eq!(body["from_account"], 1);
+    assert_eq!(body["source_pool"], "ironwood");
+    assert_eq!(body["uri"], BATCH_URI);
+    assert!(body["idempotency_key"].is_string());
+    for field in [
+        "to_account",
+        "to_address",
+        "destination_pool",
+        "amount_zatoshi",
+        "memo",
+    ] {
+        assert!(body.get(field).is_none(), "{field}: {body}");
+    }
+}
+
+#[test]
+fn an_indexed_single_payment_uri_takes_the_single_payment_path() {
+    const URI: &str = "zcash:?address.1=uregtest1external";
+    const PARSED: &str = r#"{"address":"uregtest1external","destination_pool":"ironwood","amount_zatoshi":null,"memo":null}"#;
+    const CONFIRMED: &str = r#"{"id":"indexed-send","kind":"send","from_account":1,"to_account":null,"to_address":"uregtest1external","source_pool":"ironwood","destination_pool":"ironwood","amount_zatoshi":123,"txid":"indexed-txid","block_hash":"block","status":"confirmed","last_error":null}"#;
+    let (_dir, runtime, alpha) = payment_runtime();
+    let (url, requests) = serve(vec![("200 OK", PARSED), ("200 OK", CONFIRMED)]);
+
+    runtime
+        .wallet_send_uri_with(
+            &alpha,
+            &url,
+            &reqwest::blocking::Client::new(),
+            1,
+            "ironwood",
+            URI,
+            Some(TransferAmount::Exact(123)),
+            true,
+        )
+        .unwrap();
+
+    let requests: Vec<_> = requests.try_iter().collect();
+    assert_eq!(requests.len(), 2);
+    assert!(
+        requests[0].0.starts_with("POST /api/v1/zip321/parse "),
+        "{}",
+        requests[0].0
+    );
+    let body: serde_json::Value = serde_json::from_str(&requests[1].1).unwrap();
+    assert_eq!(body["to_address"], "uregtest1external");
+    assert_eq!(body["amount_zatoshi"], 123);
+    assert!(body.get("uri").is_none(), "{body}");
+}
+
+#[test]
+fn multi_recipient_uris_reject_amount_and_max_before_any_request() {
+    let (_dir, runtime, alpha) = payment_runtime();
+    for amount in [TransferAmount::Exact(1), TransferAmount::Max] {
+        let (url, requests) = serve(Vec::<(&str, &str)>::new());
+        let error = runtime
+            .wallet_send_uri_with(
+                &alpha,
+                &url,
+                &reqwest::blocking::Client::new(),
+                1,
+                "ironwood",
+                BATCH_URI,
+                Some(amount),
+                false,
+            )
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "--amount and --max apply only to a single-payment URI; each payment in this URI sets its own amount"
+        );
+        assert_eq!(requests.try_iter().count(), 0);
+    }
+}
+
+#[test]
+fn batch_send_output_lists_every_recipient() {
+    let (_dir, runtime, alpha) = payment_runtime();
+    let (url, _requests) = serve(vec![("200 OK", CONFIRMED_BATCH)]);
+    let mut out = Vec::new();
+
+    runtime
+        .submit_send(
+            &alpha,
+            &url,
+            &reqwest::blocking::Client::new(),
+            &mut out,
+            Instant::now() + Duration::from_secs(5),
+            1,
+            serde_json::json!({"from_account": 1, "source_pool": "ironwood", "uri": BATCH_URI}),
+            None,
+            false,
+        )
+        .unwrap();
+
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        "Sent 0.3 ZEC from account 1 (ironwood pool) to 2 recipients on alpha.\n\
+         \x20 0.1 ZEC to account 2 (ironwood pool). Memo: payroll\n\
+         \x20 0.2 ZEC to tmB (transparent pool)\n\
+         Transaction: batch-txid\n\
+         Confirmed in: block\n"
+    );
+}
+
+#[test]
+fn distinct_address_indexes_mark_a_multi_payment_uri() {
+    for (uri, multi) in [
+        ("zcash:uregtest1a?amount=1", false),
+        ("zcash:?address=uregtest1a&amount=1", false),
+        ("zcash:?address=a&amount=1&address.1=b&amount.1=2", true),
+        ("zcash:?amount.2=2&address.2=b&address=a", true),
+        ("zcash:a?address.1=b", true),
+        ("zcash:?address.1=a&address.2=b", true),
+        ("zcash:?address.1=a", false),
+        ("zcash:?address.1=a&amount.1=1&memo.1=bWVtbw", false),
+        ("zcash:?address=a&memo.1=bWVtbw", false),
+        ("zcash:address.1", false),
+    ] {
+        assert_eq!(is_multi_payment_uri(uri), multi, "{uri}");
+    }
+}
+
+#[test]
+fn wallet_transaction_forwards_only_an_explicit_account() {
+    let txid = "ab".repeat(32);
+    for (account, expected_request) in [
+        (
+            None,
+            format!("GET /api/v1/transactions/{txid}/wallet HTTP/1.1"),
+        ),
+        (
+            Some(2),
+            format!("GET /api/v1/transactions/{txid}/wallet?account=2 HTTP/1.1"),
+        ),
+    ] {
+        let (url, requests) = serve(vec![("200 OK", r#"{"txid":"t"}"#)]);
+        let view = wallet_transaction(
+            &url,
+            &reqwest::blocking::Client::new(),
+            &name("alpha"),
+            &txid,
+            account,
+        )
+        .unwrap();
+
+        assert_eq!(view, serde_json::json!({"txid": "t"}));
+        assert_eq!(requests.recv().unwrap().0, expected_request);
+    }
+}
+
+#[test]
+fn wallet_transaction_output_shows_memos_change_and_spends() {
+    let view = serde_json::json!({
+        "txid": "send",
+        "status": "confirmed",
+        "mined_height": 107,
+        "confirmations": 1,
+        "fee_zatoshi": 10_000,
+        "details": "complete",
+        "outputs": [
+            {"pool": "ironwood", "index": 0, "value_zatoshi": 10_000_000, "from": 1, "to": 2,
+             "to_address": "uregtest1two", "change": false, "memo": {"text": "order 42"}},
+            {"pool": "ironwood", "index": 1, "value_zatoshi": 89_990_000, "from": 1, "to": 1,
+             "to_address": null, "change": true, "memo": null},
+            {"pool": "ironwood", "index": 2, "value_zatoshi": 1, "from": "faucet", "to": 3,
+             "to_address": "uregtest1three", "change": false, "memo": {"hex": "ff01"}},
+            {"pool": "ironwood", "index": 3, "value_zatoshi": 2, "from": 1, "to": null,
+             "to_address": "uregtest1external", "change": false, "memo": {"text": ""}}
+        ],
+        "spends": [{"account": 1, "pool": "ironwood", "value_zatoshi": 100_000_000}]
+    });
+
+    let output = wallet_transaction_lines(&view, None).unwrap();
+    for expected in [
+        "Transaction: send",
+        "Status: confirmed at height 107 (1 confirmation)",
+        "Fee: 0.0001 ZEC",
+        "Details: complete",
+        "ironwood #0  account 1 -> account 2  0.1 ZEC\n    To: uregtest1two\n    Memo: order 42",
+        "ironwood #1  account 1 -> account 1  0.8999 ZEC  (change)",
+        "ironwood #2  faucet -> account 3  0.00000001 ZEC",
+        "ironwood #3  account 1 -> external address  0.00000002 ZEC\n    To: uregtest1external\n    Memo: (empty text)",
+        "Memo (not text): 0xff01",
+        "Spent:\n  account 1  ironwood  1 ZEC",
+    ] {
+        assert!(
+            output.contains(expected),
+            "missing `{expected}` from {output}"
+        );
+    }
+}
+
+#[test]
+fn wallet_transaction_output_explains_uninvolved_accounts_and_pending_details() {
+    let view = serde_json::json!({
+        "txid": "elsewhere",
+        "status": "pending",
+        "mined_height": null,
+        "confirmations": 0,
+        "fee_zatoshi": null,
+        "details": "complete",
+        "outputs": [],
+        "spends": []
+    });
+
+    let output = wallet_transaction_lines(&view, None).unwrap();
+    assert!(output.contains("Status: pending"), "{output}");
+    assert!(!output.contains("Details"), "{output}");
+    assert!(
+        output.ends_with("No local account is involved in this transaction."),
+        "{output}"
+    );
+    let filtered = wallet_transaction_lines(&view, Some(3)).unwrap();
+    assert!(
+        filtered.ends_with("Account 3 is not involved in this transaction."),
+        "{filtered}"
+    );
+
+    let mut pending = view.clone();
+    pending["details"] = serde_json::json!("pending");
+    pending["outputs"] = serde_json::json!([{"pool": "ironwood", "index": 0,
+        "value_zatoshi": 1, "from": null, "to": 2, "to_address": null,
+        "change": false, "memo": null}]);
+    let output = wallet_transaction_lines(&pending, None).unwrap();
+    assert!(
+        output.contains("Fee: not recorded by the wallet"),
+        "{output}"
+    );
+    assert!(output.contains("Details: pending."), "{output}");
+    assert!(output.contains("external -> account 2"), "{output}");
 }

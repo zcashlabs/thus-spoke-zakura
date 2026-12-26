@@ -1,12 +1,51 @@
 name: CI
 on:
   push:
+    branches: [main]
   pull_request:
+  workflow_dispatch:
+
+# Cancel superseded runs of a pull request; every other run (main, manual) gets a unique group.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
 
 jobs:
+  thsjs:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        node: ['22.23.4', '24']
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+          cache-dependency-path: packages/thsjs/package-lock.json
+      - run: npm ci --prefix packages/thsjs
+      - run: npm test --prefix packages/thsjs
+
+  native-runtime:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de
+        with:
+          toolchain: 1.98.0
+      - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
+      - name: Test native process lifecycle without Docker or node binaries
+        run: cargo test -p thus-spoke-zakura --test native_runtime
+
   rust:
     runs-on: ubuntu-latest
     steps:
@@ -64,11 +103,14 @@ jobs:
         run: |
           set -euo pipefail
           version=0.5.2
-          url="https://github.com/rust-lang/mdBook/releases/download/v${version}"
+          archive="mdbook-v${version}-x86_64-unknown-linux-gnu.tar.gz"
+          # Keep in step with .github/workflows/website.yml.
+          sha256=084e4342ba564db270108763e404a7d1f309d932651a22484e93c0dc1a071f6d
+          curl --proto '=https' --tlsv1.2 -fsSL -o "$RUNNER_TEMP/$archive" \
+            "https://github.com/rust-lang/mdBook/releases/download/v${version}/${archive}"
+          echo "${sha256}  $RUNNER_TEMP/$archive" | sha256sum --check --strict
           mkdir -p "$HOME/.local/bin"
-          curl --proto '=https' --tlsv1.2 -fsSL \
-            "${url}/mdbook-v${version}-x86_64-unknown-linux-gnu.tar.gz" \
-            | tar -xz -C "$HOME/.local/bin" mdbook
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$HOME/.local/bin" mdbook
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - run: mdbook build
       - run: python3 tools/build_site.py
@@ -117,6 +159,8 @@ jobs:
       - run: npm run format:check
       - run: npm test
       - run: npm run build
+      - run: node --test tests/native_package.mjs
+        working-directory: .
 
   activity-recovery:
     runs-on: ubuntu-latest
@@ -126,16 +170,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de
         with:
           toolchain: 1.98.0
-          components: rustfmt,clippy
       - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
       - name: Compile Rust recovery target
         run: cargo test --locked --profile dev-runtime -p ths-server --test activity_recovery --no-run
       - name: Run Docker-free recovery helper tests
         run: cargo test --locked --profile dev-runtime -p ths-server --test activity_recovery
-      - name: Pull pinned Zakura node image
-        run: docker pull zakuracore/zakura:1.6.0
-      - name: Build pinned lightwalletd image
-        run: docker build -f docker/lightwalletd.Dockerfile -t ths-recovery-lightwalletd:local .
+      - name: Pull pinned ztreamer image
+        run: docker pull ghcr.io/zcashlabs/ztreamer:sha-1213606@sha256:ad249e695d765d0253d79fc3141435b2021fe1b50d6423d3a6bd4616e8d63c0e
       - name: Run live activity recovery regressions
         run: |
           cargo test --locked --profile dev-runtime -p ths-server --test activity_recovery -- --ignored --exact reorg_and_rollback_preserve_canonical_wallet_and_payment_state
