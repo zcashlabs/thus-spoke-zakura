@@ -1480,9 +1480,7 @@ def provision_machine(
         [
             "docker", "run", "-d", "--name", name, *label_arguments,
             "-v", "/var/run/docker.sock:/var/run/docker.sock",
-            # The CLI image: the launcher in the machine spawns `docker`
-            # against the mounted socket.
-            "docker:27-cli", "sleep", "infinity",
+            "ubuntu:24.04", "sleep", "infinity",
         ]
     )
     return Machine(name=name, provider=provider)
