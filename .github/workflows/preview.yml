@@ -296,8 +296,9 @@ jobs:
           docker exec "$MACHINE_NAME" bash -c \
             "apt-get update -qq \
             && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq docker.io > /tmp/apt.log 2>&1 \
-            && chmod +x /tmp/ths \
-            && setsid nohup /tmp/ths --name '$INSTANCE' \
+            && chmod +x /tmp/ths"
+          docker exec -d "$MACHINE_NAME" bash -c \
+            "setsid nohup /tmp/ths --name '$INSTANCE' \
               start --docker --port-offset '$PORT_OFFSET' --no-open \
               > /tmp/ths-start.log 2>&1 &"
       - name: Deploy to the cloud machine
