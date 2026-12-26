@@ -16,6 +16,8 @@ the GitHub API, and computes names, ports, and comments.
 from __future__ import annotations
 
 import argparse
+import contextlib
+import io
 import json
 import os
 import pathlib
@@ -25,6 +27,7 @@ import socket
 import subprocess
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -37,6 +40,17 @@ from typing import Any, Callable, Iterable, Sequence
 INSTANCE_PREFIX = "preview-pr-"
 RESOURCE_PREFIX = "ths-"
 INSTANCE_LABEL = "com.zakura.ths.instance"
+
+# Every preview runs on its own throwaway machine, provisioned per pull
+# request and deleted when the pull request closes or the TTL expires. The
+# machine is named and labelled after the pull request so cleanup can never
+# touch another preview's machine.
+MACHINE_PREFIX = "ths-preview-pr-"
+MACHINE_LABEL_PREFIX = "ths.preview"
+MACHINE_TTL_SECONDS = 24 * 60 * 60
+DEFAULT_SERVER_TYPE = "cx33"
+DEFAULT_MACHINE_IMAGE = "ubuntu-24.04"
+PROVIDERS = ("hetzner", "local")
 
 # The launcher's default loopback ports. A preview adds `--port-offset` to all
 # four so that several previews can run on one host at the same time.
@@ -356,6 +370,25 @@ def is_maintainer(association: str) -> bool:
     return str(association).lower() in MAINTAINER_ASSOCIATIONS
 
 
+def can_approve(
+    author: str,
+    association: str,
+    client: GitHubClient | None = None,
+) -> bool:
+    """Whether a comment author may approve a preview of this repository.
+
+    With an API client the author's actual permission on this repository
+    decides, and only `write` or above may approve. Without one (offline
+    planning and tests) the comment's recorded association is the fallback.
+    """
+    if client is not None and author:
+        try:
+            return client.repository_permission(author) in ("write", "maintain", "admin")
+        except PreviewError:
+            return False
+    return is_maintainer(association)
+
+
 @dataclass(frozen=True)
 class Approval:
     """A maintainer's approval of one commit."""
@@ -488,6 +521,19 @@ class GitHubClient:
         )
         return data if isinstance(data, dict) else {}
 
+    def repository_permission(self, username: str) -> str:
+        """The permission of one user on this repository, as GitHub reports it.
+
+        Membership of the organization is not enough to approve a preview:
+        only a person with write access to this repository may. The
+        permission endpoint answers `admin`, `maintain`, `write`, `triage`,
+        or `read` for a collaborator.
+        """
+        user = urllib.parse.quote(username, safe="")
+        data = self._call("GET", f"/repos/{self.repository}/collaborators/{user}/permission")
+        permission = data.get("permission") if isinstance(data, dict) else None
+        return str(permission or "").lower()
+
 
 # --------------------------------------------------------------------------
 # Plan
@@ -577,7 +623,7 @@ def _plan_for_issue_comment(
     command, arguments = parsed
     author = str(comment.get("user", {}).get("login", ""))
     association = str(comment.get("author_association", ""))
-    if not is_maintainer(association):
+    if not can_approve(author, association, client):
         return Plan(
             action="ignore",
             pr=number,
@@ -1064,17 +1110,24 @@ def command_plan(arguments: argparse.Namespace) -> int:
 
 def command_teardown(arguments: argparse.Namespace) -> int:
     removals = teardown_resources(arguments.pr, apply=not arguments.dry_run)
-    if arguments.state_dir is not None:
-        clear_state(arguments.state_dir, arguments.pr)
-    if not arguments.dry_run:
-        try:
-            remove_launcher_metadata(arguments.pr)
-        except OSError as error:
-            print(f"the launcher metadata was not removed: {error}", file=sys.stderr)
-            return 1
     for removal in removals:
         print(f"{removal.kind} {removal.name}: {removal.reason}")
-    return 1 if any(removal.failed for removal in removals) else 0
+    if any(removal.failed for removal in removals):
+        # Keep the state: it names the resources a retry still has to remove.
+        print("the preview state was kept for a retry", file=sys.stderr)
+        return 1
+    if arguments.dry_run:
+        return 0
+    # Only a teardown that removed everything may forget the preview. A
+    # dry run removes nothing, so it keeps the state too.
+    if arguments.state_dir is not None:
+        clear_state(arguments.state_dir, arguments.pr)
+    try:
+        remove_launcher_metadata(arguments.pr)
+    except OSError as error:
+        print(f"the launcher metadata was not removed: {error}", file=sys.stderr)
+        return 1
+    return 0
 
 
 def verify_approval(
@@ -1215,6 +1268,335 @@ def command_route(arguments: argparse.Namespace) -> int:
     return 0
 
 
+# --------------------------------------------------------------------------
+# Preview machines
+#
+# A preview machine is a throwaway host that exists for one pull request.
+# It is created after approval, receives no secret (the provider token and
+# the SSH key live only in the GitHub-hosted jobs that manage it), serves
+# only loopback `ths` ports, and is deleted on close or when its TTL
+# expires. Two providers implement the same three operations:
+#
+#   * `hetzner` - a cloud VM from the Hetzner Cloud API. This is the
+#     production provider.
+#   * `local` - a Docker container on the job's own host. This is a test
+#     seam for forks and CI: the container's filesystem and processes are
+#     discarded with it, but it shares the host kernel and the host Docker
+#     socket, so it is NOT a production security boundary.
+# --------------------------------------------------------------------------
+
+
+def machine_name(pr: int) -> str:
+    """The name of the throwaway machine of one pull request."""
+    return f"{MACHINE_PREFIX}{_pull_request_number(pr)}"
+
+
+def machine_labels(pr: int, sha: str = "", expires: int = 0) -> dict[str, str]:
+    """The labels that tie a machine to exactly one pull request."""
+    labels = {
+        f"{MACHINE_LABEL_PREFIX}.pr": str(_pull_request_number(pr)),
+        f"{MACHINE_LABEL_PREFIX}.instance": instance_name(pr),
+    }
+    if sha:
+        labels[f"{MACHINE_LABEL_PREFIX}.sha"] = sha
+    if expires:
+        labels[f"{MACHINE_LABEL_PREFIX}.expires"] = str(expires)
+    return labels
+
+
+def machine_expires_at(now: int) -> int:
+    """The unix time at which a machine provisioned now must be gone."""
+    return now + MACHINE_TTL_SECONDS
+
+
+def expired_machines(
+    machines: Iterable[dict[str, Any]], now: int
+) -> list[dict[str, Any]]:
+    """The machines whose TTL has passed. Unlabelled machines are kept."""
+    expired = []
+    for machine in machines:
+        labels = machine.get("labels") or {}
+        try:
+            expires = int(labels.get(f"{MACHINE_LABEL_PREFIX}.expires", ""))
+        except (TypeError, ValueError):
+            continue
+        if expires <= now:
+            expired.append(machine)
+    return expired
+
+
+@dataclass(frozen=True)
+class Machine:
+    """One provisioned preview machine."""
+
+    name: str
+    provider: str
+    host: str = ""
+    machine_id: str = ""
+
+    def outputs(self) -> dict[str, str]:
+        return {
+            "machine_name": self.name,
+            "machine_provider": self.provider,
+            "machine_host": self.host,
+            "machine_id": self.machine_id,
+        }
+
+
+class HetznerClient:
+    """The slice of the Hetzner Cloud API that preview machines need.
+
+    The token is used only by the GitHub-hosted provision, teardown, and
+    sweep jobs. It is never sent to, or stored on, a preview machine.
+    """
+
+    def __init__(
+        self,
+        token: str,
+        base_url: str = "https://api.hetzner.cloud/v1",
+        transport: Callable[[str, str, Any], Any] | None = None,
+    ) -> None:
+        self.token = token
+        self.base_url = base_url.rstrip("/")
+        self._transport = transport
+
+    def _call(self, method: str, path: str, payload: Any = None) -> Any:
+        if self._transport is not None:
+            return self._transport(method, path, payload)
+        url = f"{self.base_url}{path}"
+        data = None
+        headers = {"Accept": "application/json"}
+        if self.token:
+            headers["Authorization"] = f"Bearer {self.token}"
+        if payload is not None:
+            data = json.dumps(payload).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        request = urllib.request.Request(url, data=data, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(request) as response:
+                body = response.read().decode("utf-8")
+        except urllib.error.HTTPError as error:
+            detail = error.read().decode("utf-8", errors="replace")
+            raise PreviewError(f"Hetzner API {method} {path} failed: {detail}") from error
+        except urllib.error.URLError as error:
+            raise PreviewError(f"Hetzner API {method} {path} failed: {error}") from error
+        return json.loads(body) if body else {}
+
+    def create_server(
+        self,
+        name: str,
+        server_type: str,
+        image: str,
+        labels: dict[str, str],
+        ssh_keys: Sequence[str] = (),
+        user_data: str = "",
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "name": name,
+            "server_type": server_type,
+            "image": image,
+            "labels": labels,
+            "start_after_create": True,
+        }
+        if user_data:
+            payload["user_data"] = user_data
+        if ssh_keys:
+            payload["ssh_keys"] = list(ssh_keys)
+        data = self._call("POST", "/servers", payload)
+        server = data.get("server") if isinstance(data, dict) else None
+        if not isinstance(server, dict):
+            raise PreviewError("Hetzner API did not return a server")
+        return server
+
+    def list_servers(self, label_selector: str = "") -> list[dict[str, Any]]:
+        path = "/servers"
+        if label_selector:
+            path += "?label_selector=" + urllib.parse.quote(label_selector, safe="=.")
+        data = self._call("GET", path)
+        servers = data.get("servers") if isinstance(data, dict) else None
+        return [s for s in servers if isinstance(s, dict)] if servers else []
+
+    def delete_server(self, server_id: str) -> None:
+        self._call("DELETE", f"/servers/{server_id}")
+
+    def servers_for_pr(self, pr: int) -> list[dict[str, Any]]:
+        selector = f"{MACHINE_LABEL_PREFIX}.pr=={_pull_request_number(pr)}"
+        return self.list_servers(selector)
+
+
+def _hetzner_host(server: dict[str, Any]) -> str:
+    ipv4 = server.get("ipv4_address") or ""
+    return str(ipv4)
+
+
+def provision_machine(
+    pr: int,
+    sha: str = "",
+    provider: str = "hetzner",
+    client: HetznerClient | None = None,
+    runner: Callable[[Sequence[str]], str] | None = None,
+    server_type: str = DEFAULT_SERVER_TYPE,
+    image: str = DEFAULT_MACHINE_IMAGE,
+    ssh_keys: Sequence[str] = (),
+    now: int | None = None,
+    dry_run: bool = False,
+) -> Machine:
+    """Creates the throwaway machine of one pull request."""
+    number = _pull_request_number(pr)
+    name = machine_name(number)
+    expires = machine_expires_at(int(now) if now is not None else int(datetime.now(timezone.utc).timestamp()))
+    labels = machine_labels(number, sha, expires)
+    if provider not in PROVIDERS:
+        raise PreviewError(f"unknown preview machine provider {provider!r}")
+    if dry_run:
+        print(f"would provision {provider} machine {name} labels={json.dumps(labels, sort_keys=True)}")
+        return Machine(name=name, provider=provider)
+    if provider == "hetzner":
+        if client is None:
+            raise PreviewError("a Hetzner client is required to provision a machine")
+        # The machine gets Docker and nothing else: no secret is written
+        # into its cloud-init, and the deploy job reaches it over SSH with
+        # a key that lives only in that job.
+        user_data = (
+            "#cloud-config\n"
+            "packages:\n"
+            "  - docker.io\n"
+            "  - curl\n"
+            "runcmd:\n"
+            "  - systemctl enable --now docker\n"
+        )
+        server = client.create_server(name, server_type, image, labels, ssh_keys, user_data)
+        return Machine(
+            name=name,
+            provider=provider,
+            host=_hetzner_host(server),
+            machine_id=str(server.get("id", "")),
+        )
+    # The local provider is a container on this host: a test seam for
+    # forks and CI, never a production security boundary.
+    run = runner or _run_docker
+    label_arguments = [item for key, value in labels.items() for item in ("--label", f"{key}={value}")]
+    run(
+        [
+            "run", "-d", "--name", name, *label_arguments,
+            "-v", "/var/run/docker.sock:/var/run/docker.sock",
+            "ubuntu:24.04", "sleep", "infinity",
+        ]
+    )
+    return Machine(name=name, provider=provider)
+
+
+def destroy_machine(
+    pr: int,
+    provider: str = "hetzner",
+    client: HetznerClient | None = None,
+    runner: Callable[[Sequence[str]], str] | None = None,
+    dry_run: bool = False,
+) -> int:
+    """Deletes every machine of one pull request. Returns the count removed."""
+    number = _pull_request_number(pr)
+    if provider not in PROVIDERS:
+        raise PreviewError(f"unknown preview machine provider {provider!r}")
+    if provider == "hetzner":
+        if client is None:
+            raise PreviewError("a Hetzner client is required to destroy a machine")
+        servers = client.servers_for_pr(number)
+        for server in servers:
+            if not dry_run:
+                client.delete_server(str(server.get("id", "")))
+            print(f"{'would delete' if dry_run else 'deleted'} machine {server.get('name', server.get('id', ''))}")
+        return len(servers)
+    run = runner or _run_docker
+    name = machine_name(number)
+    if dry_run:
+        print(f"would delete machine {name}")
+        return 1
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            run(["rm", "-f", name])
+    except PreviewError:
+        print(f"machine {name} was not present")
+        return 0
+    print(f"deleted machine {name}")
+    return 1
+
+
+def sweep_machines(
+    provider: str = "hetzner",
+    client: HetznerClient | None = None,
+    now: int | None = None,
+    dry_run: bool = False,
+) -> int:
+    """Deletes every preview machine whose TTL has passed."""
+    moment = int(now) if now is not None else int(datetime.now(timezone.utc).timestamp())
+    if provider == "hetzner":
+        if client is None:
+            raise PreviewError("a Hetzner client is required to sweep machines")
+        expired = expired_machines(client.list_servers(), moment)
+        for server in expired:
+            if not dry_run:
+                client.delete_server(str(server.get("id", "")))
+            print(f"{'would delete' if dry_run else 'deleted'} expired machine {server.get('name', server.get('id', ''))}")
+        return len(expired)
+    if provider == "local":
+        print("the local provider has no machines to sweep; its host is ephemeral")
+        return 0
+    raise PreviewError(f"unknown preview machine provider {provider!r}")
+
+
+def _machine_client() -> HetznerClient:
+    token = os.environ.get("PREVIEW_CLOUD_TOKEN", "")
+    if not token:
+        raise PreviewError(
+            "PREVIEW_CLOUD_TOKEN is not set, so no cloud machine can be managed"
+        )
+    return HetznerClient(token)
+
+
+def command_provision(arguments: argparse.Namespace) -> int:
+    """Provisions the preview machine and prints its outputs."""
+    machine = provision_machine(
+        arguments.pr,
+        arguments.sha,
+        provider=arguments.provider,
+        client=_machine_client() if arguments.provider == "hetzner" else None,
+        server_type=arguments.server_type,
+        image=arguments.image,
+        ssh_keys=[arguments.ssh_key] if arguments.ssh_key else (),
+        dry_run=arguments.dry_run,
+    )
+    for key, value in machine.outputs().items():
+        print(f"{key}={value}")
+    if arguments.github_output:
+        with open(arguments.github_output, "a", encoding="utf-8") as output:
+            for key, value in machine.outputs().items():
+                output.write(f"{key}={value}\n")
+    return 0
+
+
+def command_destroy(arguments: argparse.Namespace) -> int:
+    """Deletes the preview machine of one pull request."""
+    removed = destroy_machine(
+        arguments.pr,
+        provider=arguments.provider,
+        client=_machine_client() if arguments.provider == "hetzner" else None,
+        dry_run=arguments.dry_run,
+    )
+    print(f"removed {removed} machine(s)")
+    return 0
+
+
+def command_sweep(arguments: argparse.Namespace) -> int:
+    """Deletes every preview machine whose TTL has passed."""
+    removed = sweep_machines(
+        provider=arguments.provider,
+        client=_machine_client() if arguments.provider == "hetzner" else None,
+        dry_run=arguments.dry_run,
+    )
+    print(f"swept {removed} expired machine(s)")
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -1276,6 +1658,28 @@ def main(argv: Sequence[str] | None = None) -> int:
     route.add_argument("--state-dir")
     route.add_argument("--remove", action="store_true")
     route.set_defaults(function=command_route)
+
+    provision = commands.add_parser("provision", help="provision the preview machine")
+    provision.add_argument("--pr", type=int, required=True)
+    provision.add_argument("--sha", default="")
+    provision.add_argument("--provider", default="hetzner", choices=PROVIDERS)
+    provision.add_argument("--server-type", default=DEFAULT_SERVER_TYPE)
+    provision.add_argument("--image", default=DEFAULT_MACHINE_IMAGE)
+    provision.add_argument("--ssh-key", default="")
+    provision.add_argument("--dry-run", action="store_true")
+    provision.add_argument("--github-output")
+    provision.set_defaults(function=command_provision)
+
+    destroy = commands.add_parser("destroy", help="delete the preview machine")
+    destroy.add_argument("--pr", type=int, required=True)
+    destroy.add_argument("--provider", default="hetzner", choices=PROVIDERS)
+    destroy.add_argument("--dry-run", action="store_true")
+    destroy.set_defaults(function=command_destroy)
+
+    sweep = commands.add_parser("sweep", help="delete machines past their TTL")
+    sweep.add_argument("--provider", default="hetzner", choices=PROVIDERS)
+    sweep.add_argument("--dry-run", action="store_true")
+    sweep.set_defaults(function=command_sweep)
 
     arguments = parser.parse_args(argv)
     try:

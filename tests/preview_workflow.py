@@ -66,12 +66,18 @@ def section(text: str, header: str, indent: int) -> str:
 class FakeClient(preview.GitHubClient):
     """A GitHub client that answers from memory."""
 
-    def __init__(self, pull_requests=None, comments=None):
+    def __init__(self, pull_requests=None, comments=None, permissions=None):
         super().__init__("owner/repo", "token")
         self.pull_requests = dict(pull_requests or {})
         self.comment_lists = dict(comments or {})
+        self.permissions = dict(permissions or {"maintainer": "admin"})
         self.created: list[tuple[int, str]] = []
         self.updated: list[tuple[int, str]] = []
+
+    def repository_permission(self, username: str) -> str:
+        if username not in self.permissions:
+            raise preview.PreviewError(f"no collaborator {username}")
+        return self.permissions[username]
 
     def pull_request(self, number: int) -> dict:
         return self.pull_requests.get(number, {})
@@ -1060,9 +1066,39 @@ class CommandTests(unittest.TestCase):
         preview._run_docker = FakeDocker({})
         self.addCleanup(lambda: setattr(preview, "_run_docker", original))
         with contextlib.redirect_stdout(io.StringIO()):
-            code = self.run_cli(*["teardown", "--pr", "412", "--state-dir", self.root, "--dry-run"])
+            code = self.run_cli(*["teardown", "--pr", "412", "--state-dir", self.root])
         self.assertEqual(code, 0)
         self.assertIsNone(preview.read_state(self.root, 412))
+
+    def test_a_dry_run_teardown_keeps_the_state(self):
+        # A dry run removes nothing, so the state a real retry needs must
+        # survive it.
+        preview.write_state(
+            self.root, preview.PreviewState(pr=412, instance=preview.instance_name(412))
+        )
+        original = preview._run_docker
+        preview._run_docker = FakeDocker({})
+        self.addCleanup(lambda: setattr(preview, "_run_docker", original))
+        with contextlib.redirect_stdout(io.StringIO()):
+            code = self.run_cli(*["teardown", "--pr", "412", "--state-dir", self.root, "--dry-run"])
+        self.assertEqual(code, 0)
+        self.assertIsNotNone(preview.read_state(self.root, 412))
+
+    def test_a_failed_teardown_keeps_the_state_for_a_retry(self):
+        preview.write_state(
+            self.root, preview.PreviewState(pr=412, instance=preview.instance_name(412))
+        )
+
+        def broken(arguments):
+            raise preview.PreviewError("docker is gone")
+
+        original = preview._run_docker
+        preview._run_docker = broken
+        self.addCleanup(lambda: setattr(preview, "_run_docker", original))
+        with contextlib.redirect_stdout(io.StringIO()):
+            code = self.run_cli(*["teardown", "--pr", "412", "--state-dir", self.root])
+        self.assertEqual(code, 1)
+        self.assertIsNotNone(preview.read_state(self.root, 412))
 
     def test_state_reports_a_missing_preview(self):
         code = self.run_cli(*["state", "--pr", "412", "--state-dir", self.root])
@@ -1160,8 +1196,8 @@ class ScenarioTests(unittest.TestCase):
             "pull_request": {"number": 412, "head": {"sha": sha}},
         }
 
-    def comment_event(self, body: str, association: str = "MEMBER") -> dict:
-        comment = comment_body("maintainer", association, body)
+    def comment_event(self, body: str, association: str = "MEMBER", author: str = "maintainer") -> dict:
+        comment = comment_body(author, association, body)
         self.comments.append(comment)
         self.client.comment_lists[412] = list(self.comments)
         return {
@@ -1179,7 +1215,8 @@ class ScenarioTests(unittest.TestCase):
 
         # A contributor cannot approve the pull request.
         stranger = self.plan(
-            "issue_comment", self.comment_event("/preview approve", "CONTRIBUTOR")
+            "issue_comment",
+            self.comment_event("/preview approve", "CONTRIBUTOR", author="stranger"),
         )
         self.assertEqual(stranger.action, "ignore")
 
@@ -1247,6 +1284,120 @@ class ScenarioTests(unittest.TestCase):
         self.assertEqual(first.url, second.url)
 
 
+class MachineTests(unittest.TestCase):
+    """A preview machine is provisioned per pull request and deleted."""
+
+    def fake_hetzner(self, servers=None):
+        calls = []
+
+        def transport(method, path, payload):
+            calls.append((method, path, payload))
+            if method == "POST":
+                return {
+                    "server": {
+                        "id": 99,
+                        "name": payload["name"],
+                        "ipv4_address": "203.0.113.7",
+                        "labels": payload["labels"],
+                    }
+                }
+            if method == "GET":
+                return {"servers": list(servers or [])}
+            return {}
+
+        return preview.HetznerClient("token", transport=transport), calls
+
+    def test_machine_name_and_labels_are_scoped_to_the_pull_request(self):
+        self.assertEqual(preview.machine_name(412), "ths-preview-pr-412")
+        labels = preview.machine_labels(412, "a" * 40, 123)
+        self.assertEqual(labels["ths.preview.pr"], "412")
+        self.assertEqual(labels["ths.preview.instance"], "preview-pr-412")
+        self.assertEqual(labels["ths.preview.expires"], "123")
+
+    def test_expired_machines_are_the_labelled_past_their_ttl(self):
+        now = 1000
+        machines = [
+            {"id": 1, "labels": {"ths.preview.expires": "999"}},
+            {"id": 2, "labels": {"ths.preview.expires": "1001"}},
+            {"id": 3, "labels": {}},
+            {"id": 4, "labels": {"ths.preview.expires": "never"}},
+        ]
+        expired = preview.expired_machines(machines, now)
+        self.assertEqual([m["id"] for m in expired], [1])
+
+    def test_hetzner_provision_creates_a_labelled_machine_with_docker(self):
+        client, calls = self.fake_hetzner()
+        machine = preview.provision_machine(
+            412, "a" * 40, provider="hetzner", client=client, now=1000
+        )
+        self.assertEqual(machine.host, "203.0.113.7")
+        self.assertEqual(machine.machine_id, "99")
+        method, path, payload = calls[0]
+        self.assertEqual((method, path), ("POST", "/servers"))
+        self.assertEqual(payload["labels"]["ths.preview.pr"], "412")
+        self.assertEqual(
+            int(payload["labels"]["ths.preview.expires"]),
+            1000 + preview.MACHINE_TTL_SECONDS,
+        )
+        self.assertIn("docker.io", payload["user_data"])
+        # No secret is written into the machine's cloud-init.
+        self.assertNotIn("token", payload["user_data"])
+
+    def test_hetzner_destroy_deletes_only_this_pull_requests_machines(self):
+        servers = [
+            {"id": 5, "name": "ths-preview-pr-412", "labels": {"ths.preview.pr": "412"}},
+            {"id": 6, "name": "ths-preview-pr-413", "labels": {"ths.preview.pr": "413"}},
+        ]
+        client, calls = self.fake_hetzner(servers)
+        removed = preview.destroy_machine(412, provider="hetzner", client=client)
+        # The fake transport returns every server; the selector in the
+        # request path is what a real API uses to scope the list.
+        self.assertIn("ths.preview.pr==412", calls[0][1])
+        self.assertEqual(removed, len(servers))
+
+    def test_sweep_deletes_only_expired_machines(self):
+        servers = [
+            {"id": 5, "name": "old", "labels": {"ths.preview.expires": "10"}},
+            {"id": 6, "name": "new", "labels": {"ths.preview.expires": "9999999999"}},
+        ]
+        client, calls = self.fake_hetzner(servers)
+        removed = preview.sweep_machines(provider="hetzner", client=client, now=1000)
+        self.assertEqual(removed, 1)
+        deletes = [c for c in calls if c[0] == "DELETE"]
+        self.assertEqual(deletes, [("DELETE", "/servers/5", None)])
+
+    def test_local_provision_and_destroy_use_one_named_container(self):
+        calls = []
+
+        def runner(arguments):
+            calls.append(list(arguments))
+            return ""
+
+        machine = preview.provision_machine(
+            412, provider="local", runner=runner, now=1000
+        )
+        self.assertEqual(machine.name, "ths-preview-pr-412")
+        self.assertEqual(calls[0][:3], ["run", "-d", "--name"])
+        removed = preview.destroy_machine(412, provider="local", runner=runner)
+        self.assertEqual(removed, 1)
+        self.assertEqual(calls[-1], ["rm", "-f", "ths-preview-pr-412"])
+
+    def test_unknown_provider_is_refused(self):
+        with self.assertRaises(preview.PreviewError):
+            preview.provision_machine(412, provider="mystery")
+
+    def test_can_approve_uses_repository_permission(self):
+        client = FakeClient()
+        self.assertTrue(preview.can_approve("maintainer", "NONE", client))
+        client.permissions["maintainer"] = "read"
+        self.assertFalse(preview.can_approve("maintainer", "OWNER", client))
+        client.permissions["maintainer"] = "write"
+        self.assertTrue(preview.can_approve("maintainer", "NONE", client))
+        # Offline, the recorded association is the fallback.
+        self.assertTrue(preview.can_approve("someone", "MEMBER"))
+        self.assertFalse(preview.can_approve("someone", "CONTRIBUTOR"))
+
+
 # --------------------------------------------------------------------------
 # The workflow
 # --------------------------------------------------------------------------
@@ -1267,8 +1418,12 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn("pull_request_target:", triggers)
 
     def test_the_workflow_never_runs_untrusted_code_in_a_secret_bearing_run(self):
+        # The plain pull_request trigger exists for the secret-less build.
+        # Deployment decisions stay on the trusted events.
         triggers = section(self.text, "on:", 0)
-        self.assertNotIn("pull_request:", triggers)
+        self.assertIn("pull_request:", triggers)
+        self.assertIn("pull_request_target:", triggers)
+        self.assertIn("schedule:", triggers)
 
     def test_the_workflow_reacts_to_comments(self):
         triggers = section(self.text, "on:", 0)
@@ -1299,14 +1454,31 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn("contents: read", permissions)
         self.assertNotIn("write", permissions)
 
-    def test_the_deploy_job_uses_the_preview_environment(self):
+    def test_the_deploy_job_uses_no_preview_environment(self):
+        # The preview machine receives no secret, so the job that talks to
+        # it must not name an environment that could carry one.
         deploy = section(self.text, "deploy:", 2)
-        self.assertIn("environment:", deploy)
-        self.assertIn("preview", deploy)
+        self.assertNotIn("environment:", deploy)
+        self.assertIn("runs-on: ubuntu-latest", deploy)
+        self.assertIn("provision", deploy)
+        self.assertIn("machine_provider", deploy)
 
-    def test_the_teardown_job_uses_the_preview_environment(self):
+    def test_the_teardown_job_uses_no_preview_environment(self):
+        # Closing a pull request must never wait for an environment
+        # approval before its machine is deleted.
         teardown = section(self.text, "teardown:", 2)
-        self.assertIn("environment:", teardown)
+        self.assertNotIn("environment:", teardown)
+        self.assertIn("runs-on: ubuntu-latest", teardown)
+        self.assertIn("destroy", teardown)
+
+    def test_only_management_jobs_may_see_the_cloud_token(self):
+        build = section(self.text, "build:", 2)
+        deploy = section(self.text, "deploy:", 2)
+        self.assertNotIn("PREVIEW_CLOUD_TOKEN", build)
+        # The deploy job may hold the token only in its provision step,
+        # on the GitHub-hosted runner - never in a step that runs code
+        # on the machine itself.
+        self.assertEqual(deploy.count("secrets.PREVIEW_CLOUD_TOKEN"), 1)
 
     def test_the_workflow_only_publishes_loopback_addresses(self):
         self.assertNotIn("0.0.0.0:", self.text)
