@@ -293,7 +293,7 @@ jobs:
           # The local provider is a container on this runner host, used by
           # forks and CI. It receives the built artifact and nothing else.
           docker cp preview-artifact/ths "$MACHINE_NAME:/tmp/ths"
-          docker exec "$MACHINE_NAME" bash -c \
+          docker exec "$MACHINE_NAME" sh -c \
             "chmod +x /tmp/ths; setsid nohup /tmp/ths --name '$INSTANCE' \
               start --docker --port-offset '$PORT_OFFSET' --no-open \
               > /tmp/ths-start.log 2>&1 &"
