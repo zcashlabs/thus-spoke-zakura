@@ -295,7 +295,7 @@ jobs:
           docker cp preview-artifact/ths "$MACHINE_NAME:/tmp/ths"
           docker exec "$MACHINE_NAME" chmod +x /tmp/ths
           docker exec -d "$MACHINE_NAME" /tmp/ths --name "$INSTANCE" \
-            start --port-offset "$PORT_OFFSET" --no-open
+            start --docker --port-offset "$PORT_OFFSET" --no-open
       - name: Deploy to the cloud machine
         if: steps.provision.outputs.machine_provider == 'hetzner'
         env:
@@ -323,7 +323,7 @@ jobs:
             docker load --input /tmp/preview-artifact/app.tar
             docker load --input /tmp/preview-artifact/ztreamer.tar
             setsid nohup /tmp/preview-artifact/ths --name "$INSTANCE" \
-              start --port-offset "$PORT_OFFSET" --no-open \
+              start --docker --port-offset "$PORT_OFFSET" --no-open \
               > /tmp/ths-preview.log 2>&1 &
             REMOTE
       - name: Wait for the dashboard and check that the preview answers
