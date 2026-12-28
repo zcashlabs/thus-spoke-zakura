@@ -34,6 +34,15 @@ fn check_send(args: &SendArgs) -> Result<()> {
             "--memo requires --destination-pool ironwood; transparent outputs cannot carry a memo"
         );
     }
+    if args.memo.is_some() && args.source_pool == Pool::PqTransparent {
+        bail!("a payment from the pq_transparent pool cannot carry a memo");
+    }
+    if args.uri.is_none()
+        && args.source_pool == Pool::Transparent
+        && args.destination_pool == Pool::PqTransparent
+    {
+        bail!("transparent coins cannot pay the pq_transparent pool; send them to ironwood first");
+    }
     Ok(())
 }
 

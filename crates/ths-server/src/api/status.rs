@@ -680,12 +680,7 @@ fn order_activity_by_first_seen(
 /// otherwise falls back to its transparent receiver when it has one. Returns
 /// [`UNKNOWN_POOL`] for a shape that resolves to neither (a Sapling-only
 /// unified address) or that no longer decodes.
-#[cfg(test)]
-pub(crate) fn external_faucet_pool_for_tests(address: &str) -> &'static str {
-    external_faucet_pool(address)
-}
-
-fn external_faucet_pool(address: &str) -> &'static str {
+pub(crate) fn external_faucet_pool(address: &str) -> &'static str {
     match Address::decode(&regtest_network(), address) {
         Some(Address::Transparent(_)) => "transparent",
         Some(Address::Unified(unified)) if unified.has_orchard() => "ironwood",

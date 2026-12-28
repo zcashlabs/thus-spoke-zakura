@@ -231,6 +231,7 @@ fn send_uri_outputs(
             })?;
             require_non_dust_amount(amount_zatoshi, payment.destination_pool)?;
             parse_memo(payment.memo.as_deref(), payment.destination_pool)?;
+            require_memo_source(payment.memo.as_deref(), source_pool)?;
             if payment.to_account == Some(from_account) && payment.destination_pool == source_pool {
                 return Err(ApiError::bad_request(
                     "choose a different account or a different destination pool",
@@ -751,7 +752,9 @@ fn require_pq_address(store: &Store, account_id: u8) -> ApiResult<()> {
     Ok(())
 }
 
-/// The accounts whose post-quantum address a payment needs: its source account for a
+/// Refuses a post-quantum payment that could never be prepared. The SDK does not fund a
+/// post-quantum output from transparent coins, and the accounts need their post-quantum
+/// addresses: its source account for a
 /// post-quantum source or destination (the SDK discovers the paying account's keys
 /// first), and its destination account for a post-quantum destination.
 fn require_pq_ready(
@@ -763,6 +766,11 @@ fn require_pq_ready(
 ) -> ApiResult<()> {
     let pq_source = source_pool == "pq_transparent";
     let pq_destination = destination_pool == "pq_transparent";
+    if pq_destination && source_pool == "transparent" {
+        return Err(ApiError::bad_request(
+            "transparent coins cannot pay the pq_transparent pool; send them to ironwood first",
+        ));
+    }
     if let Some(from) = from_account.filter(|_| pq_source || pq_destination) {
         require_pq_address(store, from)?;
     }
@@ -826,6 +834,7 @@ fn validate_send(req: &SendRequest) -> ApiResult<(Recipient<'_>, Option<MemoByte
     }
     require_non_dust_amount(amount_zatoshi, destination_pool)?;
     let memo = parse_memo(req.memo.as_deref(), destination_pool)?;
+    require_memo_source(req.memo.as_deref(), &req.source_pool)?;
     Ok((recipient, memo))
 }
 
@@ -850,6 +859,17 @@ fn parse_memo(memo: Option<&str>, destination_pool: &str) -> ApiResult<Option<Me
         .map_err(|error| ApiError::bad_request(format!("invalid memo: {error}")))
 }
 
+/// The SDK builds a payment from post-quantum coins without a memo, even when it pays
+/// Ironwood. Admitting one would leave it in `preparing`, where it can never be built.
+fn require_memo_source(memo: Option<&str>, source_pool: &str) -> ApiResult<()> {
+    if memo.is_some() && source_pool == "pq_transparent" {
+        return Err(ApiError::bad_request(
+            "a payment from the pq_transparent pool cannot carry a memo",
+        ));
+    }
+    Ok(())
+}
+
 fn require_user_account(id: u8) -> ApiResult<()> {
     if (1..=USER_ACCOUNT_COUNT).contains(&id) {
         Ok(())
@@ -870,14 +890,14 @@ fn require_faucet_address(value: &str) -> ApiResult<Address> {
     }
 }
 
-/// Returns the pool a payment to `value` lands in. Ironwood shares the Orchard
-/// receiver, so a unified address needs one to receive shielded funds.
 /// A `tu` address whose only payable receiver is post-quantum (NU8, ZIP 273). One
 /// that also has an Orchard receiver is paid into Ironwood, which senders prefer.
 fn is_pq_only(address: &zcash_keys::address::UnifiedAddress) -> bool {
     address.has_pq_transparent() && !address.has_orchard() && !address.has_sapling()
 }
 
+/// Returns the pool a payment to `value` lands in. Ironwood shares the Orchard
+/// receiver, so a unified address needs one to receive shielded funds.
 fn require_send_address(value: &str) -> ApiResult<&'static str> {
     match Address::decode(&regtest_network(), value) {
         Some(Address::Unified(address)) if address.has_orchard() => Ok("ironwood"),

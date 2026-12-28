@@ -107,7 +107,7 @@ impl RealWallet {
 
     /// Ironwood value mined at the tip, which the current anchor cannot spend,
     /// and the height that makes it spendable. `None` when there is none.
-    fn tip_receipts<DbT>(
+    pub(super) fn tip_receipts<DbT>(
         db: &DbT,
         account_id: <DbT as InputSource>::AccountId,
         only_txid: Option<&str>,

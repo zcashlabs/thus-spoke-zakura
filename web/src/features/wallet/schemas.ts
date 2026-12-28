@@ -89,7 +89,19 @@ export const sendSchema = z
   .refine((values) => values.memo === '' || values.destination_pool === 'ironwood', {
     message: 'Transparent outputs cannot carry a memo. Choose the ironwood pool.',
     path: ['memo'],
-  });
+  })
+  .refine((values) => values.memo === '' || values.source_pool !== 'pq_transparent', {
+    message: 'Payments from post-quantum coins cannot carry a memo.',
+    path: ['memo'],
+  })
+  .refine(
+    (values) =>
+      values.source_pool !== 'transparent' || values.destination_pool !== 'pq_transparent',
+    {
+      message: 'Transparent coins cannot pay this pool. Send them to Ironwood first.',
+      path: ['source_pool'],
+    },
+  );
 export type SendInput = z.input<typeof sendSchema>;
 export type SendValues = z.output<typeof sendSchema>;
 

@@ -2246,13 +2246,88 @@ fn post_quantum_addresses_resolve_to_the_pq_transparent_pool() {
     let address = Address::decode(&regtest_network(), ACCOUNT_2_PQ).unwrap();
     assert_eq!(faucet_destination_pool(&address), Some("pq_transparent"));
     assert_eq!(
-        crate::api::status::external_faucet_pool_for_tests(ACCOUNT_2_PQ),
+        crate::api::status::external_faucet_pool(ACCOUNT_2_PQ),
         "pq_transparent"
     );
     assert!(parse_memo(Some("hi"), "pq_transparent").is_err());
     assert!(require_non_dust_amount(56, "pq_transparent").is_err());
     assert!(require_non_dust_amount(57, "pq_transparent").is_ok());
     assert!(require_non_dust_amount(54, "transparent").is_ok());
+}
+
+#[tokio::test]
+async fn a_memo_from_post_quantum_coins_is_refused_at_admission() {
+    // It was accepted, then retried forever: the SDK cannot build it.
+    let (state, _dir) = offline_state();
+    for id in 1..=2 {
+        state
+            .0
+            .store
+            .record_pq_transparent_address(id, ACCOUNT_2_PQ)
+            .unwrap();
+    }
+    let to = state.0.store.account(2).unwrap().unified_address;
+    for body in [
+        json!({"from_account": 1, "to_account": 2, "source_pool": "pq_transparent",
+            "destination_pool": "ironwood", "amount_zatoshi": 100_000, "memo": "hi",
+            "idempotency_key": "pq-memo-fields"}),
+        json!({"from_account": 1, "source_pool": "pq_transparent",
+            "uri": format!("zcash:{to}?amount=0.001&memo=aGk"),
+            "idempotency_key": "pq-memo-uri"}),
+    ] {
+        let (status, response) = api_request(&state, "POST", "/api/v1/send", body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
+        assert!(
+            response["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("cannot carry a memo"),
+            "{response}"
+        );
+    }
+    assert!(state.0.store.activities(10).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn transparent_coins_are_refused_for_a_post_quantum_destination() {
+    let (state, _dir) = offline_state();
+    for id in 1..=2 {
+        state
+            .0
+            .store
+            .record_pq_transparent_address(id, ACCOUNT_2_PQ)
+            .unwrap();
+    }
+    for (path, body) in [
+        (
+            "/api/v1/send",
+            json!({"from_account": 1, "to_account": 2, "source_pool": "transparent",
+                "destination_pool": "pq_transparent", "amount_zatoshi": 100_000,
+                "idempotency_key": "transparent-to-pq"}),
+        ),
+        (
+            "/api/v1/send",
+            json!({"from_account": 1, "source_pool": "transparent",
+                "uri": format!("zcash:{ACCOUNT_2_PQ}?amount=0.001"),
+                "idempotency_key": "transparent-to-pq-uri"}),
+        ),
+        (
+            "/api/v1/send/quote",
+            json!({"from_account": 1, "source_pool": "transparent",
+                "destination_pool": "pq_transparent"}),
+        ),
+    ] {
+        let (status, response) = api_request(&state, "POST", path, body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {response}");
+        assert!(
+            response["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("send them to ironwood first"),
+            "{path}: {response}"
+        );
+    }
+    assert!(state.0.store.activities(10).unwrap().is_empty());
 }
 
 #[test]

@@ -185,6 +185,23 @@ pub(super) async fn pq_transparent_payments_round_trip_idempotently_across_a_res
             ),
         )
         .await?;
+        // Account 3's Ironwood was mined at the tip and has no anchor yet. Both quotes must
+        // say so, or a Max send would find nothing to send.
+        for destination_pool in ["ironwood", "pq_transparent"] {
+            let quote: serde_json::Value = request_json(
+                &client,
+                fixture.api_url(),
+                "/api/v1/send/quote",
+                Some(&json!({"from_account": 3, "source_pool": "ironwood",
+                    "destination_pool": destination_pool})),
+                API_READ_TIMEOUT,
+            )
+            .await?;
+            anyhow::ensure!(
+                quote["pending_zatoshi"] == 30_000_000 && quote["anchor_height"].is_u64(),
+                "a quote to {destination_pool} hid the Ironwood mined at the tip: {quote}"
+            );
+        }
         let to_transparent = pay(
             &client,
             &fixture,

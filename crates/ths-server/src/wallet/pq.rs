@@ -318,7 +318,7 @@ impl RealWallet {
                 cancel_unsigned_pq_payments(db, account_id)?;
                 let saved = activity_id
                     .as_deref()
-                    .map(|activity_id| saved_pq_payment(db, activity_id))
+                    .map(|activity_id| saved_pq_payment(db, activity_id, target))
                     .transpose()?
                     .flatten();
                 let payment_id = match saved {
@@ -416,13 +416,13 @@ impl RealWallet {
                     &tip,
                     PaymentAmount::Max,
                 );
-                match quote {
+                let mut quote = match quote {
                     Ok((payment_id, quote)) => {
                         db.cancel_pq_transparent_payment(payment_id)
                             .map_err(pq_error)?;
                         let fee = quote.fee.into_u64();
                         let max = quote.recipient_value.into_u64();
-                        Ok(SendQuote {
+                        SendQuote {
                             available_zatoshi: if source_pool == "pq_transparent" {
                                 available
                             } else {
@@ -432,17 +432,32 @@ impl RealWallet {
                             max_zatoshi: max,
                             pending_zatoshi: 0,
                             anchor_height: None,
-                        })
+                        }
                     }
-                    Err(error) if error.downcast_ref::<PaymentError>().is_some() => Ok(SendQuote {
-                        available_zatoshi: available,
-                        fee_zatoshi: 0,
-                        max_zatoshi: 0,
-                        pending_zatoshi: 0,
-                        anchor_height: None,
-                    }),
-                    Err(error) => Err(error),
+                    Err(error) => {
+                        let available_zatoshi = match error.downcast_ref() {
+                            Some(PaymentError::InsufficientFunds { available, .. }) => *available,
+                            Some(PaymentError::AnchorPending { .. }) => available,
+                            _ => return Err(error),
+                        };
+                        SendQuote {
+                            available_zatoshi,
+                            fee_zatoshi: 0,
+                            max_zatoshi: 0,
+                            pending_zatoshi: 0,
+                            anchor_height: None,
+                        }
+                    }
+                };
+                // As in an ordinary quote, Ironwood mined at the tip is reported apart, so
+                // a caller can mine its anchor block and quote again.
+                if source_pool == "ironwood"
+                    && let Some((pending, height)) = Self::tip_receipts(db, account_id, None)?
+                {
+                    quote.pending_zatoshi = pending;
+                    quote.anchor_height = Some(height);
                 }
+                Ok(quote)
             })
         })
         .await
@@ -744,14 +759,17 @@ fn cancel_unsigned_pq_payments(db: &mut Db, account_id: AccountUuid) -> Result<(
     Ok(())
 }
 
-fn saved_pq_payment(db: &mut Db, activity_id: &str) -> Result<Option<Uuid>> {
+/// The signed payment an interrupted attempt saved for `activity_id`. An expired one was
+/// never journaled, so never broadcast, and the wallet refuses it: prepare another.
+fn saved_pq_payment(db: &mut Db, activity_id: &str, target: BlockHeight) -> Result<Option<Uuid>> {
     db.transactionally_with_extension::<_, _, anyhow::Error>(|_, ext| {
         let saved: Option<Vec<u8>> = ext
             .query_row(
                 "SELECT m.payment_id FROM ext_ths_pq_payments m
                  JOIN pq_transparent_proposals p ON p.id = m.payment_id
-                 WHERE m.activity_id = ?1 AND p.signed_tx IS NOT NULL",
-                [activity_id],
+                 WHERE m.activity_id = ?1 AND p.signed_tx IS NOT NULL
+                   AND (p.expiry_height = 0 OR p.expiry_height >= ?2)",
+                rusqlite::params![activity_id, u32::from(target)],
                 |row| row.get(0),
             )
             .optional()?;
@@ -801,3 +819,7 @@ fn journal_prepared(db: &mut Db, activity_id: &str, prepared: &PreparedPayment) 
         Ok(())
     })
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/wallet/pq/tests.rs"]
+mod tests;

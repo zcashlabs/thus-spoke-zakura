@@ -202,7 +202,7 @@ export function SendDialog({
   const sourcePool = useWatch({ control: form.control, name: 'source_pool' });
   const destinationPool = useWatch({ control: form.control, name: 'destination_pool' });
   const memo = useWatch({ control: form.control, name: 'memo' }) ?? '';
-  const memoEnabled = destinationPool === 'ironwood';
+  const memoEnabled = destinationPool === 'ironwood' && sourcePool !== 'pq_transparent';
 
   // The server validates the full address before a new payment. The prefix
   // selects the quote pool while the address is being entered.
@@ -721,7 +721,9 @@ export function SendDialog({
           hint={
             memoEnabled
               ? `${memoByteLength(memo)}/${MEMO_MAX_BYTES} bytes.`
-              : 'Memos are only available for ironwood destinations.'
+              : sourcePool === 'pq_transparent'
+                ? 'Payments from post-quantum coins cannot carry a memo.'
+                : 'Memos are only available for ironwood destinations.'
           }
           error={form.formState.errors.memo?.message}
         >
