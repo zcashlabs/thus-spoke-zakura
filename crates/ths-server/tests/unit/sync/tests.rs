@@ -398,7 +398,10 @@ fn compact_block(view: &Chain, height: u64) -> Vec<u8> {
     let mut block = Vec::new();
     put_uint(&mut block, 2, height);
     put_bytes(&mut block, 3, &[tag; 32]);
-    put_bytes(&mut block, 4, &[view[height as usize - 1]; 32]);
+    let previous = height
+        .checked_sub(1)
+        .map_or(0, |height| view[height as usize]);
+    put_bytes(&mut block, 4, &[previous; 32]);
     // empty ChainMetadata: every commitment tree size is zero.
     put_bytes(&mut block, 8, &[]);
     block
@@ -597,6 +600,22 @@ fn serve_node(chain: Arc<Mutex<FakeChain>>) -> impl std::future::Future<Output =
     }
 }
 
+/// An app state with a new wallet, against `chain`.
+async fn new_state(chain: FakeChain) -> (AppState, Arc<Mutex<FakeChain>>, tempfile::TempDir) {
+    let chain = Arc::new(Mutex::new(chain));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let index = format!("http://{}", listener.local_addr().unwrap());
+    serve_index(listener, chain.clone());
+    let rpc = serve_node(chain.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("server.db")).unwrap();
+    store.initialize().unwrap();
+    let wallet = RealWallet::open(dir.path(), &store.seed().unwrap())
+        .unwrap()
+        .with_lightwalletd(index);
+    (AppState::new(store, wallet, rpc, "test".into()), chain, dir)
+}
+
 /// An app state whose wallet has scanned the canonical chain to height 3, against `chain`.
 async fn state_scanned_to_3(
     chain: FakeChain,
@@ -610,17 +629,8 @@ async fn state_scanned_to_3(
     };
     use zcash_primitives::block::BlockHash;
 
-    let chain = Arc::new(Mutex::new(chain));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let index = format!("http://{}", listener.local_addr().unwrap());
-    serve_index(listener, chain.clone());
-    let rpc = serve_node(chain.clone()).await;
-    let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(dir.path().join("server.db")).unwrap();
-    store.initialize().unwrap();
-    let wallet = RealWallet::open(dir.path(), &store.seed().unwrap())
-        .unwrap()
-        .with_lightwalletd(index);
+    let (state, chain, dir) = new_state(chain).await;
+    let wallet = &state.0.wallet;
     wallet.update_chain_tip(3).await.unwrap();
     let blocks = (2..=3)
         .map(|height| CompactBlock {
@@ -639,7 +649,7 @@ async fn state_scanned_to_3(
         )
         .await
         .unwrap();
-    (AppState::new(store, wallet, rpc, "test".into()), chain, dir)
+    (state, chain, dir)
 }
 
 async fn scanned_tip(state: &AppState) -> Option<ChainCheckpoint> {
@@ -651,6 +661,23 @@ fn canonical(height: u64) -> Option<ChainCheckpoint> {
         height,
         hash: tag_hash(height as u8),
     })
+}
+
+#[tokio::test]
+async fn a_new_chain_does_not_wait_for_post_quantum_discovery() {
+    // The wallet's tip starts at height 1, which a chain at genesis does not have. Discovery
+    // there waited for the index to serve that block and slowed every start by 10 s.
+    let (state, _chain, _dir) = new_state(FakeChain {
+        node: chain(0),
+        index: vec![chain(0)],
+        ..Default::default()
+    })
+    .await;
+
+    tokio::time::timeout(Duration::from_secs(5), state.synchronize_latest())
+        .await
+        .expect("the sync waited for a block the chain does not have")
+        .unwrap();
 }
 
 #[tokio::test]
