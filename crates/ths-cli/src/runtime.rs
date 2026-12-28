@@ -46,6 +46,7 @@ mod deletion;
 use deletion::*;
 mod cleanup;
 use cleanup::*;
+mod detach;
 mod docker;
 use docker::*;
 mod images;

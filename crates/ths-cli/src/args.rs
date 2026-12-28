@@ -44,6 +44,10 @@ pub(crate) enum Command {
         timeout: Option<u64>,
         #[arg(long)]
         no_open: bool,
+        /// Return once the environment is ready and leave it running in the background until
+        /// `ths stop`. Implies --no-open.
+        #[arg(short, long)]
+        detach: bool,
         /// Take unused loopback ports instead of the fixed defaults.
         #[arg(long, conflicts_with = "port_offset")]
         free_ports: bool,

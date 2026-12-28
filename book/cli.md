@@ -58,6 +58,24 @@ ths start --no-open      # don't open a browser tab
 ths --name alice start --port-offset 10  # start a second, independent environment
 ths start --free-ports   # take unused loopback ports instead of the defaults
 ths start --docker       # run in Docker containers
+ths --name ci start --detach  # return once ready; leave it running
+```
+
+`--detach` (`-d`) is for scripts, CI, and long sessions that need no terminal.
+It runs the same `start` in the background, for the native runtime or Docker,
+and returns once the environment is ready. Every other `start` option works
+with it, and it implies `--no-open`. With `--json`, stdout is the same endpoint
+object. Until it is ready, diagnostics go to stderr, a failure exits non-zero,
+and Ctrl+C cancels the start and deletes it. After that, `ths wait`,
+`ths status`, and every other command treat it like an environment started in
+another terminal. It runs until `ths stop` or `ths reset --force`; nothing else
+deletes it. The background launcher's later messages go to `.detached/<name>.log`
+in the configuration directory, which `ths doctor --json` prints as `config_dir`.
+
+```console
+ths --name ci start --detach --free-ports
+ths --name ci faucet <address> --amount 5
+ths --name ci stop
 ```
 
 The default loopback ports are dashboard `32805`, Zakura RPC `18232`, P2P
@@ -1087,6 +1105,7 @@ compinit
 | `ths` | Start a fresh native environment and open the dashboard |
 | `ths start --docker` | Start the environment in Docker containers |
 | `ths start --no-open` | Start without opening a browser |
+| `ths start --detach` | Return once ready and leave the environment running until `ths stop` |
 | `ths start --port-offset <N>` | Shift loopback host ports by a multiple of 10 for another instance |
 | `ths start --free-ports` | Take unused loopback ports instead of the fixed defaults |
 | `ths start --block-time <SECONDS>` | Interval mining: mine an empty block every `SECONDS` seconds |

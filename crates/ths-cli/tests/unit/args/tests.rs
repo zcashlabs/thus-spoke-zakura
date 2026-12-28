@@ -149,6 +149,7 @@ fn separates_building_from_starting() {
         cli.command,
         Some(Command::Start {
             no_open: false,
+            detach: false,
             free_ports: false,
             port_offset: Some(10),
             block_time: None,
@@ -160,6 +161,13 @@ fn separates_building_from_starting() {
     ));
 
     assert!(Cli::try_parse_from(["ths", "start", "--port-offset", "1"]).is_ok());
+
+    for args in [["ths", "start", "-d"], ["ths", "start", "--detach"]] {
+        assert!(matches!(
+            Cli::try_parse_from(args).unwrap().command,
+            Some(Command::Start { detach: true, .. })
+        ));
+    }
 
     let cli = Cli::try_parse_from(["ths", "endpoints"]).unwrap();
     assert!(matches!(

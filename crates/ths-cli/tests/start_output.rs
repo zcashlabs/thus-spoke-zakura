@@ -1246,3 +1246,40 @@ fn json_start_preflight_failures_keep_stdout_empty() {
         }
     }
 }
+
+#[test]
+fn detached_docker_start_runs_until_stop() {
+    let fixture = Fixture::new();
+    let started = fixture
+        .command()
+        .args(["--json", "--name", &fixture.name, "start", "--docker"])
+        .args([
+            "--detach",
+            "--port-offset",
+            &fixture.port_offset.to_string(),
+        ])
+        .env("THS_TEST_FAIL_INIT", "0")
+        .env("THS_TEST_DELETE_ELSEWHERE", "0")
+        .output()
+        .unwrap();
+    let commands_path = fixture.directory.path().join("commands");
+    let commands = fs::read_to_string(&commands_path).unwrap();
+    let stopped = fixture
+        .command()
+        .args(["--name", &fixture.name, "stop"])
+        .output()
+        .unwrap();
+
+    let stderr = String::from_utf8_lossy(&started.stderr);
+    assert!(started.status.success(), "{stderr}");
+    let endpoints: serde_json::Value = serde_json::from_slice(&started.stdout).unwrap();
+    assert_eq!(endpoints["network"], "regtest");
+    assert!(stderr.contains("Preparing a fresh"), "{stderr}");
+    assert!(!commands.contains("volume rm"), "{commands}");
+    assert!(
+        stopped.status.success(),
+        "{}",
+        String::from_utf8_lossy(&stopped.stderr)
+    );
+    assert_nothing_left(&fixture, "after stopping a detached start");
+}

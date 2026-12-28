@@ -4,6 +4,13 @@ For earlier releases, see [GitHub Releases](https://github.com/zcashlabs/thus-sp
 
 ## Unreleased
 
+### New
+
+- **Detached start:** `ths start --detach` (`-d`) returns once the environment
+  is ready and leaves it running in the background, for the native runtime and
+  Docker. `ths stop` deletes it.
+  [#147](https://github.com/zcashlabs/thus-spoke-zakura/issues/147)
+
 ## v0.5.1
 
 ![Thus Spoke Zakura v0.5.1 release artwork](docs/images/release-v0.5.1.png)
