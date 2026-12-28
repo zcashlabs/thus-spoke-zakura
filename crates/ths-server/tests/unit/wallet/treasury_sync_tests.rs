@@ -151,11 +151,23 @@ fn lightwalletd_blocks(
         let mut connection = h2::server::handshake(socket).await.unwrap();
         while let Some(request) = connection.accept().await {
             let (request, mut response) = request.unwrap();
-            assert_eq!(
-                request.uri().path(),
-                "/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetBlock"
+            let path = request.uri().path();
+            assert!(
+                matches!(
+                    path,
+                    "/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetLatestBlock"
+                        | "/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetBlock"
+                ),
+                "unexpected gRPC method: {path}"
             );
-            let index = served.fetch_add(1, Ordering::SeqCst).min(blocks.len() - 1);
+            let index = if path.ends_with("/GetLatestBlock") {
+                served.fetch_add(1, Ordering::SeqCst).min(blocks.len() - 1)
+            } else {
+                served
+                    .load(Ordering::SeqCst)
+                    .saturating_sub(1)
+                    .min(blocks.len() - 1)
+            };
             let mut stream = response
                 .send_response(
                     axum::http::Response::builder()
@@ -169,8 +181,13 @@ fn lightwalletd_blocks(
             let mut trailers = axum::http::HeaderMap::new();
             match blocks[index] {
                 Some(hash) => {
-                    // gRPC frame containing CompactBlock: height=1, hash.
-                    let mut frame = vec![0, 0, 0, 0, 36, 0x10, 1, 0x1a, 32];
+                    // BlockID uses field 1 (height) + field 2 (hash);
+                    // CompactBlock uses field 2 (height) + field 3 (hash).
+                    let mut frame = if path.ends_with("/GetLatestBlock") {
+                        vec![0, 0, 0, 0, 36, 0x08, 1, 0x12, 32]
+                    } else {
+                        vec![0, 0, 0, 0, 36, 0x10, 1, 0x1a, 32]
+                    };
                     frame.extend_from_slice(&hash);
                     stream
                         .send_data(axum::body::Bytes::from(frame), false)
@@ -233,6 +250,11 @@ async fn block_wait_stops_when_zakura_replaces_the_block() {
     .unwrap_err();
 
     assert!(error.to_string().contains("replaced block"), "{error:#}");
+    // the caller retries a changed checkpoint against Zakura's new tip.
+    assert!(matches!(
+        error.downcast_ref::<crate::bootstrap::ReadinessError>(),
+        Some(crate::bootstrap::ReadinessError::CheckpointChanged)
+    ));
     assert_eq!(requests.load(Ordering::SeqCst), 1);
 }
 
@@ -257,5 +279,38 @@ async fn block_wait_stops_when_zakura_rolls_back_below_the_height() {
     .unwrap_err();
 
     assert!(error.to_string().contains("rolled back below"), "{error:#}");
+    assert!(matches!(
+        error.downcast_ref::<crate::bootstrap::ReadinessError>(),
+        Some(crate::bootstrap::ReadinessError::CheckpointChanged)
+    ));
     assert_eq!(requests.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn block_wait_timeout_says_the_index_is_behind() {
+    // The index tip stays at height 1 while Zakura has the target at height 2. The timeout
+    // used to report "block served at that height: none", which hid that the index lagged.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (wallet, _dir, _requests) = lightwalletd_blocks(listener, vec![Some([1; 32])]);
+    let target = ChainCheckpoint {
+        height: 2,
+        hash: BlockHash([2; 32]).to_string(),
+    };
+
+    let error = wallet
+        .wait_for_block(&target, Duration::from_millis(600), |_| async {
+            Ok(Some(BlockHash([2; 32]).to_string()))
+        })
+        .await
+        .unwrap_err();
+
+    assert!(
+        format!("{error:#}").contains("(indexed tip is height 1, behind the target)"),
+        "{error:#}"
+    );
+    assert!(
+        error
+            .downcast_ref::<tokio::time::error::Elapsed>()
+            .is_some()
+    );
 }

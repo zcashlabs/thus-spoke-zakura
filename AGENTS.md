@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Thus Spoke Zakura runs a local Zcash Regtest environment. The `ths` launcher (`crates/ths-cli`) starts Zakura, lightwalletd, and an app container that serves `ths-server` (`crates/ths-server`) and the React dashboard (`web/`). Human-facing setup is in `CONTRIBUTING.md`; releases are in `RELEASING.md`.
+Thus Spoke Zakura runs a local Zcash Regtest environment. The `ths` launcher (`crates/ths-cli`) starts `ztreamerd` (Zakura with an embedded lightwalletd-compatible gRPC server) and an app container that serves `ths-server` (`crates/ths-server`) and the React dashboard (`web/`). Human-facing setup is in `CONTRIBUTING.md`; releases are in `RELEASING.md`.
 
 ## The book
 
@@ -62,7 +62,7 @@ npm run build --prefix web
 Only change the following when required by the task. Explain the compatibility or release impact:
 
 - Changing exact-pinned versions (`=x.y.z`) in `crates/ths-server/Cargo.toml` or the `[patch.crates-io]` git revisions in `Cargo.toml`. The wallet crates are release candidates and must move together.
-- Changing image names or tags in `crates/ths-cli/src/runtime.rs`, `Dockerfile`, or `docker/lightwalletd.Dockerfile`.
+- Changing image names or tags in `crates/ths-cli/src/runtime/images.rs` or `Dockerfile`, or the ztreamer commit in `native/runtime.json`. The ztreamer image is also pinned in `crates/ths-server/tests/support/regtest.rs`, `.github/workflows/ci.yml`, `RELEASING.md`, and the book.
 - Adding dependencies to either crate or to `web/package.json`. Prefer the standard library, browser APIs, or existing dependencies when they already provide the required behavior.
 - Editing `.github/workflows/` or the release process.
 

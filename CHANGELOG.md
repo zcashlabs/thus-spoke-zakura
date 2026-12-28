@@ -6,9 +6,8 @@ For earlier releases, see [GitHub Releases](https://github.com/zcashlabs/thus-sp
 
 ### Action required
 
-- **Recreate instances:** The node moves to Zakura 1.10.2, lightwalletd to
-  v0.7.0, and the wallet to Zakura Common 7.0.1-rc.3 and backend/SQLite
-  0.2.0-rc.12, for NU8. Stop and start each instance after
+- **Recreate instances:** The wallet moves to Zakura Common 7.0.1-rc.3 and
+  backend/SQLite 0.2.0-rc.12, for NU8. Stop and start each instance after
   updating.
 
 ### New

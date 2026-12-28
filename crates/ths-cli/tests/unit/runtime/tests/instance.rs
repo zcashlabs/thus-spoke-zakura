@@ -232,7 +232,7 @@ fn endpoints_json_without_network_fields_still_deserializes() {
     assert!(!parsed.tls);
 }
 
-fn environment(name: &str, states: [&str; 4]) -> EnvironmentStatus {
+fn environment(name: &str, states: [&str; 3]) -> EnvironmentStatus {
     let containers = SERVICES
         .into_iter()
         .zip(states)
@@ -265,43 +265,25 @@ fn environment(name: &str, states: [&str; 4]) -> EnvironmentStatus {
 #[test]
 fn environments_are_classified_by_their_long_running_services() {
     let state = |states| environment("e", states).state;
-    assert_eq!(
-        state(["running", "running", "running", "exited"]),
-        "running"
-    );
-    assert_eq!(
-        state(["exited", "running", "running", "exited"]),
-        "degraded"
-    );
-    assert_eq!(
-        state(["missing", "running", "missing", "missing"]),
-        "degraded"
-    );
-    assert_eq!(state(["exited", "exited", "exited", "exited"]), "stopped");
-    assert_eq!(
-        state(["missing", "missing", "missing", "missing"]),
-        "stopped"
-    );
+    assert_eq!(state(["running", "running", "exited"]), "running");
+    assert_eq!(state(["exited", "running", "exited"]), "degraded");
+    assert_eq!(state(["missing", "running", "missing"]), "degraded");
+    assert_eq!(state(["exited", "exited", "exited"]), "stopped");
+    assert_eq!(state(["missing", "missing", "missing"]), "stopped");
     // init is one-shot: running or not, it does not decide the state.
-    assert_eq!(state(["exited", "exited", "exited", "running"]), "stopped");
+    assert_eq!(state(["exited", "exited", "running"]), "stopped");
     // a paused service is still up.
-    assert_eq!(state(["paused", "paused", "paused", "exited"]), "paused");
-    assert_eq!(state(["paused", "running", "running", "exited"]), "paused");
-    assert_eq!(state(["paused", "exited", "running", "exited"]), "degraded");
+    assert_eq!(state(["paused", "paused", "exited"]), "paused");
+    assert_eq!(state(["paused", "running", "exited"]), "paused");
+    assert_eq!(state(["paused", "exited", "exited"]), "degraded");
     // any container under its names that it doesn't own, init included.
-    assert_eq!(
-        state(["foreign", "foreign", "foreign", "missing"]),
-        "conflict"
-    );
-    assert_eq!(
-        state(["running", "running", "running", "foreign"]),
-        "conflict"
-    );
+    assert_eq!(state(["foreign", "foreign", "missing"]), "conflict");
+    assert_eq!(state(["running", "running", "foreign"]), "conflict");
 }
 
 #[test]
 fn status_uses_the_environment_state_and_preserves_json_compatibility() {
-    let degraded = environment("default", ["running", "exited", "running", "exited"]);
+    let degraded = environment("default", ["running", "exited", "exited"]);
     assert!(status_text(&degraded).starts_with("default: degraded\n  Dashboard"));
 
     let json = serde_json::to_value(StatusOutput::from(&degraded)).unwrap();
@@ -313,7 +295,7 @@ fn status_uses_the_environment_state_and_preserves_json_compatibility() {
     assert_eq!(json["containers"][1]["service"], "zakura");
     assert_eq!(json["containers"][1]["state"], "exited");
 
-    let running = environment("default", ["running", "running", "running", "exited"]);
+    let running = environment("default", ["running", "running", "exited"]);
     let json = serde_json::to_value(StatusOutput::from(&running)).unwrap();
     assert_eq!(json["running"], true);
     assert_eq!(json["state"], "running");
@@ -321,9 +303,9 @@ fn status_uses_the_environment_state_and_preserves_json_compatibility() {
 
 #[test]
 fn the_list_groups_active_before_inactive_and_hints_only_for_inactive() {
-    let active = environment("default", ["running", "running", "running", "exited"]);
-    let degraded = environment("partial", ["exited", "running", "running", "exited"]);
-    let stopped = environment("old", ["missing", "missing", "missing", "missing"]);
+    let active = environment("default", ["running", "running", "exited"]);
+    let degraded = environment("partial", ["exited", "running", "exited"]);
+    let stopped = environment("old", ["missing", "missing", "missing"]);
     let rendered = render_list(&[stopped, active, degraded], 1_000 + 7_200);
     assert_eq!(
         rendered,
@@ -332,19 +314,16 @@ fn the_list_groups_active_before_inactive_and_hints_only_for_inactive() {
             "default          http://127.0.0.1:8080      running    created 2h ago\n",
             "  app           running   created 2h ago    started 1h ago\n",
             "  zakura        running   created 2h ago    started 1h ago\n",
-            "  lightwalletd  running   created 2h ago    started 1h ago\n",
             "  init          exited    created 2h ago    started 1h ago\n",
             "partial          http://127.0.0.1:8080      degraded   created 2h ago\n",
             "  app           exited    created 2h ago    started 1h ago\n",
             "  zakura        running   created 2h ago    started 1h ago\n",
-            "  lightwalletd  running   created 2h ago    started 1h ago\n",
             "  init          exited    created 2h ago    started 1h ago\n",
             "\n",
             "INACTIVE\n",
             "old              http://127.0.0.1:8080      stopped    created 2h ago\n",
             "  app           missing\n",
             "  zakura        missing\n",
-            "  lightwalletd  missing\n",
             "  init          missing\n",
             "\n",
             "Remove an inactive environment and all of its data with:\n",
@@ -353,27 +332,18 @@ fn the_list_groups_active_before_inactive_and_hints_only_for_inactive() {
     );
     // no inactive environment: no empty section and no hint.
     let only_active = render_list(
-        &[environment(
-            "default",
-            ["running", "running", "running", "exited"],
-        )],
+        &[environment("default", ["running", "running", "exited"])],
         1_000,
     );
     assert!(!only_active.contains("INACTIVE") && !only_active.contains("ths --name"));
-    let only_inactive = render_list(
-        &[environment("old", ["exited", "exited", "exited", "exited"])],
-        1_000,
-    );
+    let only_inactive = render_list(&[environment("old", ["exited", "exited", "exited"])], 1_000);
     assert!(only_inactive.starts_with("INACTIVE\n") && only_inactive.contains("ths --name"));
 }
 
 #[test]
 fn the_json_list_keeps_its_fields_and_adds_absolute_status() {
-    let json = serde_json::to_value(environment(
-        "default",
-        ["running", "exited", "missing", "exited"],
-    ))
-    .unwrap();
+    let json =
+        serde_json::to_value(environment("default", ["running", "exited", "missing"])).unwrap();
     assert_eq!(json["name"], "default");
     assert_eq!(json["version"], 1);
     assert_eq!(json["endpoints"]["dashboard"], "http://127.0.0.1:8080");
@@ -387,7 +357,7 @@ fn the_json_list_keeps_its_fields_and_adds_absolute_status() {
 
 #[test]
 fn environments_recorded_before_creation_times_still_list() {
-    let mut old = environment("old", ["missing", "missing", "missing", "missing"]);
+    let mut old = environment("old", ["missing", "missing", "missing"]);
     let mut legacy = serde_json::to_value(&old.instance).unwrap();
     legacy.as_object_mut().unwrap().remove("created_at");
     old.instance = serde_json::from_value(legacy).unwrap();
@@ -400,7 +370,7 @@ fn environments_recorded_before_creation_times_still_list() {
 
 #[test]
 fn environments_still_list_when_docker_is_unavailable() {
-    let saved = environment("default", ["running", "running", "running", "exited"]).instance;
+    let saved = environment("default", ["running", "running", "exited"]).instance;
     let unknown = environment_status(saved, Err(anyhow!("Cannot connect to the Docker daemon")));
     let json = serde_json::to_value(&unknown).unwrap();
     assert_eq!(json["name"], "default");
@@ -465,10 +435,9 @@ fn listing_checks_container_ownership_and_reports_paused_stacks() {
     let (state, containers, rendered) = listed(&docker_holding(&[
         ("app", None, "running"),
         ("zakura", None, "running"),
-        ("lightwalletd", None, "running"),
     ]));
     assert_eq!(state, "conflict");
-    assert_eq!(containers, ["foreign", "foreign", "foreign", "missing"]);
+    assert_eq!(containers, ["foreign", "foreign", "missing"]);
     assert!(
         rendered.starts_with("CONFLICT\nalpha") && !rendered.contains("ths --name"),
         "{rendered}"
@@ -477,27 +446,105 @@ fn listing_checks_container_ownership_and_reports_paused_stacks() {
     let (state, ..) = listed(&docker_holding(&[
         ("app", Some("other"), "running"),
         ("zakura", Some("alpha"), "running"),
-        ("lightwalletd", Some("alpha"), "running"),
     ]));
     assert_eq!(state, "conflict");
 
     for (statuses, expected) in [
-        (["running", "running", "running"], "running"),
-        (["paused", "paused", "paused"], "paused"),
-        (["paused", "running", "running"], "paused"),
+        (["running", "running"], "running"),
+        (["paused", "paused"], "paused"),
+        (["paused", "running"], "paused"),
     ] {
         let (state, containers, rendered) = listed(&docker_holding(&[
             ("app", Some("alpha"), statuses[0]),
             ("zakura", Some("alpha"), statuses[1]),
-            ("lightwalletd", Some("alpha"), statuses[2]),
         ]));
         assert_eq!(state, expected);
-        assert_eq!(containers[..3], statuses);
+        assert_eq!(containers[..2], statuses);
         assert!(
             rendered.starts_with("ACTIVE\nalpha") && !rendered.contains("ths --name"),
             "{rendered}"
         );
     }
+}
+
+#[test]
+fn a_legacy_lightwalletd_container_counts_towards_the_state() {
+    // An instance an earlier release started has its own lightwalletd container. If it died,
+    // the instance is not running, even though app and zakura are.
+    let statuses = |lightwalletd: Option<(Option<&str>, &str)>| {
+        let mut containers = vec![
+            ("app", Some("alpha"), "running"),
+            ("zakura", Some("alpha"), "running"),
+            ("init", Some("alpha"), "exited"),
+        ];
+        if let Some((owner, status)) = lightwalletd {
+            containers.push(("lightwalletd", owner, status));
+        }
+        let containers = service_statuses(&docker_holding(&containers), &name("alpha")).unwrap();
+        let rows: Vec<_> = containers
+            .iter()
+            .map(|c| (c.service, c.state.clone()))
+            .collect();
+        (environment_state(&containers), rows)
+    };
+
+    let (state, rows) = statuses(Some((Some("alpha"), "exited")));
+    assert_eq!(state, "degraded");
+    assert_eq!(
+        rows,
+        [
+            ("app", "running".to_owned()),
+            ("zakura", "running".to_owned()),
+            ("lightwalletd", "exited".to_owned()),
+            ("init", "exited".to_owned()),
+        ]
+    );
+    assert_eq!(statuses(Some((Some("alpha"), "running"))).0, "running");
+    assert_eq!(statuses(Some((Some("other"), "running"))).0, "conflict");
+    // a current instance keeps its three rows.
+    let (state, rows) = statuses(None);
+    assert_eq!(state, "running");
+    assert_eq!(
+        rows.iter().map(|(service, _)| *service).collect::<Vec<_>>(),
+        SERVICES
+    );
+}
+
+#[test]
+fn logs_show_a_legacy_lightwalletd_container_when_it_exists() {
+    let alpha = name("alpha");
+    let current = docker_holding(&[("zakura", Some("alpha"), "running")]);
+    assert_eq!(
+        log_service(&current, &alpha, "lightwalletd").unwrap(),
+        "zakura"
+    );
+    assert_eq!(log_service(&current, &alpha, "app").unwrap(), "app");
+    let legacy = docker_holding(&[
+        ("zakura", Some("alpha"), "running"),
+        ("lightwalletd", Some("alpha"), "exited"),
+    ]);
+    assert_eq!(
+        log_service(&legacy, &alpha, "lightwalletd").unwrap(),
+        "lightwalletd"
+    );
+    let foreign = docker_holding(&[("lightwalletd", Some("other"), "running")]);
+    assert!(log_service(&foreign, &alpha, "lightwalletd").is_err());
+}
+
+#[test]
+fn native_logs_show_a_legacy_lightwalletd_log_when_it_exists() {
+    let dir = tempfile::tempdir().unwrap();
+    let logs = dir.path();
+    assert_eq!(
+        native::native_log_path(logs, "lightwalletd"),
+        logs.join("zakura.log")
+    );
+    assert_eq!(native::native_log_path(logs, "app"), logs.join("app.log"));
+    fs::write(logs.join("lightwalletd.log"), "").unwrap();
+    assert_eq!(
+        native::native_log_path(logs, "lightwalletd"),
+        logs.join("lightwalletd.log")
+    );
 }
 
 #[test]

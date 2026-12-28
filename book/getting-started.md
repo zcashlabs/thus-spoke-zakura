@@ -88,13 +88,14 @@ installation is enough. To prepare only Docker, install with
 template from which Docker starts a container; changing source files does not
 alter an image that already exists.
 
-![Five startup stages left to right: ths start, checking Docker and images, claiming the fixed loopback ports, starting Zakura then lightwalletd then the app, and funded readiness. HTTP serves local saved status during startup. Interruption or failure triggers bounded, instance-scoped cleanup; incomplete deletion retains lifecycle-recovery.json.](images/instance-lifecycle.svg)
+![Five startup stages left to right: ths start, checking Docker and images, claiming the fixed loopback ports, starting embedded Zakura plus ztreamer then the app, and funded readiness. HTTP serves local saved status during startup. Interruption or failure triggers bounded, instance-scoped cleanup; incomplete deletion retains lifecycle-recovery.json.](images/instance-lifecycle.svg)
 
 1. `ths start --docker` checks Docker and the required images.
-2. It removes leftovers for the selected instance name, then creates its
-   network, volumes, and containers. Other names are untouched.
+2. It removes leftovers for the selected instance name, including the separate
+   lightwalletd container of an instance from an earlier release, then creates
+   its network, volumes, and containers. Other names are untouched.
 3. An init container creates the seed, account records, wallet database, and
-   Zakura Regtest configuration. Zakura starts, then lightwalletd, then the
+   Zakura Regtest configuration. Embedded Zakura + `ztreamer` starts, then the
    app.
 4. The app synchronizes its wallet and provisions Account 1. The launcher
    prints the ready line and endpoints after its app readiness probe succeeds.
@@ -169,8 +170,8 @@ default: running
   P2P          127.0.0.1:18233
 ```
 
-`ths status` reports the combined app, Zakura, and lightwalletd state
-and prints endpoints. It exits nonzero unless all three services are running.
+`ths status` reports the combined app and node/indexer state
+and prints endpoints. It exits nonzero unless all long-running services are running.
 It does **not** report the node height or wallet scan status; use `ths wait`
 when a script needs the node, index, and wallet settled at one tip.
 `ths endpoints --json` reports these keys:

@@ -26,38 +26,21 @@ checkout() {
   [ "$(git -C "$directory" rev-parse HEAD)" = "$commit" ] || { echo "$name build checkout has the wrong commit" >&2; exit 1; }
   [ -z "$(git -C "$directory" status --porcelain)" ] || { echo "$name build checkout has local modifications" >&2; exit 1; }
 }
-
-zakura_commit="$(pin zakura_commit)"
-zakura_cached="$prebuilt/zakura-$zakura_commit/zakurad"
-if [ -x "$zakura_cached" ]; then
-  echo "Reusing cached zakurad for commit $zakura_commit"
+ztreamer_commit="$(pin ztreamer_commit)"
+ztreamer_cached="$prebuilt/ztreamer-$ztreamer_commit/ztreamerd"
+if [ -x "$ztreamer_cached" ]; then
+  echo "Reusing cached ztreamerd for commit $ztreamer_commit"
 else
-  checkout zakura
+  checkout ztreamer
   (
-    cd "$build/zakura"
-    CARGO_PROFILE_RELEASE_DEBUG=false cargo +1.98.0 build --locked --release --target-dir "$build/zakura/target" -p zakura --bin zakurad --features internal-miner
+    cd "$build/ztreamer"
+    CARGO_PROFILE_RELEASE_DEBUG=false cargo +1.98.0 build --locked --release --target-dir "$build/ztreamer/target" --bin ztreamerd
   )
-  mkdir -p "$(dirname "$zakura_cached")"
-  cp "$build/zakura/target/release/zakurad" "$zakura_cached"
-  chmod 755 "$zakura_cached"
+  mkdir -p "$(dirname "$ztreamer_cached")"
+  cp "$build/ztreamer/target/release/ztreamerd" "$ztreamer_cached"
+  chmod 755 "$ztreamer_cached"
 fi
-cp "$zakura_cached" "$build/bin/zakurad"
-
-lightwalletd_commit="$(pin lightwalletd_commit)"
-lightwalletd_cached="$prebuilt/lightwalletd-$lightwalletd_commit/lightwalletd"
-if [ -x "$lightwalletd_cached" ]; then
-  echo "Reusing cached lightwalletd for commit $lightwalletd_commit"
-else
-  checkout lightwalletd
-  mkdir -p "$(dirname "$lightwalletd_cached")"
-  (
-    cd "$build/lightwalletd"
-    CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o "$lightwalletd_cached" ./
-  )
-  chmod 755 "$lightwalletd_cached"
-fi
-cp "$lightwalletd_cached" "$build/bin/lightwalletd"
-
+cp "$ztreamer_cached" "$build/bin/ztreamerd"
 (
   cd "$root"
   if [ -n "${THS_CARGO_TARGET:-}" ]; then

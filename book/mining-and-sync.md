@@ -18,9 +18,10 @@ and reconcile it.
    The server accepts **1–10,000** blocks.
 2. Zakura generates blocks and returns their hashes. The server asks Zakura
    for the last returned block's height.
-3. The wallet waits for lightwalletd to index that height, scans compact
-   blocks, reconciles against Zakura's canonical block hashes, and publishes
-   a fresh user-account snapshot at a matching checkpoint.
+3. The wallet waits for lightwalletd to index Zakura's current tip, which is
+   at or above that height, scans compact blocks, reconciles against Zakura's
+   canonical block hashes, and publishes a fresh user-account snapshot at a
+   matching checkpoint.
 4. The server notifies dashboard clients of a `chain` update. After successful
    synchronization, the CLI returns `blocks` and `hashes`; the dashboard job
    becomes `completed`. If a step after generation fails, the CLI returns an
@@ -118,7 +119,7 @@ curl -fsS "$DASHBOARD_URL/api/v1/status"
 curl -fsS "$DASHBOARD_URL/api/v1/accounts"
 ```
 
-`ths status` reports the combined app, Zakura, and lightwalletd container state
+`ths status` reports the combined app and Zakura (`ztreamer`) container state
 and endpoints, not chain height or settlement. Use `ths wait` when a script
 needs the node, index, and wallet settled at one tip. In
 `GET /api/v1/status`, `node.blocks` is the node height and
@@ -154,9 +155,11 @@ after reconciliation succeeds.
 
 1. About every two seconds, the background loop asks Zakura for the current
    checkpoint. A changed height **or hash** starts reconciliation.
-2. The wallet checks its scanned chain against Zakura and uses
-   lightwalletd's compact blocks to catch up. A mismatch can require a
-   rewind and rescan.
+2. The wallet waits until the index serves Zakura's current tip, checks its
+   scanned chain against Zakura, and uses lightwalletd's compact blocks to
+   catch up. A mismatch can require a rewind and rescan. If the chain
+   changes during the sync, or the index briefly reports a stale or removed
+   tip, the sync starts over against Zakura's new tip until its deadline.
    It also imports mined transaction history for public transparent
    addresses, including transactions created by another wallet using the
    development accounts. This records spent outputs as well as incoming

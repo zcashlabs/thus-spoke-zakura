@@ -13,6 +13,26 @@ pub(super) async fn synchronize(
     let Some(scanned) = wallet.scanned_checkpoint().await? else {
         return Ok(());
     };
+    match synchronize_scanned(wallet, rpc, client, &scanned, deadline).await {
+        Ok(()) => Ok(()),
+        Err(error) => Err(classify_target_loss(error, &scanned, |height| {
+            within_deadline(
+                deadline,
+                "checking transparent history checkpoint after height error",
+                rpc.canonical_hash(height),
+            )
+        })
+        .await),
+    }
+}
+
+async fn synchronize_scanned(
+    wallet: &RealWallet,
+    rpc: &NodeRpc,
+    client: &mut CompactTxStreamerClient<tonic::transport::Channel>,
+    scanned: &ChainCheckpoint,
+    deadline: Instant,
+) -> Result<()> {
     if within_deadline(
         deadline,
         "validating scanned history checkpoint",

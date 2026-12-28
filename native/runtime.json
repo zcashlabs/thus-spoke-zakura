@@ -1,7 +1,5 @@
 {
   "format": 1,
-  "zakura_repository": "https://github.com/zakura-core/zakura.git",
-  "zakura_commit": "7df154ade45dbe0f0f173d3c4ad4b96c97933aad",
-  "lightwalletd_repository": "https://github.com/zcash/lightwalletd.git",
-  "lightwalletd_commit": "b29ac5601d822012cbabff05ad0bb7e337187a6d"
+  "ztreamer_repository": "https://github.com/zcashlabs/ztreamer.git",
+  "ztreamer_commit": "121360607b4a5a15a5bfff57fd558a1f10d9a80e"
 }

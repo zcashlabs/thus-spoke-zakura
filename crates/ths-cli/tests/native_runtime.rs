@@ -50,7 +50,7 @@ impl Fixture {
         fs::create_dir(root.join("bin")).unwrap();
         fs::create_dir(root.join("web")).unwrap();
         fs::write(root.join("web/index.html"), "native").unwrap();
-        for service in ["zakurad", "lightwalletd", "ths-server"] {
+        for service in ["ztreamerd", "ths-server"] {
             let file = root.join("bin").join(service);
             fs::write(
                 &file,
@@ -73,7 +73,7 @@ impl Fixture {
                 "unknown-linux-gnu"
             }
         );
-        fs::write(root.join("manifest.json"),serde_json::to_vec(&serde_json::json!({"format":1,"ths_version":env!("CARGO_PKG_VERSION"),"target":target,"zakura_commit":"7df154ade45dbe0f0f173d3c4ad4b96c97933aad","lightwalletd_commit":"b29ac5601d822012cbabff05ad0bb7e337187a6d"})).unwrap()).unwrap();
+        fs::write(root.join("manifest.json"),serde_json::to_vec(&serde_json::json!({"format":1,"ths_version":env!("CARGO_PKG_VERSION"),"target":target,"ztreamer_commit":"121360607b4a5a15a5bfff57fd558a1f10d9a80e"})).unwrap()).unwrap();
         fixture
     }
     fn command(&self, name: &str) -> Command {

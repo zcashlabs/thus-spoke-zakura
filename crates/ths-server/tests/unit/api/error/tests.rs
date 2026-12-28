@@ -156,6 +156,12 @@ async fn request_parsing_errors_use_the_json_error_envelope() {
             "limit must be a whole number",
         ),
         (
+            Request::get("/api/v1/blocks?limit=0")
+                .body(Body::empty())
+                .unwrap(),
+            "limit must be greater than 0",
+        ),
+        (
             post_json("/api/v1/mine", r#"{"blocks":"Content-Type"}"#),
             "blocks must be between 1 and 10,000",
         ),

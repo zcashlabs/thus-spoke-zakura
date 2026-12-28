@@ -705,11 +705,11 @@ fn docker_start_takes_free_ports_for_concurrent_instances() {
         ("free-a", "app", "8080"),
         ("free-a", "zakura", "18232"),
         ("free-a", "zakura", "18233"),
-        ("free-a", "lightwalletd", "9067"),
+        ("free-a", "zakura", "9067"),
         ("free-b", "app", "8080"),
         ("free-b", "zakura", "18232"),
         ("free-b", "zakura", "18233"),
-        ("free-b", "lightwalletd", "9067"),
+        ("free-b", "zakura", "9067"),
     ] {
         let create = commands
             .lines()
@@ -818,6 +818,62 @@ fn human_start_keeps_lifecycle_and_docker_output_on_stdout() {
     assert_eq!(stdout.matches("Docker test-docker").count(), 1);
     assert!(stderr.contains("init diagnostic"));
     assert!(!stderr.contains("Preparing a fresh"));
+}
+
+#[test]
+fn docker_start_replaces_a_legacy_instance() {
+    // An earlier release ran lightwalletd in its own container, and its zakura container did
+    // not publish the lightwalletd port. Starting over such an instance must remove both before
+    // creating the new zakura container, which now serves that port.
+    let fixture = Fixture::new();
+    let prefix = format!("ths-{}", fixture.name);
+    let state = fixture.directory.path().join("state");
+    for (kind, names) in [
+        ("container", vec!["app", "zakura", "lightwalletd", "init"]),
+        ("volume", vec!["chain", "wallet", "lightwalletd", "config"]),
+    ] {
+        fs::create_dir_all(state.join(kind)).unwrap();
+        for name in names {
+            fs::write(state.join(kind).join(format!("{prefix}-{name}")), "").unwrap();
+        }
+    }
+    fs::create_dir_all(state.join("network")).unwrap();
+    fs::write(state.join("network").join(&prefix), "").unwrap();
+
+    let (success, _, stderr, commands, port_offset) =
+        output_after_shutdown_with(&fixture, false, false, false);
+
+    assert!(success, "{stderr}");
+    let commands: Vec<_> = commands.lines().collect();
+    let position = |what: &str, matches: &dyn Fn(&str) -> bool| {
+        commands
+            .iter()
+            .position(|command| matches(command))
+            .unwrap_or_else(|| panic!("no {what} in {commands:#?}"))
+    };
+    let removed = |service: &str| {
+        let container = format!("{prefix}-{service}");
+        position(&format!("removal of {container}"), &|command: &str| {
+            command.starts_with("rm ") && command.split(' ').any(|word| word == container)
+        })
+    };
+    let zakura = format!("create --name {prefix}-zakura ");
+    let created = position("zakura create", &|command: &str| {
+        command.starts_with(&zakura)
+    });
+    assert!(removed("zakura") < created, "{commands:#?}");
+    assert!(removed("lightwalletd") < created, "{commands:#?}");
+    assert!(
+        commands[created].contains(&format!("127.0.0.1:{}:9067", 9_067 + port_offset)),
+        "{}",
+        commands[created]
+    );
+    assert!(
+        !commands
+            .iter()
+            .any(|command| command.starts_with(&format!("create --name {prefix}-lightwalletd"))),
+        "{commands:#?}"
+    );
 }
 
 #[test]
@@ -1107,7 +1163,7 @@ fn json_start_browser_open_failure_keeps_stdout_parseable_through_stop() {
     assert!(commands.contains("rm -f"));
     assert!(commands.contains("volume rm"));
     assert!(commands.contains("network rm"));
-    assert_eq!(commands.matches("rm -f").count(), 4, "{commands}");
+    assert_eq!(commands.matches("rm -f").count(), 3, "{commands}");
     assert_eq!(commands.matches("volume rm").count(), 4, "{commands}");
     assert_eq!(commands.matches("network rm").count(), 1, "{commands}");
 }

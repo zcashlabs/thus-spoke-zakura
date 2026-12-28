@@ -16,7 +16,7 @@ impl Runtime {
         {
             return self.native_logs(name, service, follow, tail, head);
         }
-        let service = service.unwrap_or("app");
+        let service = log_service(&DockerCli, name, service.unwrap_or("app"))?;
         let container = format!("{}-{service}", prefix(name));
         if let Some(lines) = head {
             return print_log_head(&container, lines);
@@ -24,6 +24,27 @@ impl Runtime {
         let args = logs_args(&container, follow, tail);
         stream_docker_logs(&args)
     }
+}
+
+/// The container whose log `ths logs <requested>` shows. ztreamer serves lightwalletd's API
+/// from the zakura container, so `lightwalletd` shows zakura's log, unless the instance comes
+/// from an earlier release and still has its own lightwalletd container.
+pub(super) fn log_service<'a>(
+    docker: &impl DockerResourceCommands,
+    name: &InstanceName,
+    requested: &'a str,
+) -> Result<&'a str> {
+    if requested != LEGACY_LIGHTWALLETD {
+        return Ok(requested);
+    }
+    let legacy = format!("{}-{LEGACY_LIGHTWALLETD}", prefix(name));
+    Ok(
+        if owned_resource(docker, "container", &legacy, name)?.is_some() {
+            LEGACY_LIGHTWALLETD
+        } else {
+            "zakura"
+        },
+    )
 }
 
 fn stream_docker_logs(args: &[String]) -> Result<()> {

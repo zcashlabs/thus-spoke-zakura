@@ -156,7 +156,7 @@ fn exercise_lost_create() -> Result<LiveObservation> {
             &network_name,
             "--label",
             &label(&instance),
-            ZAKURA_IMAGE,
+            ZTREAMER_IMAGE,
         ],
     );
     let create_error = created.expect_err("lost create reply");
@@ -454,7 +454,7 @@ fn exercise_lost_start() -> Result<()> {
                     &label(&instance),
                     "--entrypoint",
                     "/bin/sh",
-                    ZAKURA_IMAGE,
+                    ZTREAMER_IMAGE,
                     "-c",
                     "exit 0",
                 ],

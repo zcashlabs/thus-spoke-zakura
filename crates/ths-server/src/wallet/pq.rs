@@ -470,7 +470,9 @@ async fn try_sync_account(
         {
             Ok(sync) => sync,
             Err(status) if status.code() == tonic::Code::Unavailable => return Ok(None),
-            Err(status) => bail!("discovering post-quantum coins: {status}"),
+            Err(status) => {
+                return Err(anyhow::Error::from(status).context("discovering post-quantum coins"));
+            }
         };
         match sync {
             PqTransparentSync::Provision(range) => {
