@@ -358,15 +358,15 @@ pub(super) fn volume_dependency(
         .with_context(|| format!("missing allocated dependency {target}"))
 }
 
-/// The one-shot `init` container writes the node configuration and stores the NU7
-/// height with the instance. The app reads that stored height on every start, so
-/// only `init` receives it.
+/// The one-shot `init` container writes the node configuration and stores the
+/// upgrade heights with the instance. The app reads those stored heights on every
+/// start, so only `init` receives them.
 pub(super) fn init_container_args(
     prefix: &str,
     name: &InstanceName,
-    nu7_activation_height: u32,
+    heights: ActivationHeights,
 ) -> Vec<String> {
-    vec![
+    let mut args: Vec<String> = vec![
         "create".into(),
         "--name".into(),
         format!("{prefix}-init"),
@@ -382,9 +382,9 @@ pub(super) fn init_container_args(
         "/data".into(),
         "--config-dir".into(),
         "/config".into(),
-        "--nu7-height".into(),
-        nu7_activation_height.to_string(),
-    ]
+    ];
+    args.extend(heights.init_args());
+    args
 }
 
 pub(super) fn ensure_zakura(

@@ -106,6 +106,9 @@ pub(crate) struct Status {
     mine_on_mempool: bool,
     /// The height at which NU7 activates, fixed when the instance was created.
     nu7_activation_height: u32,
+    /// The height at which NU8 activates, fixed when the instance was created.
+    /// `null` for an instance whose chain never activates NU8.
+    nu8_activation_height: Option<u32>,
     network: &'static str,
     endpoints: PublicEndpoints,
     wallet_sync: WalletSyncStatus,
@@ -172,7 +175,8 @@ pub(crate) async fn status(
         auto_mine: mining.mode.auto_mine(),
         block_time: mining.block_time,
         mine_on_mempool: matches!(mining.mode, crate::mining::MiningMode::Mempool),
-        nu7_activation_height: crate::network::nu7_activation_height(),
+        nu7_activation_height: crate::network::activation_heights().nu7,
+        nu8_activation_height: crate::network::activation_heights().nu8,
         network: "Regtest",
         endpoints: PublicEndpoints {
             dashboard: public_dashboard_endpoint(
@@ -676,10 +680,15 @@ fn order_activity_by_first_seen(
 /// otherwise falls back to its transparent receiver when it has one. Returns
 /// [`UNKNOWN_POOL`] for a shape that resolves to neither (a Sapling-only
 /// unified address) or that no longer decodes.
-fn external_faucet_pool(address: &str) -> &'static str {
+pub(crate) fn external_faucet_pool(address: &str) -> &'static str {
     match Address::decode(&regtest_network(), address) {
         Some(Address::Transparent(_)) => "transparent",
         Some(Address::Unified(unified)) if unified.has_orchard() => "ironwood",
+        Some(Address::Unified(unified))
+            if unified.has_pq_transparent() && !unified.has_sapling() =>
+        {
+            "pq_transparent"
+        }
         Some(Address::Unified(unified)) if unified.has_transparent() && !unified.has_sapling() => {
             "transparent"
         }

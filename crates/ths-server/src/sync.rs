@@ -204,7 +204,29 @@ impl AppState {
             dispatch_deadline: deadline,
         };
         let mut accounts = self.0.store.accounts()?;
+        // Post-quantum balances come from discovery, which can wait a pass for
+        // lightwalletd; until it completes, the published balance stands.
+        for account in &mut accounts {
+            if let Some(published) = self
+                .0
+                .wallet_snapshot
+                .read()
+                .await
+                .accounts
+                .iter()
+                .find(|published| published.id == account.id)
+            {
+                account.pq_transparent_zatoshi = published.pq_transparent_zatoshi;
+            }
+        }
         self.0.wallet.apply_balances(&mut accounts).await?;
+        for account in &accounts {
+            if let Some(address) = &account.pq_transparent_address {
+                self.0
+                    .store
+                    .record_pq_transparent_address(account.id, address)?;
+            }
+        }
         let scanned = self.0.wallet.scanned_checkpoint().await?;
         let rpc = &self.0.rpc;
         let observed = attempt

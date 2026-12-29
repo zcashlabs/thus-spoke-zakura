@@ -8,7 +8,9 @@ use crate::{
     args::{
         ActivityKind, ActivityStatus, Cli, Command, CompletionShell, Pool, SendArgs, WalletCommand,
     },
-    runtime::{DEFAULT_NU7_ACTIVATION_HEIGHT, InstanceName, MiningConfig, Runtime},
+    runtime::{
+        ActivationHeights, DEFAULT_NU7_ACTIVATION_HEIGHT, InstanceName, MiningConfig, Runtime,
+    },
     updater,
 };
 use wallet::send;
@@ -63,6 +65,7 @@ pub(crate) fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         mine_on_mempool: false,
         no_auto_mine: false,
         nu7_height: DEFAULT_NU7_ACTIVATION_HEIGHT,
+        nu8_height: None,
     }) {
         Command::Start {
             native: _,
@@ -76,7 +79,9 @@ pub(crate) fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             mine_on_mempool,
             no_auto_mine,
             nu7_height,
+            nu8_height,
         } => {
+            let heights = ActivationHeights::new(nu7_height, nu8_height)?;
             let mining = MiningConfig::from_flags(block_time, mine_on_mempool, no_auto_mine);
             // Fixed ports are the default; `--free-ports` asks the launcher to take spare ones.
             let ports = if free_ports {
@@ -86,7 +91,7 @@ pub(crate) fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             };
             if docker {
                 return runtime
-                    .start(&name, no_open, cli.json, ports, mining, nu7_height)
+                    .start(&name, no_open, cli.json, ports, mining, heights)
                     .map(|()| ExitCode::SUCCESS);
             }
             return runtime
@@ -98,7 +103,7 @@ pub(crate) fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     cli.json,
                     ports,
                     mining,
-                    nu7_height,
+                    heights,
                     None,
                 )
                 .map(ExitCode::from);
@@ -125,7 +130,7 @@ pub(crate) fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     false,
                     None,
                     MiningConfig::default(),
-                    DEFAULT_NU7_ACTIVATION_HEIGHT,
+                    ActivationHeights::DEFAULT,
                     Some(&command),
                 )
                 .map(ExitCode::from);

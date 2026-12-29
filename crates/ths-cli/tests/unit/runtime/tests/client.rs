@@ -942,13 +942,15 @@ fn wallet_faucet_keeps_funding_after_a_failed_account_and_keeps_its_keys() {
 fn balances_print_each_account_without_viewing_keys() {
     let accounts: Vec<Account> = serde_json::from_str(
         r#"[{"id":1,"name":"Account 1","unified_address":"uregtest1a","transparent_address":"tm1a","unified_full_viewing_key":"uviewregtest1a","transparent_zatoshi":50000000,"ironwood_zatoshi":500000000},
-            {"id":2,"name":"Account 2","unified_address":"uregtest1b","transparent_address":"tm1b","unified_full_viewing_key":"uviewregtest1b","transparent_zatoshi":0,"ironwood_zatoshi":1}]"#,
+            {"id":2,"name":"Account 2","unified_address":"uregtest1b","transparent_address":"tm1b","unified_full_viewing_key":"uviewregtest1b","transparent_zatoshi":0,"ironwood_zatoshi":1,"pq_transparent_address":"turegtest1b","pq_transparent_zatoshi":20000000}]"#,
     )
     .unwrap();
+    // Before NU8 an account has no post-quantum address, and no line for it.
     assert_eq!(
         balance_lines(&accounts),
         "Account 1\n  Transparent  0.5 ZEC  tm1a\n  Ironwood     5 ZEC  uregtest1a\n\
-         Account 2\n  Transparent  0 ZEC  tm1b\n  Ironwood     0.00000001 ZEC  uregtest1b"
+         Account 2\n  Transparent  0 ZEC  tm1b\n  Ironwood     0.00000001 ZEC  uregtest1b\n\
+         \x20 PQ (Bonsai)  0.2 ZEC  turegtest1b"
     );
     assert_eq!(
         serde_json::to_value(&accounts).unwrap()[0],
@@ -958,6 +960,7 @@ fn balances_print_each_account_without_viewing_keys() {
             "unified_address": "uregtest1a",
             "transparent_zatoshi": 50_000_000,
             "ironwood_zatoshi": 500_000_000,
+            "pq_transparent_zatoshi": 0,
         })
     );
 }
@@ -1125,7 +1128,7 @@ fn quote_refuses_a_stale_wallet_and_reports_server_failures() {
     for (status, body, expected) in [
         (
             "400 Bad Request",
-            r#"{"error":{"message":"source_pool must be transparent or ironwood","status":400}}"#,
+            r#"{"error":{"message":"source_pool must be transparent, ironwood or pq_transparent","status":400}}"#,
             "rejected (400 Bad Request)",
         ),
         (

@@ -28,7 +28,7 @@ tower-http = { version = "0.6", features = ["cors", "fs", "trace"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1.18", features = ["v4", "serde"] }
-zcash_protocol = { package = "zakura-protocol", version = "=4.0.0", features = ["local-consensus"] }
+zcash_protocol = { package = "zakura-protocol", version = "=7.0.1-rc.3", features = ["local-consensus"] }
 zip32 = "0.2"
 
 [profile.release]

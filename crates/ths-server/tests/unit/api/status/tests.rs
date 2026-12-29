@@ -815,15 +815,14 @@ async fn status_reports_the_selected_mining_mode() {
 }
 
 #[tokio::test]
-async fn status_reports_the_instance_nu7_activation_height() {
+async fn status_reports_the_instance_activation_heights() {
     let (state, _dir) = state_with_mode(MiningMode::Auto);
     let (code, status) = api_get(&state, "/api/v1/status").await;
     assert_eq!(code, StatusCode::OK);
-    // Unit tests never select a height for the process, so the default applies.
-    assert_eq!(
-        status["nu7_activation_height"],
-        json!(crate::network::DEFAULT_NU7_ACTIVATION_HEIGHT)
-    );
+    // Unit tests never select heights for the process, so the defaults apply.
+    let defaults = crate::network::DEFAULT_ACTIVATION_HEIGHTS;
+    assert_eq!(status["nu7_activation_height"], json!(defaults.nu7));
+    assert_eq!(status["nu8_activation_height"], json!(defaults.nu8));
 }
 use crate::wallet::WALLET_BIRTHDAY_HEIGHT;
 

@@ -69,7 +69,11 @@ function sendImpl(quote: typeof QUOTE, payment?: typeof PENDING, parsed: unknown
           JSON.stringify(
             parsed ?? {
               address,
-              destination_pool: address.startsWith('t') ? 'transparent' : 'ironwood',
+              destination_pool: address.startsWith('tu')
+                ? 'pq_transparent'
+                : address.startsWith('t')
+                  ? 'transparent'
+                  : 'ironwood',
               to_account: null,
               amount_zatoshi: null,
               memo: null,
@@ -226,6 +230,33 @@ describe('SendDialog', () => {
       amount_zatoshi: 400_000_000,
     });
     expect(body(fetchMock)).not.toHaveProperty('memo');
+  });
+
+  it('sends to a post-quantum address into its pq_transparent pool', async () => {
+    const address =
+      'turegtest1evpclpej9aqufdyc9v37pwc0ftmkpkamkp7f8zf7g92warv40j9mt2mcpd8h7al0dqa44ysvgm28xcms6u79phx3';
+    fetchMock.mockImplementation(sendImpl(QUOTE));
+    renderWithProviders(<SendDialog open onOpenChange={vi.fn()} accounts={testAccounts} />);
+    await selectTransferField('Destination', 'Other address');
+    await userEvent.type(screen.getByLabelText('Destination address'), address);
+    await waitFor(() =>
+      expect(screen.getByText('Destination pool').parentElement).toHaveTextContent(
+        'PQ transparent (Bonsai)',
+      ),
+    );
+    expect(screen.getByLabelText('Memo (optional)')).toBeDisabled();
+    await userEvent.clear(screen.getByLabelText('Amount (ZEC)'));
+    await userEvent.type(screen.getByLabelText('Amount (ZEC)'), '0.5');
+    await waitFor(() =>
+      expect(screen.getByText(/spendable after a 0.0001 ZEC network fee/)).toBeInTheDocument(),
+    );
+    await userEvent.click(screen.getByRole('button', { name: /Send ZEC/i }));
+    await waitFor(() => expect(sendCalls(fetchMock)).toHaveLength(1));
+    expect(body(fetchMock)).toMatchObject({
+      to_address: address,
+      destination_pool: 'pq_transparent',
+      amount_zatoshi: 50_000_000,
+    });
   });
 
   it.each(['not-an-address', 't1wrongnetworkaddress'])(

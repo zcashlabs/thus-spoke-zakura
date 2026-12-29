@@ -21,7 +21,7 @@ use super::*;
 
 type TestState = testing::TestState<BlockCache, TestDb, LocalNetwork>;
 
-/// The SDK's default test network with every upgrade through NU7 active from
+/// The SDK's default test network with every upgrade through NU8 active from
 /// Sapling activation, like the local chain, so shielded value lives in Ironwood.
 fn test_state() -> TestState {
     let activation = Some(BlockHeight::from_u32(100_000));
@@ -31,6 +31,7 @@ fn test_state() -> TestState {
         nu6_2: activation,
         nu6_3: activation,
         nu7: activation,
+        nu8: activation,
         ..TestBuilder::<(), ()>::DEFAULT_NETWORK
     };
     TestBuilder::new()
@@ -75,13 +76,13 @@ fn recipient(st: &TestState, pool: &str) -> Address {
     let account_id = st.test_account().unwrap().id();
     let ua = st
         .wallet()
-        .get_last_generated_address_matching(account_id, UnifiedAddressRequest::AllAvailableKeys)
+        .get_last_generated_address_matching(account_id, UnifiedAddressRequest::ALLOW_ALL)
         .unwrap()
         .unwrap();
     if pool == "transparent" {
         Address::Transparent(*ua.transparent().unwrap())
     } else {
-        Address::Unified(ua)
+        Address::Unified(Box::new(ua))
     }
 }
 
@@ -137,6 +138,7 @@ async fn canonical_balances_ignore_unmined_effects_without_deleting_them() {
         account_ids: vec![st.test_account().unwrap().id()],
         lightwalletd: String::new(),
         wallet_path: path.clone(),
+        seed: Arc::new(SecretVec::new(vec![0; 32])),
     };
     let store = crate::db::Store::open(dir.path().join("ths.db")).unwrap();
     store.initialize().unwrap();
@@ -685,10 +687,12 @@ fn transparent_quote_max_is_sendable_when_utxos_exceed_the_input_cap() {
 
     let quote = quote(&mut st, "transparent", "ironwood").unwrap();
     assert_eq!(MAX_TRANSPARENT_INPUTS, 1_333);
-    // 1,333 transparent + 2 Ironwood logical actions at 5,000 zatoshis.
-    assert_eq!(quote.fee_zatoshi, 6_675_000);
+    // From NU8, ZIP 317 revision 3 counts transparent inputs by size, one logical action
+    // per 160 bytes, instead of one per input; 2 Ironwood actions are added, at 5,000
+    // zatoshis each.
+    assert_eq!(quote.fee_zatoshi, 6_345_000);
     assert_eq!(quote.available_zatoshi, 133_300_000);
-    assert_eq!(quote.max_zatoshi, 126_625_000);
+    assert_eq!(quote.max_zatoshi, 126_955_000);
 
     let recipient = recipient(&st, "ironwood");
     let account_id = st.test_account().unwrap().id();
@@ -802,6 +806,7 @@ fn file_wallet(
         account_ids,
         lightwalletd: String::new(),
         wallet_path: path,
+        seed: Arc::new(SecretVec::new(vec![0; 32])),
     }
 }
 
@@ -815,7 +820,7 @@ fn send_to_second_account(
     fund_ironwood(st, 100_000_000);
     let address = st
         .wallet()
-        .get_last_generated_address_matching(second, UnifiedAddressRequest::AllAvailableKeys)
+        .get_last_generated_address_matching(second, UnifiedAddressRequest::ALLOW_ALL)
         .unwrap()
         .unwrap();
     let account_id = st.test_account().unwrap().id();
@@ -826,7 +831,7 @@ fn send_to_second_account(
         &params,
         account_id,
         "ironwood",
-        &Address::Unified(address),
+        &Address::Unified(Box::new(address)),
         Zatoshis::const_from_u64(10_000_000),
         Some(MemoBytes::from_bytes(memo.as_bytes()).unwrap()),
     )
@@ -1044,11 +1049,18 @@ async fn wallet_view_details_are_unavailable_once_enhancement_is_abandoned() {
     let mut sender = test_state();
     let second = sender.create_account_from_test_seed("second").0;
     fund_sapling(&mut sender, 100_000_000);
-    let address = sender
+    // From NU8 an account's default address omits Sapling (ZIP 219), so pay the
+    // Sapling address of its viewing key directly.
+    let (_, address) = sender
         .wallet()
-        .get_last_generated_address_matching(second, UnifiedAddressRequest::AllAvailableKeys)
+        .get_account(second)
         .unwrap()
-        .unwrap();
+        .unwrap()
+        .ufvk()
+        .unwrap()
+        .sapling()
+        .unwrap()
+        .default_address();
     let account_id = sender.test_account().unwrap().id();
     let usk = sender.test_account().unwrap().usk().clone();
     let proposal = sender
@@ -1056,7 +1068,7 @@ async fn wallet_view_details_are_unavailable_once_enhancement_is_abandoned() {
             account_id,
             StandardFeeRule::Zip317,
             ConfirmationsPolicy::MIN,
-            &Address::Sapling(*address.sapling().unwrap()),
+            &Address::Sapling(Box::new(address)),
             Zatoshis::const_from_u64(10_000_000),
             Some(MemoBytes::from_bytes(b"order 42").unwrap()),
             None,

@@ -2314,6 +2314,11 @@ pub(crate) struct Account {
     pub(crate) unified_address: String,
     pub(crate) transparent_zatoshi: u64,
     pub(crate) ironwood_zatoshi: u64,
+    /// Absent from servers without NU8 support; `None` until NU8 is active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) pq_transparent_address: Option<String>,
+    #[serde(default)]
+    pub(crate) pq_transparent_zatoshi: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2394,14 +2399,21 @@ pub(crate) fn balance_lines(accounts: &[Account]) -> String {
     accounts
         .iter()
         .map(|account| {
-            format!(
+            let mut lines = format!(
                 "Account {}\n  Transparent  {} ZEC  {}\n  Ironwood     {} ZEC  {}",
                 account.id,
                 format_zec(account.transparent_zatoshi),
                 account.transparent_address,
                 format_zec(account.ironwood_zatoshi),
                 account.unified_address
-            )
+            );
+            if let Some(address) = &account.pq_transparent_address {
+                lines.push_str(&format!(
+                    "\n  PQ (Bonsai)  {} ZEC  {address}",
+                    format_zec(account.pq_transparent_zatoshi)
+                ));
+            }
+            lines
         })
         .collect::<Vec<_>>()
         .join("\n")

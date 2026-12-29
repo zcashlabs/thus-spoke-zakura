@@ -96,6 +96,20 @@ describe('accountSchema', () => {
     expect(account.unified_full_viewing_key).toBeUndefined();
     expect(account.transparent_zatoshi).toBe(123n);
   });
+
+  it('reads the NU8 post-quantum address and balance, absent on older servers', () => {
+    expect(accountSchema.parse(legacyAccount)).toMatchObject({
+      pq_transparent_address: null,
+      pq_transparent_zatoshi: 0n,
+    });
+    const account = accountSchema.parse({
+      ...legacyAccount,
+      pq_transparent_address: 'turegtest1account',
+      pq_transparent_zatoshi: 789,
+    });
+    expect(account.pq_transparent_address).toBe('turegtest1account');
+    expect(account.pq_transparent_zatoshi).toBe(789n);
+  });
 });
 
 describe('activitySchema', () => {

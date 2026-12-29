@@ -4,6 +4,28 @@ For earlier releases, see [GitHub Releases](https://github.com/zcashlabs/thus-sp
 
 ## Unreleased
 
+### Action required
+
+- **Recreate instances:** The wallet moves to Zakura Common 7.0.1-rc.3 and
+  backend/SQLite 0.2.0-rc.12, for NU8. Stop and start each instance after
+  updating.
+
+### New
+
+- **NU8:** New instances activate NU8 with NU7 at height 1; `ths start
+  --nu8-height <HEIGHT>` delays it. `GET /api/v1/status` reports
+  `nu8_activation_height`, and the Network page shows it. The node mines v7
+  coinbase transactions and fees follow ZIP 317 revision 3, which counts
+  transparent inputs by size. `POST /api/v1/transactions/decode` reads v7
+  transactions, including their post-quantum inputs and outputs, explicit fee
+  and NSM amount.
+- **Post-quantum transparent (Bonsai) payments:** Once NU8 is active, each
+  account shows a `turegtest` post-quantum address and its
+  `pq_transparent_zatoshi` balance. The `pq_transparent` pool works in the
+  faucet, sends and quotes from the API, CLI and dashboard: Ironwood to a
+  post-quantum address, and post-quantum coins to Ironwood, transparent or
+  post-quantum addresses.
+
 ## v0.5.1
 
 ![Thus Spoke Zakura v0.5.1 release artwork](docs/images/release-v0.5.1.png)

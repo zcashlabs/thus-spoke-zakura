@@ -293,7 +293,7 @@ fn field_message(field: &str, problem: &str, path: &str) -> String {
         "blocks" => "blocks must be between 1 and 10,000".into(),
         "amount_zatoshi" => amount_message(path),
         "pool" | "source_pool" | "destination_pool" => {
-            format!("{field} must be transparent or ironwood")
+            format!("{field} must be transparent, ironwood or pq_transparent")
         }
         "idempotency_key" => "idempotency_key must contain 8-128 visible ASCII characters".into(),
         "confirmation" => "exact confirmation phrase required".into(),

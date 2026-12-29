@@ -25,6 +25,10 @@ pub(crate) enum Command {
             value_parser = clap::value_parser!(u32).range(1..)
         )]
         nu7_height: u32,
+        /// Height at which NU8 activates; defaults to the NU7 height. Fixed for
+        /// the life of the instance.
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+        nu8_height: Option<u32>,
     },
     Serve {
         #[arg(long, default_value = "/data")]
