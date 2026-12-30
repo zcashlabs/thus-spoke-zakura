@@ -64,6 +64,7 @@ pub(crate) fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         runtime_dir: None,
         timeout: None,
         no_open: false,
+        detach: false,
         free_ports: false,
         port_offset: None,
         block_time: None,
@@ -78,6 +79,7 @@ pub(crate) fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             runtime_dir,
             timeout,
             no_open,
+            detach,
             free_ports,
             port_offset,
             block_time,
@@ -87,6 +89,9 @@ pub(crate) fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             nu8_height,
         } => {
             let heights = ActivationHeights::new(nu7_height, nu8_height)?;
+            if detach {
+                return runtime.start_detached(&name, cli.json).map(ExitCode::from);
+            }
             let mining = MiningConfig::from_flags(block_time, mine_on_mempool, no_auto_mine);
             // Fixed ports are the default; `--free-ports` asks the launcher to take spare ones.
             let ports = if free_ports {
