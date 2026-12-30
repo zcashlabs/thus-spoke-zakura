@@ -29,14 +29,7 @@ For earlier releases, see [GitHub Releases](https://github.com/zcashlabs/thus-sp
   is ready and leaves it running in the background, for the native runtime and
   Docker. `ths stop` deletes it.
   [#147](https://github.com/zcashlabs/thus-spoke-zakura/issues/147)
-- **Pull request previews:** A pull request can be deployed as a throwaway
-  Regtest environment that a reviewer opens in a browser. A maintainer
-  approves the exact commit with a `/preview approve` comment, the preview
-  gets its own throwaway machine, reached at the machine's address through
-  Caddy, and it is removed when the pull request closes. Pull request code is
-  built only in a plain `pull_request` run and runs only on that machine, and
-  the removal can be run again by hand.
-  [#112](https://github.com/zcashlabs/thus-spoke-zakura/issues/112)
+- **Pull request previews:** A pull request can be deployed as a throwaway Regtest environment that a reviewer opens in a browser. A maintainer approves the exact commit with a `/preview approve` comment, the preview gets its own throwaway machine, reached at the machine's address through Caddy, and it is removed when the pull request closes. Pull request code is built only in a plain `pull_request` run and runs only on that machine, and the removal can be run again by hand. [#112](https://github.com/zcashlabs/thus-spoke-zakura/issues/112)
 
 ## v0.5.1
 
