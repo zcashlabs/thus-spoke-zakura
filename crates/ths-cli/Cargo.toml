@@ -33,4 +33,4 @@ tempfile = "3"
 # Direct edge so the launcher can set O_NONBLOCK on child pipes with F_GETFL/F_SETFL.
 # The version matches the existing transitive lock; do not float it.
 [target.'cfg(unix)'.dependencies]
-libc = "=0.2.189"
+libc = "=0.2.192"
