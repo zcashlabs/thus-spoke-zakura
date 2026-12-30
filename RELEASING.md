@@ -93,7 +93,7 @@ and clean-Mac download testing remain separate release work.
 `native/runtime.json` pins the `ztreamer` source commit (which embeds Zakura).
 `tools/build_native.sh NEW_OUTPUT_DIR` builds `ztreamerd`, `ths-server`, and the
 web dashboard, then packages a native runtime for the host architecture. Builds
-need Rust 1.98, Node 24, a C/C++ toolchain, CMake, and protobuf tools (`protoc`).
+need Rust 1.98, Node 24, a C/C++ toolchain, CMake, and `protoc` 3.15 or newer.
 The release matrix builds and smoke-tests real wallet operations on Intel and
 ARM macOS and Linux. `tools/package_native.mjs` can also package existing local
 binaries; it requires a new output directory and includes upstream licenses.
