@@ -11,6 +11,8 @@ mod faucet;
 mod mining;
 #[path = "scenarios/activity_recovery/nu7.rs"]
 mod nu7;
+#[path = "scenarios/activity_recovery/pq_transparent.rs"]
+mod pq_transparent;
 #[path = "scenarios/activity_recovery/recovery.rs"]
 mod recovery;
 #[path = "scenarios/activity_recovery/send.rs"]
@@ -565,6 +567,30 @@ async fn delayed_nu7_activation_survives_restart_rollback_and_reorg_without_dupl
 -> Result<()> {
     nu7::delayed_nu7_activation_survives_restart_rollback_and_reorg_without_duplicate_funding()
         .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires Docker and prepared regtest images"]
+async fn delayed_nu8_activation_switches_branch_and_mines_a_v7_coinbase() -> Result<()> {
+    nu7::delayed_nu8_activation_switches_branch_and_mines_a_v7_coinbase().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires Docker and prepared regtest images"]
+async fn delayed_nu8_gates_post_quantum_payments_that_follow_reorg_and_rollback() -> Result<()> {
+    nu7::delayed_nu8_gates_post_quantum_payments_that_follow_reorg_and_rollback().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires Docker and prepared regtest images"]
+async fn pq_transparent_payments_round_trip_idempotently_across_a_restart() -> Result<()> {
+    pq_transparent::pq_transparent_payments_round_trip_idempotently_across_a_restart().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires Docker and prepared regtest images"]
+async fn interrupted_pq_preparation_does_not_hold_the_next_payments_coins() -> Result<()> {
+    pq_transparent::interrupted_pq_preparation_does_not_hold_the_next_payments_coins().await
 }
 
 #[tokio::test(flavor = "multi_thread")]

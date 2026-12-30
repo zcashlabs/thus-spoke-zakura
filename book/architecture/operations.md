@@ -77,7 +77,7 @@ A newly confirmed Ironwood output may need another block before it can be spent.
 Automatic Sends mine at most one prerequisite block and retry once. In manual
 or mempool mode, use `ths mine 1`; interval mode supplies the next block on its
 schedule. While waiting, the operation stays `preparing` with its original key.
-New ordinary NU7 payments expire 120 blocks after their candidate inclusion height.
+New ordinary NU7 and NU8 payments expire 120 blocks after their candidate inclusion height.
 
 `POST /api/v1/send/quote` never mines that block. It leaves such an output
 out of `max_zatoshi`, and reports its value as `pending_zatoshi` and the height

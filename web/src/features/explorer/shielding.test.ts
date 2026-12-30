@@ -110,6 +110,20 @@ describe('summariseShielding', () => {
   });
 });
 
+describe('post-quantum parts', () => {
+  it('treats a post-quantum spend into Ironwood as partly transparent', () => {
+    const summary = summariseShielding({
+      ...base,
+      ironwood: { actions: [{}, {}], valueBalanceZat: -30_000_000 },
+      pqvin: [{ txid: 'b'.repeat(64), vout: 0 }],
+      pqvout: [{ n: 0, valueZat: 69_940_000 }],
+    });
+    expect(summary.shieldedOnly).toBe(false);
+    expect(summary.fullyShielded).toBe(false);
+    expect(summary.mixed).toBe(true);
+  });
+});
+
 describe('transactionFee', () => {
   it('calculates a shielded-only fee from complete pool balances', () => {
     expect(
@@ -141,6 +155,25 @@ describe('transactionFee', () => {
       kind: 'unknown',
       reason: 'A shielded pool value balance is unavailable.',
     });
+  });
+
+  it('treats a v7 coinbase, which has no transparent inputs, as coinbase', () => {
+    expect(
+      transactionFee({ ...base, coinbase: { blockHeight: 2 }, vout: [output(208_333_333)] }),
+    ).toEqual({ kind: 'coinbase' });
+  });
+
+  it('reads the stated fee of a v7 transaction from its fee bundle', () => {
+    expect(
+      transactionFee({
+        ...base,
+        pqvin: [{ txid: 'b'.repeat(64), vout: 1 }],
+        valuePoolDeltas: [
+          { bundleType: 0, bundleVariant: 0, valueZat: 20_000 },
+          { bundleType: 5, bundleVariant: 0, valueZat: -20_000 },
+        ],
+      }),
+    ).toEqual({ kind: 'known', zatoshi: 20_000n });
   });
 
   it('handles coinbase explicitly', () => {

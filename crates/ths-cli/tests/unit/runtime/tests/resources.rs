@@ -640,25 +640,28 @@ fn app_container_receives_the_selected_mining_mode() {
 }
 
 #[test]
-fn init_container_receives_the_selected_nu7_activation_height() {
-    for height in [DEFAULT_NU7_ACTIVATION_HEIGHT, 150] {
-        let args = init_container_args("ths-alpha", &name("alpha"), height);
+fn init_container_receives_the_selected_activation_heights() {
+    for (heights, selected) in [
+        (ActivationHeights::DEFAULT, &["--nu7-height", "1"][..]),
+        (
+            ActivationHeights::new(150, None).unwrap(),
+            &["--nu7-height", "150"][..],
+        ),
+        (
+            ActivationHeights::new(150, Some(200)).unwrap(),
+            &["--nu7-height", "150", "--nu8-height", "200"][..],
+        ),
+    ] {
+        let args = init_container_args("ths-alpha", &name("alpha"), heights);
         let init = args
             .iter()
             .position(|arg| arg == "init")
             .expect("the init container runs the server's init command");
-        assert_eq!(
-            &args[init..],
-            [
-                "init",
-                "--data-dir",
-                "/data",
-                "--config-dir",
-                "/config",
-                "--nu7-height",
-                &height.to_string(),
-            ]
-        );
+        let expected = ["init", "--data-dir", "/data", "--config-dir", "/config"]
+            .into_iter()
+            .chain(selected.iter().copied())
+            .collect::<Vec<_>>();
+        assert_eq!(&args[init..], expected);
         assert!(args.contains(&"ths-alpha-wallet:/data".to_owned()));
         assert!(args.contains(&"ths-alpha-config:/config".to_owned()));
     }

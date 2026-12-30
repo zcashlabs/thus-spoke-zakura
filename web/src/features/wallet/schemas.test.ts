@@ -61,6 +61,21 @@ describe('sendSchema', () => {
     ).toMatch(/transparent outputs cannot carry a memo/i);
   });
 
+  it('refuses the post-quantum payments the wallet cannot build', () => {
+    expect(memoIssue({ ...base, source_pool: 'pq_transparent', memo: 'hi' })).toMatch(
+      /post-quantum coins cannot carry a memo/i,
+    );
+    const result = sendSchema.safeParse({
+      ...base,
+      source_pool: 'transparent',
+      destination_pool: 'pq_transparent',
+    });
+    expect(result.success).toBe(false);
+    if (!result.success) {
+      expect(result.error.issues[0]?.path).toEqual(['source_pool']);
+    }
+  });
+
   it('requires an address when sending outside the development accounts', () => {
     const result = sendSchema.safeParse({ ...base, to_account: 'address', to_address: '  ' });
     expect(result.success).toBe(false);

@@ -181,11 +181,13 @@ owners, not four copies of one database. Revisit [the state ownership
 diagram](architecture/overview.md#the-five-owners-of-information) if that
 distinction is unclear.
 
-The local chain uses NU7 rules from height 1, including a 25-second target,
-shielded action limits, and fee recycling into the network sustainability
-mechanism (NSM). An instance started with
-[`--nu7-height`](cli.md#ths-ths-start) uses NU6.3 rules below that height and
-NU7 rules from it. Regtest blocks are still generated on demand with `ths mine`.
+The local chain uses NU7 and NU8 rules from height 1. NU7 brings a 25-second
+target, shielded action limits, and fee recycling into the network
+sustainability mechanism (NSM); NU8 brings version 7 transactions, including a
+version 7 coinbase, and post-quantum transparent outputs. An instance started
+with [`--nu7-height`](cli.md#ths-ths-start) uses NU6.3 rules below that height
+and NU7 rules from it; [`--nu8-height`](cli.md#ths-ths-start) does the same for
+NU8. Regtest blocks are still generated on demand with `ths mine`.
 
 **Next:** [learn what to do when a payment or mining response is
 uncertain](architecture/operations.md).

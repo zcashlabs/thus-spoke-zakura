@@ -192,6 +192,16 @@ async fn sync_wallet_inner(
     while sync_pass(wallet, rpc, target, &mut client, deadline).await? {}
     enhance_transactions(wallet, &mut client, deadline).await?;
     transparent_history::synchronize(wallet, rpc, &mut client, deadline).await?;
+    // The wallet's tip starts at the block before its birthday, which a new chain does not
+    // have yet: discovery there would wait for the index to serve it.
+    if target.height >= u64::from(WALLET_BIRTHDAY_HEIGHT) {
+        within_deadline(
+            deadline,
+            "discovering post-quantum transparent coins",
+            wallet.sync_pq_transparent(),
+        )
+        .await?;
+    }
     check_deadline(deadline)
 }
 

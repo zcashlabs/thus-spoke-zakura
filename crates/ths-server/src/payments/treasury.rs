@@ -790,10 +790,15 @@ pub(crate) fn coinbase_candidate(
         transaction.get("txid").and_then(Value::as_str) == Some(txid.as_str()),
         "Zakura coinbase transaction ID does not match its raw transaction"
     );
-    let bundle = decoded
-        .transparent_bundle()
-        .filter(|bundle| bundle.is_coinbase())
-        .context("Zakura block's first transaction is not coinbase")?;
+    // A v7 coinbase (NU8) has no transparent inputs, so ask the transaction rather
+    // than its transparent bundle whether it is the coinbase.
+    anyhow::ensure!(
+        decoded.is_coinbase(),
+        "Zakura block's first transaction is not coinbase"
+    );
+    let Some(bundle) = decoded.transparent_bundle() else {
+        return Ok(None);
+    };
     let output_indexes = bundle
         .vout
         .iter()

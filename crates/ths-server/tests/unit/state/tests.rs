@@ -103,6 +103,8 @@ async fn account_reads_return_the_snapshot_without_contacting_lightwalletd() {
         "transparent_zatoshi",
         "ironwood_zatoshi",
         "unified_full_viewing_key",
+        "pq_transparent_address",
+        "pq_transparent_zatoshi",
     ]);
     for account in accounts {
         let keys = account

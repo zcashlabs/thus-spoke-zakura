@@ -34,6 +34,31 @@ fn sends_allow_the_same_account_only_between_pools() {
 }
 
 #[test]
+fn sends_the_wallet_cannot_build_are_refused() {
+    let mut memo = send_args(1, 2, Pool::Ironwood, Some("hi"));
+    memo.source_pool = Pool::PqTransparent;
+    let error = check_send(&memo).unwrap_err().to_string();
+    assert!(error.contains("cannot carry a memo"), "{error}");
+
+    let mut transparent = send_args(1, 2, Pool::PqTransparent, None);
+    transparent.source_pool = Pool::Transparent;
+    let error = check_send(&transparent).unwrap_err().to_string();
+    assert!(error.contains("send them to ironwood first"), "{error}");
+}
+
+#[test]
+fn memos_need_an_ironwood_destination() {
+    assert!(check_send(&send_args(1, 2, Pool::PqTransparent, None)).is_ok());
+    let error = check_send(&send_args(1, 2, Pool::PqTransparent, Some("hi")))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("--memo requires --destination-pool ironwood"),
+        "{error}"
+    );
+}
+
+#[test]
 fn sends_are_checked_before_contacting_the_environment() {
     assert!(check_send(&send_args(1, 2, Pool::Ironwood, Some(""))).is_ok());
     assert!(check_send(&send_args(1, 2, Pool::Transparent, None)).is_ok());
@@ -49,6 +74,12 @@ fn external_address_sends_take_their_pool_from_the_address() {
         Pool::Transparent
     );
     assert_eq!(address_pool("uregtest1external"), Pool::Ironwood);
+    assert_eq!(
+        address_pool(
+            "turegtest1evpclpej9aqufdyc9v37pwc0ftmkpkamkp7f8zf7g92warv40j9mt2mcpd8h7al0dqa44ysvgm28xcms6u79phx3"
+        ),
+        Pool::PqTransparent
+    );
 
     let mut args = send_args(1, 2, Pool::Ironwood, Some("hi"));
     args.to = None;

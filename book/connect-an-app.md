@@ -106,9 +106,11 @@ check the Network page and logs. In a healthy ready instance, the example
 prints only user Accounts 1–5. `100000000` zatoshi is 1 ZEC.
 
 `GET /api/v1/accounts` carries more than balances. Each account object also
-has `name`, `unified_address`, `transparent_address`, and
-`unified_full_viewing_key`. The addresses are what you pay from outside the
-dashboard; the viewing key lets an external wallet read the Ironwood memos
+has `name`, `unified_address`, `transparent_address`,
+`unified_full_viewing_key`, and, once NU8 is active, the post-quantum
+`pq_transparent_address` with its `pq_transparent_zatoshi` balance (see
+[post-quantum transparent payments](accounts-and-balances.md#post-quantum-transparent-payments-nu8)).
+The addresses are what you pay from outside the dashboard; the viewing key lets an external wallet read the Ironwood memos
 sent to that account. Inside this environment, the Explorer's
 **Decrypt actions** button and
 [`GET /api/v1/transactions/{txid}/wallet`](#read-what-the-wallet-recorded-about-a-transaction)
@@ -316,7 +318,7 @@ These are every route the server serves today, from
 | `GET /api/v1/mining/jobs`, `/mining/jobs/{id}` | Read the latest job or a specific job; see [Chapter 5](mining-and-sync.md). |
 | `POST /api/v1/zip321/parse` | Parse one Regtest payment URI into its address, pool, optional amount, and memo; moves no funds. |
 | `POST /api/v1/zip321/request` | Generate a payment URI from `{account_id}` and an optional amount and memo; moves no funds. |
-| `POST /api/v1/transactions/decode` | Decode one raw transaction from `{hex}` into its txid, version, branch ID, expiry height, transparent inputs and outputs, and shielded counts and value balances; broadcasts nothing. |
+| `POST /api/v1/transactions/decode` | Decode one raw transaction from `{hex}` into its txid, version, branch ID, expiry height, transparent inputs and outputs, post-quantum transparent inputs and outputs, and shielded counts and value balances; for a v7 transaction also its explicit fee, NSM amount, and coinbase bundle under `v7`. Broadcasts nothing. |
 | `POST /api/v1/dev/seed` | Returns the raw seed hex. Refuses unless the body carries `"confirmation": "I understand this seed is for regtest only"`. |
 | `GET /api/v1/blocks`, `/blocks/{id}`, `/transactions/{txid}`, `/mempool`, `/addresses/{address}`, `/search` | Read-only explorer views of public chain data. Block lists include transaction IDs in `tx`; block detail includes full transaction objects. Block lists default to 20 blocks, cap `limit` at 50, and return HTTP 400 with `limit must be greater than 0` for `limit=0`. An empty or whitespace-only `/search` query is HTTP 400 and is not sent to Zakura. An address with surrounding whitespace is HTTP 400 from `/addresses/{address}` and from `/search`. |
 | `GET /api/v1/transactions/{txid}/wallet[?account=N]` | What the local wallet recorded about one transaction for accounts 1–5: outputs, change, memos, spends, and fee. See [above](#read-what-the-wallet-recorded-about-a-transaction). |

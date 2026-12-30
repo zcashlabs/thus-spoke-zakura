@@ -6,11 +6,14 @@ use crate::{
     runtime::{InstanceName, Runtime},
 };
 
-/// Regtest unified addresses start with `u` and transparent ones with `t`. The
-/// server validates the address itself and rejects one that cannot receive into
-/// the chosen pool, so only the pool is inferred here.
+/// Regtest unified addresses start with `u`, post-quantum transparent ones with
+/// `tu` (ZIP 316 Revision 2), and transparent ones with `t`. The server validates
+/// the address itself and rejects one that cannot receive into the chosen pool, so
+/// only the pool is inferred here.
 fn address_pool(address: &str) -> Pool {
-    if address.starts_with('t') {
+    if address.starts_with("tu") {
+        Pool::PqTransparent
+    } else if address.starts_with('t') {
         Pool::Transparent
     } else {
         Pool::Ironwood
@@ -21,7 +24,7 @@ fn check_send(args: &SendArgs) -> Result<()> {
     if args.to == Some(args.from) && args.source_pool == args.destination_pool {
         bail!("choose a different --to account or a different --destination-pool");
     }
-    if args.memo.is_some() && args.destination_pool == Pool::Transparent {
+    if args.memo.is_some() && args.destination_pool != Pool::Ironwood {
         if args.to_address.is_some() {
             bail!(
                 "--memo requires an address that can receive Ironwood; transparent outputs cannot carry a memo"
@@ -30,6 +33,15 @@ fn check_send(args: &SendArgs) -> Result<()> {
         bail!(
             "--memo requires --destination-pool ironwood; transparent outputs cannot carry a memo"
         );
+    }
+    if args.memo.is_some() && args.source_pool == Pool::PqTransparent {
+        bail!("a payment from the pq_transparent pool cannot carry a memo");
+    }
+    if args.uri.is_none()
+        && args.source_pool == Pool::Transparent
+        && args.destination_pool == Pool::PqTransparent
+    {
+        bail!("transparent coins cannot pay the pq_transparent pool; send them to ironwood first");
     }
     Ok(())
 }

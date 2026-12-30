@@ -338,47 +338,121 @@ fn migrates_activity_created_before_address_sends() {
 }
 
 #[test]
-fn a_new_instance_keeps_its_nu7_activation_height_after_reopening() {
+fn a_new_instance_keeps_its_activation_heights_after_reopening() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("ths.db");
     let store = Store::open(&path).unwrap();
-    store.initialize_instance(150).unwrap();
-    assert_eq!(store.nu7_activation_height().unwrap(), 150);
+    let heights = ActivationHeights::new(150, Some(160)).unwrap();
+    assert_eq!(store.initialize_instance(150, Some(160)).unwrap(), heights);
+    assert_eq!(store.activation_heights().unwrap(), heights);
     drop(store);
 
-    // `serve` reopens the store after an app restart and only reads the height.
+    // `serve` reopens the store after an app restart and only reads the heights.
     let reopened = Store::open(&path).unwrap();
     reopened.initialize().unwrap();
-    assert_eq!(reopened.nu7_activation_height().unwrap(), 150);
-    reopened.initialize_instance(150).unwrap();
-    assert_eq!(reopened.nu7_activation_height().unwrap(), 150);
+    assert_eq!(reopened.activation_heights().unwrap(), heights);
+    assert_eq!(
+        reopened.initialize_instance(150, Some(160)).unwrap(),
+        heights
+    );
+    // An `init` that names no NU8 height keeps the stored one.
+    assert_eq!(reopened.initialize_instance(150, None).unwrap(), heights);
+    assert_eq!(reopened.activation_heights().unwrap(), heights);
 }
 
 #[test]
-fn an_existing_instance_refuses_a_different_nu7_activation_height() {
+fn a_new_instance_activates_nu8_with_nu7_by_default() {
     let store = Store::open(":memory:").unwrap();
-    store.initialize_instance(150).unwrap();
-    let error = store.initialize_instance(200).unwrap_err().to_string();
+    let heights = store.initialize_instance(150, None).unwrap();
+    assert_eq!(heights, ActivationHeights::new(150, Some(150)).unwrap());
+    assert_eq!(store.activation_heights().unwrap(), heights);
+}
+
+#[test]
+fn a_new_instance_refuses_nu8_before_nu7() {
+    let store = Store::open(":memory:").unwrap();
+    let error = store
+        .initialize_instance(150, Some(100))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("NU8 activation height 100 is below NU7 activation height 150"),
+        "{error}"
+    );
+}
+
+#[test]
+fn an_existing_instance_refuses_different_activation_heights() {
+    let store = Store::open(":memory:").unwrap();
+    store.initialize_instance(150, Some(160)).unwrap();
+    let error = store
+        .initialize_instance(200, Some(200))
+        .unwrap_err()
+        .to_string();
     assert!(
         error.contains("created with NU7 activation height 150")
             && error.contains("cannot change to 200"),
         "{error}"
     );
-    assert_eq!(store.nu7_activation_height().unwrap(), 150);
+    let error = store
+        .initialize_instance(150, Some(170))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("created with NU8 activation height 160")
+            && error.contains("cannot change to 170"),
+        "{error}"
+    );
+    assert_eq!(
+        store.activation_heights().unwrap(),
+        ActivationHeights::new(150, Some(160)).unwrap()
+    );
 }
 
 #[test]
 fn stores_created_before_configurable_heights_keep_nu7_at_height_one() {
     let store = Store::open(":memory:").unwrap();
     store.initialize().unwrap();
-    assert_eq!(store.nu7_activation_height().unwrap(), 1);
-    let error = store.initialize_instance(150).unwrap_err().to_string();
+    // `serve` reads a store whose `init` recorded no heights: its node
+    // configuration activated NU7 at 1 and did not list NU8.
+    assert_eq!(
+        store.activation_heights().unwrap(),
+        ActivationHeights::new(1, None).unwrap()
+    );
+    let error = store
+        .initialize_instance(150, None)
+        .unwrap_err()
+        .to_string();
     assert!(
         error.contains("created with NU7 activation height 1 and cannot change to 150"),
         "{error}"
     );
-    store.initialize_instance(1).unwrap();
-    assert_eq!(store.nu7_activation_height().unwrap(), 1);
+    // `init` writes a configuration that lists NU8, so it records the height too.
+    let heights = ActivationHeights::new(1, Some(1)).unwrap();
+    assert_eq!(store.initialize_instance(1, None).unwrap(), heights);
+    assert_eq!(store.activation_heights().unwrap(), heights);
+}
+
+#[test]
+fn stores_with_a_nu7_height_but_no_nu8_height_take_the_nu8_height_at_init() {
+    let store = Store::open(":memory:").unwrap();
+    store.initialize().unwrap();
+    store
+        .0
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO metadata(key, value) VALUES('nu7_activation_height', '150')",
+            [],
+        )
+        .unwrap();
+    assert_eq!(
+        store.activation_heights().unwrap(),
+        ActivationHeights::new(150, None).unwrap()
+    );
+    let heights = ActivationHeights::new(150, Some(200)).unwrap();
+    assert_eq!(store.initialize_instance(150, Some(200)).unwrap(), heights);
+    assert_eq!(store.activation_heights().unwrap(), heights);
 }
 
 /// Regression for a review comment on #456: an instance that already ran

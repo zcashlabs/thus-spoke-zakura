@@ -38,6 +38,10 @@ dashboard flow, see [Chapter 4](using-the-dashboard.md).
   subcommands) or the node (`rpc`) require a running environment. Start one
   first with `ths` (or `ths --name <NAME>`).
   `stop` and `reset --force` can remove resources left by an interrupted run.
+- Commands that only read (`list`, `status`, `endpoints`, `wait`, `doctor`,
+  `tx`, `block`, and `wallet balances`, `activity`, `tx` and `quote`) stop
+  quietly if the reader closes the pipe, as in `ths list | head -1`. Other
+  commands are not ended by the signal and report the broken pipe as an error.
 
 ---
 
@@ -151,15 +155,25 @@ height. Payments built before then use the NU6.3 branch ID; the block at the
 chosen height is the first NU7 block, and rollbacks and reorgs may cross it in
 either direction.
 
-The height is fixed for the life of the instance: it is stored with the
+`start --nu8-height <HEIGHT>` chooses the block at which **NU8** activates
+(default: the NU7 height, so `1` unless `--nu7-height` moves it). It cannot be
+below the NU7 height. NU8 brings version 7 transactions (ZIP 248),
+post-quantum transparent outputs signed with Bonsai (ZIPs 273 and 274), ZIP
+317 revision 3 fees, and stops new value entering Sapling (ZIP 219). From NU8
+the node builds a version 7 coinbase; the wallet keeps payments that need no
+version 7 feature on version 6, now signed for the NU8 branch. Before the chosen height the instance
+runs under NU7 rules, so a later height lets you test the upgrade boundary.
+
+The heights are fixed for the life of the instance: they are stored with the
 instance's wallet data, kept when the app restarts, and reported as
-`nu7_activation_height` in `GET /api/v1/status`. To use another height, start a
-new instance. This applies to both backends. `ths run` always activates NU7 at
-height 1.
+`nu7_activation_height` and `nu8_activation_height` in `GET /api/v1/status`.
+To use other heights, start a new instance. This applies to both backends.
+`ths run` always activates NU7 and NU8 at height 1.
 
 ```console
-ths start --nu7-height 150      # ready under NU6.3; mine to 150 to activate NU7
-ths start --docker --nu7-height 150
+ths start --nu7-height 150      # ready under NU6.3; mine to 150 to activate NU7 and NU8
+ths start --nu8-height 150      # NU7 at 1; mine to 150 to activate NU8
+ths start --docker --nu7-height 150 --nu8-height 200
 ```
 
 ### `ths wait [--timeout <SECONDS>]`
@@ -340,7 +354,8 @@ all available Docker logs. Counts must be positive. `--head` conflicts with
 `--tail` and `--follow`; `--tail` can be combined with `--follow`. Output remains
 log text even with the global `--json` flag. App and node lines are plain text,
 without terminal color codes. If the reader closes the pipe, the command stops
-without an error.
+without an error. If the service's container does not exist or Docker is
+unreachable, the command fails before printing any log text.
 
 ```console
 ths logs                       # available logs from the app service
@@ -626,9 +641,11 @@ Pass `--json` for machine-readable output.
 ### `ths wallet balances`
 
 Prints accounts 1–5 with their transparent and Ironwood balances in ZEC and the
-addresses that receive them. With `--json`, balances are integer zatoshi and
-the array contains `id`, both addresses, `transparent_zatoshi`, and
-`ironwood_zatoshi`. The command first requires `wallet_sync.state: ready`;
+addresses that receive them, and, once NU8 is active, a `PQ (Bonsai)` line with
+the post-quantum transparent balance and `turegtest` address. With `--json`,
+balances are integer zatoshi and the array contains `id`, the addresses,
+`transparent_zatoshi`, `ironwood_zatoshi`, `pq_transparent_address` (absent
+before NU8), and `pq_transparent_zatoshi`. The command first requires `wallet_sync.state: ready`;
 syncing or failed scans exit nonzero instead of printing stale balances.
 This is not a full settlement test: use `ths wait` if node/index/wallet
 alignment is required.
@@ -747,10 +764,11 @@ the dashboard's **Send ZEC** dialog uses for its **Max** button
 
 - `--from <N>` (required): account index, 1–5. The treasury account cannot be
   quoted.
-- `--source-pool <ironwood|transparent>` (required): pool the send would spend
-  from.
-- `--destination-pool <ironwood|transparent>` (required): pool the send would
-  pay into. Both pools are required because the fee depends on the route.
+- `--source-pool <ironwood|transparent|pq_transparent>` (required): pool the
+  send would spend from.
+- `--destination-pool <ironwood|transparent|pq_transparent>` (required): pool
+  the send would pay into. Both pools are required because the fee depends on
+  the route. See [post-quantum transparent payments](accounts-and-balances.md#post-quantum-transparent-payments-nu8).
 
 ```console
 ths wallet quote --from 1 --source-pool ironwood --destination-pool ironwood
@@ -805,7 +823,9 @@ Funds one or more accounts from the treasury faucet in a single command.
   transaction for the full `--amount`.
 - `--amount <ZEC>`: amount to send to **each** account (default `1`, maximum
   `5`, matching the dashboard faucet's per-request limit).
-- `--pool <ironwood|transparent>`: which balance to fund (default `ironwood`).
+- `--pool <ironwood|transparent|pq_transparent>`: which balance to fund
+  (default `ironwood`). `pq_transparent` pays the account's post-quantum
+  address from the treasury's Ironwood funds.
 
 ```console
 # Fund accounts 1, 2, 3, and 5 with 3 ZEC each (shielded)
@@ -856,10 +876,11 @@ the dashboard's **Send ZEC** dialog and uses the same endpoint
   Spendable source funds must cover an explicit
   amount plus the fee; use the quote's `max_zatoshi` as the ceiling, rather
   than the displayed balance. See [`ths wallet quote`](#ths-wallet-quote---from-n---source-pool-pool---destination-pool-pool).
-- `--source-pool <ironwood|transparent>`: pool to spend from (default
-  `ironwood`).
-- `--destination-pool <ironwood|transparent>`: pool the destination account
-  receives into (default `ironwood`).
+- `--source-pool <ironwood|transparent|pq_transparent>`: pool to spend from
+  (default `ironwood`).
+- `--destination-pool <ironwood|transparent|pq_transparent>`: pool the
+  destination account receives into (default `ironwood`). A `--to-address`
+  that starts with `tu` is paid as a post-quantum transparent address.
 - `--memo <TEXT>`: optional memo for the recipient. See [Memos](#memos).
 
 ```console
@@ -1112,6 +1133,7 @@ compinit
 | `ths start --mine-on-mempool` | Mempool mining: mine when the mempool holds new transactions |
 | `ths start --no-auto-mine` | Manual mining: nothing is mined until `ths mine` |
 | `ths start --nu7-height <HEIGHT>` | Activate NU7 at `HEIGHT` instead of block 1, fixed for the instance |
+| `ths start --nu8-height <HEIGHT>` | Activate NU8 at `HEIGHT` instead of the NU7 height, fixed for the instance |
 | `ths wait [--timeout]` | Wait for existing node/index/wallet settlement |
 | `ths run [--docker] [--timeout] -- <command>` | Run a child in a fresh settled instance, then clean up |
 | `ths build [--dev]` | Build runtime images from source |

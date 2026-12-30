@@ -369,10 +369,11 @@ async fn payment_admission_rejects_transparent_dust_before_claiming() {
 
 #[tokio::test]
 async fn address_faucet_rejects_dust_for_unified_transparent_fallbacks() {
-    // Regtest UAs containing unknown typecode 4 ([1; 32]) and P2PKH/P2SH ([2; 20]).
+    // Regtest UAs containing unknown typecode 5 ([1; 32]) and P2PKH/P2SH ([2; 20]).
+    // Typecode 4 is the NU8 post-quantum receiver, which may not sit beside P2PKH.
     let addresses = [
-        "uregtest1zclnxv0zjpp8sljklmdlnfg8v0tlskqzvd53y7ywm4clm3zrdj5nasgynnwtyenxgvn9eunzz06qp27gxczny2jjswtjdq2vy6hfh5s4efzlxd0mmedqm5xj0z",
-        "uregtest18g4234glzemc98nhmnz6lxvacy70fx6960rycsh0mm2mu6v8shfxzqqxlaq95d4l0c0fsrtj5v9r8c0cz3w034lw3z4pwlyvz6pkx5fgfx2vrwwufmhqydmu6z",
+        "uregtest12mk3v7g8gjy5ypeg9cydsenltah84wyklz0a5atgjlrx4gs5qdl6sp4wtv7jz25022a4cnh6ql90f62z2ykfrrp0d6uhv45racpvq9yn3f295rmhp8ksq8248z",
+        "uregtest1tqv3ugeagsn8t778d5lsxn3vuxfx4nwlj0gea0d7med0cgekcdmfmfnme8esm4rts8gv4vah2778s22k0ke8mj5p2clltp6fcx7atl07w29vf5ll226sdvhjta",
     ];
     for address in addresses {
         let (state, _dir) = offline_state();
@@ -408,10 +409,10 @@ async fn address_faucet_rejects_dust_for_unified_transparent_fallbacks() {
 
 #[tokio::test]
 async fn address_faucet_reports_the_pool_for_a_transparent_only_unified_address() {
-    // Regtest UA with unknown typecode 4 ([1; 32]) and a P2PKH receiver ([2; 20]);
+    // Regtest UA with unknown typecode 5 ([1; 32]) and a P2PKH receiver ([2; 20]);
     // the same fixture `address_faucet_rejects_dust_for_unified_transparent_fallbacks`
     // confirms decodes with only a transparent receiver.
-    let address = "uregtest1zclnxv0zjpp8sljklmdlnfg8v0tlskqzvd53y7ywm4clm3zrdj5nasgynnwtyenxgvn9eunzz06qp27gxczny2jjswtjdq2vy6hfh5s4efzlxd0mmedqm5xj0z";
+    let address = "uregtest12mk3v7g8gjy5ypeg9cydsenltah84wyklz0a5atgjlrx4gs5qdl6sp4wtv7jz25022a4cnh6ql90f62z2ykfrrp0d6uhv45racpvq9yn3f295rmhp8ksq8248z";
     let (state, _dir) = offline_state();
     let body = json!({"address": address, "amount_zatoshi": 100_000,
         "idempotency_key": "transparent-fallback-pool"});
@@ -432,7 +433,7 @@ async fn parse_faucet_address_accepts_what_the_send_rule_rejects() {
     let (state, _dir) = state_with_local_wallet();
     // require_send_address rejects a unified address without an Orchard
     // receiver; the faucet's own rule accepts it (confirmed above).
-    let transparent_only_unified = "uregtest1zclnxv0zjpp8sljklmdlnfg8v0tlskqzvd53y7ywm4clm3zrdj5nasgynnwtyenxgvn9eunzz06qp27gxczny2jjswtjdq2vy6hfh5s4efzlxd0mmedqm5xj0z";
+    let transparent_only_unified = "uregtest12mk3v7g8gjy5ypeg9cydsenltah84wyklz0a5atgjlrx4gs5qdl6sp4wtv7jz25022a4cnh6ql90f62z2ykfrrp0d6uhv45racpvq9yn3f295rmhp8ksq8248z";
     assert!(require_send_address(transparent_only_unified).is_err());
     let (status, response) = api_request(
         &state,
@@ -998,11 +999,11 @@ async fn send_quote_rejects_unknown_pools_as_bad_requests() {
     for (body, message) in [
         (
             json!({"from_account": 1, "source_pool": "sapling", "destination_pool": "ironwood"}),
-            "source_pool must be transparent or ironwood",
+            "source_pool must be transparent, ironwood or pq_transparent",
         ),
         (
             json!({"from_account": 1, "source_pool": "ironwood", "destination_pool": "sapling"}),
-            "destination_pool must be transparent or ironwood",
+            "destination_pool must be transparent, ironwood or pq_transparent",
         ),
     ] {
         let response = app
@@ -1133,7 +1134,7 @@ async fn address_faucet_status_reads_internal_and_external_records() {
     let (state, _dir) = state_with_local_wallet();
     let store = &state.0.store;
     let external = store
-        .claim_address_faucet("uregtest1zclnxv0zjpp8sljklmdlnfg8v0tlskqzvd53y7ywm4clm3zrdj5nasgynnwtyenxgvn9eunzz06qp27gxczny2jjswtjdq2vy6hfh5s4efzlxd0mmedqm5xj0z", 50, "status-external")
+        .claim_address_faucet("uregtest12mk3v7g8gjy5ypeg9cydsenltah84wyklz0a5atgjlrx4gs5qdl6sp4wtv7jz25022a4cnh6ql90f62z2ykfrrp0d6uhv45racpvq9yn3f295rmhp8ksq8248z", 50, "status-external")
         .unwrap();
     store
         .record_address_error(&external.id, "preparing", "", "treasury is syncing")
@@ -1186,7 +1187,7 @@ async fn address_faucet_status_reads_internal_and_external_records() {
     for (key, expected) in [
         (
             "status-external",
-            json!({"address": "uregtest1zclnxv0zjpp8sljklmdlnfg8v0tlskqzvd53y7ywm4clm3zrdj5nasgynnwtyenxgvn9eunzz06qp27gxczny2jjswtjdq2vy6hfh5s4efzlxd0mmedqm5xj0z", "destination_pool": "transparent", "amount_zatoshi": 50, "txid": "", "block_hash": null, "status": "preparing", "last_error": "treasury is syncing"}),
+            json!({"address": "uregtest12mk3v7g8gjy5ypeg9cydsenltah84wyklz0a5atgjlrx4gs5qdl6sp4wtv7jz25022a4cnh6ql90f62z2ykfrrp0d6uhv45racpvq9yn3f295rmhp8ksq8248z", "destination_pool": "transparent", "amount_zatoshi": 50, "txid": "", "block_hash": null, "status": "preparing", "last_error": "treasury is syncing"}),
         ),
         (
             "status-transparent",
@@ -2230,4 +2231,221 @@ async fn payment_post(state: &AppState, uri: &str, body: &Value) -> (StatusCode,
         .await
         .unwrap();
     (status, location, serde_json::from_slice(&bytes).unwrap())
+}
+
+/// Account 2's post-quantum address on every instance, which derives it from the
+/// fixed seed once NU8 is active.
+const ACCOUNT_2_PQ: &str = "turegtest1evpclpej9aqufdyc9v37pwc0ftmkpkamkp7f8zf7g92warv40j9mt2mcpd8h7al0dqa44ysvgm28xcms6u79phx3";
+
+#[test]
+fn post_quantum_addresses_resolve_to_the_pq_transparent_pool() {
+    assert_eq!(
+        require_send_address(ACCOUNT_2_PQ).unwrap(),
+        "pq_transparent"
+    );
+    let address = Address::decode(&regtest_network(), ACCOUNT_2_PQ).unwrap();
+    assert_eq!(faucet_destination_pool(&address), Some("pq_transparent"));
+    assert_eq!(
+        crate::api::status::external_faucet_pool(ACCOUNT_2_PQ),
+        "pq_transparent"
+    );
+    assert!(parse_memo(Some("hi"), "pq_transparent").is_err());
+    assert!(require_non_dust_amount(56, "pq_transparent").is_err());
+    assert!(require_non_dust_amount(57, "pq_transparent").is_ok());
+    assert!(require_non_dust_amount(54, "transparent").is_ok());
+}
+
+#[tokio::test]
+async fn a_memo_from_post_quantum_coins_is_refused_at_admission() {
+    // It was accepted, then retried forever: the SDK cannot build it.
+    let (state, _dir) = offline_state();
+    for id in 1..=2 {
+        state
+            .0
+            .store
+            .record_pq_transparent_address(id, ACCOUNT_2_PQ)
+            .unwrap();
+    }
+    let to = state.0.store.account(2).unwrap().unified_address;
+    for body in [
+        json!({"from_account": 1, "to_account": 2, "source_pool": "pq_transparent",
+            "destination_pool": "ironwood", "amount_zatoshi": 100_000, "memo": "hi",
+            "idempotency_key": "pq-memo-fields"}),
+        json!({"from_account": 1, "source_pool": "pq_transparent",
+            "uri": format!("zcash:{to}?amount=0.001&memo=aGk"),
+            "idempotency_key": "pq-memo-uri"}),
+    ] {
+        let (status, response) = api_request(&state, "POST", "/api/v1/send", body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
+        assert!(
+            response["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("cannot carry a memo"),
+            "{response}"
+        );
+    }
+    assert!(state.0.store.activities(10).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn transparent_coins_are_refused_for_a_post_quantum_destination() {
+    let (state, _dir) = offline_state();
+    for id in 1..=2 {
+        state
+            .0
+            .store
+            .record_pq_transparent_address(id, ACCOUNT_2_PQ)
+            .unwrap();
+    }
+    for (path, body) in [
+        (
+            "/api/v1/send",
+            json!({"from_account": 1, "to_account": 2, "source_pool": "transparent",
+                "destination_pool": "pq_transparent", "amount_zatoshi": 100_000,
+                "idempotency_key": "transparent-to-pq"}),
+        ),
+        (
+            "/api/v1/send",
+            json!({"from_account": 1, "source_pool": "transparent",
+                "uri": format!("zcash:{ACCOUNT_2_PQ}?amount=0.001"),
+                "idempotency_key": "transparent-to-pq-uri"}),
+        ),
+        (
+            "/api/v1/send/quote",
+            json!({"from_account": 1, "source_pool": "transparent",
+                "destination_pool": "pq_transparent"}),
+        ),
+    ] {
+        let (status, response) = api_request(&state, "POST", path, body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {response}");
+        assert!(
+            response["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("send them to ironwood first"),
+            "{path}: {response}"
+        );
+    }
+    assert!(state.0.store.activities(10).unwrap().is_empty());
+}
+
+#[test]
+fn a_recorded_post_quantum_address_names_its_account_and_pool() {
+    let (state, _dir) = state_with_local_wallet();
+    assert_eq!(
+        development_account_for(&state.0.store, ACCOUNT_2_PQ).unwrap(),
+        None
+    );
+    state
+        .0
+        .store
+        .record_pq_transparent_address(2, ACCOUNT_2_PQ)
+        .unwrap();
+    assert_eq!(
+        development_account_for(&state.0.store, ACCOUNT_2_PQ).unwrap(),
+        Some(2)
+    );
+    assert_eq!(
+        internal_faucet_destination(&state.0.store, ACCOUNT_2_PQ).unwrap(),
+        Some((2, "pq_transparent"))
+    );
+}
+
+#[tokio::test]
+async fn post_quantum_payments_wait_for_the_accounts_address_at_admission() {
+    let (state, _dir) = offline_state();
+    let error = |response: &Value| {
+        response["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .to_owned()
+    };
+    for (path, body) in [
+        (
+            "/api/v1/send",
+            json!({"from_account": 1, "to_account": 2, "source_pool": "ironwood",
+                "destination_pool": "pq_transparent", "amount_zatoshi": 100_000,
+                "idempotency_key": "pq-before-nu8-send"}),
+        ),
+        (
+            "/api/v1/send",
+            json!({"from_account": 2, "to_account": 3, "source_pool": "pq_transparent",
+                "destination_pool": "ironwood", "amount_zatoshi": 100_000,
+                "idempotency_key": "pq-before-nu8-spend"}),
+        ),
+        (
+            "/api/v1/faucet",
+            json!({"account_id": 2, "pool": "pq_transparent", "amount_zatoshi": 100_000,
+                "idempotency_key": "pq-before-nu8-faucet"}),
+        ),
+        (
+            "/api/v1/faucet/address",
+            json!({"address": ACCOUNT_2_PQ, "amount_zatoshi": 100_000,
+                "idempotency_key": "pq-before-nu8-address"}),
+        ),
+    ] {
+        let (status, response) = api_request(&state, "POST", path, body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {response}");
+        assert!(
+            error(&response).contains("has no post-quantum transparent address yet"),
+            "{path}: {response}"
+        );
+    }
+    assert!(state.0.store.activities(10).unwrap().is_empty());
+    assert!(
+        state
+            .0
+            .store
+            .address_faucet_for_key("pq-before-nu8-address")
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn payment_uris_with_a_post_quantum_part_pay_one_recipient() {
+    let (state, _dir) = offline_state();
+    state
+        .0
+        .store
+        .record_pq_transparent_address(2, ACCOUNT_2_PQ)
+        .unwrap();
+    let account_3 = state.0.store.account(3).unwrap().unified_address;
+    let batch =
+        format!("zcash:?address={ACCOUNT_2_PQ}&amount=0.1&address.1={account_3}&amount.1=0.2");
+    for source_pool in ["ironwood", "pq_transparent"] {
+        let (status, response) = api_request(
+            &state,
+            "POST",
+            "/api/v1/send",
+            json!({"from_account": 1, "source_pool": source_pool, "uri": batch,
+                "idempotency_key": format!("pq-batch-{source_pool}")}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
+        assert_eq!(
+            response["error"]["message"],
+            "a post-quantum transparent payment pays exactly one recipient"
+        );
+    }
+    // A single post-quantum recipient still needs the sender's post-quantum address.
+    let (status, response) = api_request(
+        &state,
+        "POST",
+        "/api/v1/send",
+        json!({"from_account": 1, "source_pool": "ironwood",
+            "uri": format!("zcash:{ACCOUNT_2_PQ}?amount=0.1"),
+            "idempotency_key": "pq-single-uri-before-sync"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
+    assert!(
+        response["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Account 1 has no post-quantum transparent address yet"),
+        "{response}"
+    );
+    assert!(state.0.store.activities(10).unwrap().is_empty());
 }

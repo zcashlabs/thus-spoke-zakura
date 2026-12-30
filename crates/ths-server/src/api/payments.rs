@@ -81,6 +81,24 @@ pub(crate) async fn send(
             "choose a different account or a different destination pool",
         ));
     }
+    if state
+        .0
+        .store
+        .activity_for_key(&req.idempotency_key)?
+        .is_none()
+    {
+        let to_account = match recipient {
+            Recipient::Account(id) => Some(id),
+            Recipient::Address(_) => None,
+        };
+        require_pq_ready(
+            &state.0.store,
+            Some(req.from_account),
+            &req.source_pool,
+            to_account,
+            destination_pool,
+        )?;
+    }
     let pending = state.0.store.claim_transfer(
         req.from_account,
         recipient,
@@ -113,6 +131,15 @@ fn send_uri(store: &Store, req: &SendRequest, uri: &str) -> ApiResult<PaymentRes
     let outputs = send_uri_outputs(store, req.from_account, &req.source_pool, uri)?;
     let pending = match outputs.as_slice() {
         [output] => {
+            if store.activity_for_key(&req.idempotency_key)?.is_none() {
+                require_pq_ready(
+                    store,
+                    Some(req.from_account),
+                    &req.source_pool,
+                    output.to_account,
+                    &output.destination_pool,
+                )?;
+            }
             let recipient = match (output.to_account, output.to_address.as_deref()) {
                 (Some(id), _) => Recipient::Account(id),
                 (None, Some(address)) => Recipient::Address(address),
@@ -202,8 +229,9 @@ fn send_uri_outputs(
             let amount_zatoshi = payment.amount_zatoshi.ok_or_else(|| {
                 ApiError::bad_request("every payment in the URI must set an amount")
             })?;
-            require_non_dust_amount(amount_zatoshi, payment.destination_pool == "transparent")?;
+            require_non_dust_amount(amount_zatoshi, payment.destination_pool)?;
             parse_memo(payment.memo.as_deref(), payment.destination_pool)?;
+            require_memo_source(payment.memo.as_deref(), source_pool)?;
             if payment.to_account == Some(from_account) && payment.destination_pool == source_pool {
                 return Err(ApiError::bad_request(
                     "choose a different account or a different destination pool",
@@ -227,6 +255,17 @@ fn send_uri_outputs(
             })
         })
         .collect::<ApiResult<Vec<_>>>()?;
+    // The SDK builds a post-quantum payment for exactly one recipient.
+    if outputs.len() > 1
+        && (source_pool == "pq_transparent"
+            || outputs
+                .iter()
+                .any(|output| output.destination_pool == "pq_transparent"))
+    {
+        return Err(ApiError::bad_request(
+            "a post-quantum transparent payment pays exactly one recipient",
+        ));
+    }
     outputs.sort();
     Ok(outputs)
 }
@@ -264,7 +303,10 @@ fn resolve_uri_payment(store: &Store, payment: &Payment) -> ApiResult<PaymentUri
 fn development_account_for(store: &Store, address: &str) -> anyhow::Result<Option<u8>> {
     for id in 1..=USER_ACCOUNT_COUNT {
         let account = store.account(id)?;
-        if account.unified_address == address || account.transparent_address == address {
+        if account.unified_address == address
+            || account.transparent_address == address
+            || account.pq_transparent_address.as_deref() == Some(address)
+        {
             return Ok(Some(id));
         }
     }
@@ -333,14 +375,19 @@ pub(crate) async fn send_quote(
     require_user_account(req.from_account)?;
     require_pool(&req.source_pool, "source_pool")?;
     require_pool(&req.destination_pool, "destination_pool")?;
+    require_pq_ready(
+        &state.0.store,
+        Some(req.from_account),
+        &req.source_pool,
+        Some(req.from_account),
+        &req.destination_pool,
+    )?;
     // The fee depends only on the destination's receiver kinds, which every
     // account shares, so the source account's own address quotes the same fee.
     let destination = state.0.store.account(req.from_account)?;
-    let address = if req.destination_pool == "transparent" {
-        destination.transparent_address
-    } else {
-        destination.unified_address
-    };
+    let address = destination
+        .address_for_pool(&req.destination_pool)
+        .map_err(|error| ApiError::bad_request(format!("{error:#}")))?;
     let mut quote = state
         .0
         .wallet
@@ -377,7 +424,21 @@ pub(crate) async fn faucet(
         return Err(ApiError::bad_request("amount must be greater than zero"));
     }
     require_pool(&req.pool, "pool")?;
-    require_non_dust_amount(req.amount_zatoshi, req.pool == "transparent")?;
+    require_non_dust_amount(req.amount_zatoshi, &req.pool)?;
+    if state
+        .0
+        .store
+        .activity_for_key(&req.idempotency_key)?
+        .is_none()
+    {
+        require_pq_ready(
+            &state.0.store,
+            None,
+            "ironwood",
+            Some(req.account_id),
+            &req.pool,
+        )?;
+    }
     let pending = state.0.store.claim_faucet(
         req.account_id,
         &req.pool,
@@ -442,6 +503,7 @@ pub(crate) async fn parse_faucet_address(
 fn faucet_destination_pool(address: &Address) -> Option<&'static str> {
     match address {
         Address::Transparent(_) => Some("transparent"),
+        Address::Unified(unified) if is_pq_only(unified) => Some("pq_transparent"),
         Address::Unified(unified) if unified.has_orchard() => Some("ironwood"),
         Address::Unified(unified) if unified.has_sapling() => None,
         Address::Unified(unified) if unified.has_transparent() => Some("transparent"),
@@ -473,6 +535,9 @@ fn internal_faucet_destination(
         }
         if account.unified_address == address {
             return Ok(Some((account.id, "ironwood")));
+        }
+        if account.pq_transparent_address.as_deref() == Some(address) {
+            return Ok(Some((account.id, "pq_transparent")));
         }
     }
     Ok(None)
@@ -540,6 +605,10 @@ fn stored_address_faucet(
     let (address, pool) = match activity.destination_pool.as_str() {
         "transparent" => (account.transparent_address, "transparent"),
         "ironwood" => (account.unified_address, "ironwood"),
+        "pq_transparent" => (
+            account.address_for_pool("pq_transparent")?,
+            "pq_transparent",
+        ),
         pool => anyhow::bail!("faucet has unsupported destination pool {pool}"),
     };
     faucet_address_response(address, pool, activity).map(Some)
@@ -613,7 +682,12 @@ pub(crate) async fn faucet_address(
         .is_some();
     if !existing_external_claim {
         let pool = require_faucet_destination_pool(&address)?;
-        require_non_dust_amount(req.amount_zatoshi, pool == "transparent")?;
+        require_non_dust_amount(req.amount_zatoshi, pool)?;
+        if pool == "pq_transparent" {
+            // Every account is discovered in the same pass, so Account 1's address
+            // shows that NU8 is active and the treasury can pay a post-quantum address.
+            require_pq_address(&state.0.store, 1)?;
+        }
     }
     let destination = if existing_external_claim {
         None
@@ -648,26 +722,74 @@ pub(crate) fn require_key(key: &str) -> ApiResult<()> {
     validate_idempotency_key(key).map_err(ApiError::bad_request)
 }
 
-fn require_non_dust_amount(amount_zatoshi: u64, transparent: bool) -> ApiResult<()> {
-    // Zakura's standard P2PKH and P2SH outputs both have a 54-zatoshi dust threshold.
-    if transparent && amount_zatoshi < 54 {
-        return Err(ApiError::bad_request(
+fn require_non_dust_amount(amount_zatoshi: u64, pool: &str) -> ApiResult<()> {
+    // Zakura's standard P2PKH and P2SH outputs both have a 54-zatoshi dust threshold,
+    // and a 42-byte post-quantum output (ZIP 273) has a 57-zatoshi one.
+    match pool {
+        "transparent" if amount_zatoshi < 54 => Err(ApiError::bad_request(
             "transparent outputs must be at least 54 zatoshi",
+        )),
+        "pq_transparent" if amount_zatoshi < 57 => Err(ApiError::bad_request(
+            "post-quantum transparent outputs must be at least 57 zatoshi",
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// Refuses a payment that spends or pays an account's post-quantum transparent pool
+/// before the account has a post-quantum address, which the wallet issues once NU8
+/// is active and it has discovered the account's Bonsai key. Without this, the
+/// payment would be claimed and then wait in `preparing`.
+fn require_pq_address(store: &Store, account_id: u8) -> ApiResult<()> {
+    let account = store.account(account_id)?;
+    if account.pq_transparent_address.is_none() {
+        return Err(ApiError::bad_request(format!(
+            "{} has no post-quantum transparent address yet; NU8 must be active and the \
+             wallet synchronized",
+            account.name
+        )));
+    }
+    Ok(())
+}
+
+/// Refuses a post-quantum payment that could never be prepared. The SDK does not fund a
+/// post-quantum output from transparent coins, and the accounts need their post-quantum
+/// addresses: its source account for a
+/// post-quantum source or destination (the SDK discovers the paying account's keys
+/// first), and its destination account for a post-quantum destination.
+fn require_pq_ready(
+    store: &Store,
+    from_account: Option<u8>,
+    source_pool: &str,
+    to_account: Option<u8>,
+    destination_pool: &str,
+) -> ApiResult<()> {
+    let pq_source = source_pool == "pq_transparent";
+    let pq_destination = destination_pool == "pq_transparent";
+    if pq_destination && source_pool == "transparent" {
+        return Err(ApiError::bad_request(
+            "transparent coins cannot pay the pq_transparent pool; send them to ironwood first",
         ));
+    }
+    if let Some(from) = from_account.filter(|_| pq_source || pq_destination) {
+        require_pq_address(store, from)?;
+    }
+    if let Some(to) = to_account.filter(|_| pq_destination) {
+        require_pq_address(store, to)?;
     }
     Ok(())
 }
 
 fn require_pool(pool: &str, field: &str) -> ApiResult<()> {
     match pool {
-        "transparent" | "ironwood" => Ok(()),
+        "transparent" | "ironwood" | "pq_transparent" => Ok(()),
         // NU6.3 is active from block 1, so the Orchard pool can neither receive
         // nor hold funds on this chain.
         "orchard" => Err(ApiError::bad_request(format!(
             "{field} orchard is unavailable: NU6.3 is active and Orchard no longer accepts deposits; use ironwood"
         ))),
         _ => Err(ApiError::bad_request(format!(
-            "{field} must be transparent or ironwood"
+            "{field} must be transparent, ironwood or pq_transparent"
         ))),
     }
 }
@@ -710,8 +832,9 @@ fn validate_send(req: &SendRequest) -> ApiResult<(Recipient<'_>, Option<MemoByte
             "amount_zatoshi must be between 1 and {MAX_MONEY}"
         )));
     }
-    require_non_dust_amount(amount_zatoshi, destination_pool == "transparent")?;
+    require_non_dust_amount(amount_zatoshi, destination_pool)?;
     let memo = parse_memo(req.memo.as_deref(), destination_pool)?;
+    require_memo_source(req.memo.as_deref(), &req.source_pool)?;
     Ok((recipient, memo))
 }
 
@@ -736,6 +859,17 @@ fn parse_memo(memo: Option<&str>, destination_pool: &str) -> ApiResult<Option<Me
         .map_err(|error| ApiError::bad_request(format!("invalid memo: {error}")))
 }
 
+/// The SDK builds a payment from post-quantum coins without a memo, even when it pays
+/// Ironwood. Admitting one would leave it in `preparing`, where it can never be built.
+fn require_memo_source(memo: Option<&str>, source_pool: &str) -> ApiResult<()> {
+    if memo.is_some() && source_pool == "pq_transparent" {
+        return Err(ApiError::bad_request(
+            "a payment from the pq_transparent pool cannot carry a memo",
+        ));
+    }
+    Ok(())
+}
+
 fn require_user_account(id: u8) -> ApiResult<()> {
     if (1..=USER_ACCOUNT_COUNT).contains(&id) {
         Ok(())
@@ -756,11 +890,18 @@ fn require_faucet_address(value: &str) -> ApiResult<Address> {
     }
 }
 
+/// A `tu` address whose only payable receiver is post-quantum (NU8, ZIP 273). One
+/// that also has an Orchard receiver is paid into Ironwood, which senders prefer.
+fn is_pq_only(address: &zcash_keys::address::UnifiedAddress) -> bool {
+    address.has_pq_transparent() && !address.has_orchard() && !address.has_sapling()
+}
+
 /// Returns the pool a payment to `value` lands in. Ironwood shares the Orchard
 /// receiver, so a unified address needs one to receive shielded funds.
 fn require_send_address(value: &str) -> ApiResult<&'static str> {
     match Address::decode(&regtest_network(), value) {
         Some(Address::Unified(address)) if address.has_orchard() => Ok("ironwood"),
+        Some(Address::Unified(address)) if is_pq_only(&address) => Ok("pq_transparent"),
         Some(Address::Transparent(_)) => Ok("transparent"),
         Some(Address::Unified(_)) => Err(ApiError::bad_request(
             "unified destination must include an Ironwood receiver",
