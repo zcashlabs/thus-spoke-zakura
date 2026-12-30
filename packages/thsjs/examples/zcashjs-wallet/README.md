@@ -16,8 +16,9 @@ your app.
 
 ## Run
 
-Use Node 22.23.4 for ZcashJS 2.0.1, which `npm ci` installs from npm, and a THS
-release with NU8 and the native runtime installed. From the repository root:
+Use Node 22.23.4 for ZcashJS 2.0.1, which `npm ci` installs from npm, and THS
+newer than v0.5.1, which lacks NU8, with the native runtime installed. From the
+repository root:
 
 ```sh
 npm ci --prefix packages/thsjs && npm run build --prefix packages/thsjs

@@ -7,9 +7,9 @@ three-block anchor depth, the same 1,000,000-zatoshi payment becomes spendable
 at four confirmations. Rolling back one block returns it to three confirmations:
 it is still mined, but no longer spendable.
 
-ZcashJS 0.1.2 can retain the previous spendable balance when a rollback only
-shortens the same branch. For this disposable demo, the script restores the same
-account in a fresh memory wallet and scans from its saved birthday after rollback.
+When a rollback only shortens the chain, `wallet.sync()` can't tell it from a
+lagging server and keeps the previous spendable balance. The script calls
+`wallet.rewind({ height })` with the new tip height before syncing again.
 
 Use a matching THS launcher and [native runtime bundle](../../../../RELEASING.md#native-runtime-contract)
 with the default Regtest schedule: all upgrades from Overwinter through NU8
@@ -38,5 +38,5 @@ mining, reorg, rollback, and cleanup after success, failure and cancellation.
 It also kills test workers with SIGTERM and SIGKILL, checks all four sandbox
 ports using TCP, and verifies that an independent instance still works.
 It writes results under `packages/thsjs/.cache/zcashjs/`. It intentionally runs
-outside the normal package suite because it needs real node binaries and a
-built wallet SDK. The package itself has no ZcashJS dependency.
+outside the normal package suite because it needs real node binaries and the
+ZcashJS wallet SDK. The package itself has no ZcashJS dependency.
