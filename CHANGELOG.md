@@ -6,7 +6,7 @@ For earlier releases, see [GitHub Releases](https://github.com/zcashlabs/thus-sp
 
 ## v0.6.0
 
-![Thus Spoke Zakura v0.6.0 release artwork](docs/images/release.svg)
+![Thus Spoke Zakura v0.6.0 release artwork](https://raw.githubusercontent.com/zcashlabs/thus-spoke-zakura/v0.6.0/docs/images/release.svg)
 
 Local chains now run NU8 with post-quantum transparent payments, one embedded
 ztreamer process replaces the separate Zakura node and lightwalletd, and

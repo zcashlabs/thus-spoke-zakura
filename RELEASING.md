@@ -17,13 +17,11 @@ workflows must not weaken repository policy.
 1. Update `[workspace.package].version` in `Cargo.toml` and commit it through a
    reviewed pull request. In the same pull request, add the `CHANGELOG.md`
    section and change the version on the `VERSION` line of
-   `docs/images/release.svg`, the artwork every release shares. Link the new
-   section to it with a relative path, and pin the previous section's link to
-   its own tag so those notes keep their version. For example, when adding
-   `v0.7.0`:
+   `docs/images/release.svg`, the artwork every release shares. Link it at the
+   release tag so earlier notes keep their own version; the image appears once
+   the tag is pushed:
 
    ```markdown
-   ![Thus Spoke Zakura v0.7.0 release artwork](docs/images/release.svg)
    ![Thus Spoke Zakura v0.6.0 release artwork](https://raw.githubusercontent.com/zcashlabs/thus-spoke-zakura/v0.6.0/docs/images/release.svg)
    ```
 
