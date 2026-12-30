@@ -38,6 +38,10 @@ dashboard flow, see [Chapter 4](using-the-dashboard.md).
   subcommands) or the node (`rpc`) require a running environment. Start one
   first with `ths` (or `ths --name <NAME>`).
   `stop` and `reset --force` can remove resources left by an interrupted run.
+- Commands that only read (`list`, `status`, `endpoints`, `wait`, `doctor`,
+  `tx`, `block`, and `wallet balances`, `activity`, `tx` and `quote`) stop
+  quietly if the reader closes the pipe, as in `ths list | head -1`. Other
+  commands are not ended by the signal and report the broken pipe as an error.
 
 ---
 
