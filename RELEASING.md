@@ -15,7 +15,18 @@ workflows must not weaken repository policy.
 ## Prepare a release
 
 1. Update `[workspace.package].version` in `Cargo.toml` and commit it through a
-   reviewed pull request.
+   reviewed pull request. In the same pull request, add the `CHANGELOG.md`
+   section and its artwork: change the version on the `VERSION` line of
+   `docs/images/release.svg`, then export it with Chrome or Chromium:
+
+   ```console
+   chrome --headless --hide-scrollbars --window-size=1280,640 \
+     --screenshot="$PWD/docs/images/release-v0.6.0.png" \
+     "file://$PWD/docs/images/release.svg"
+   ```
+
+   Link the exported PNG from the changelog, not the shared SVG, so earlier
+   release notes keep their own version.
 2. Run the `Release candidate` workflow manually. This is a dry run: it tests
    and builds every launcher, native runtime, and image target but pushes nothing.
 3. From the final commit on `main`, create and push the matching signed or
