@@ -15,8 +15,9 @@ ztreamer process replaces the separate Zakura node and lightwalletd, and
 ### Action required
 
 - **Recreate instances:** The wallet moves to Zakura Common 7.0.1-rc.3 and
-  backend/SQLite 0.2.0-rc.12, for NU8. Stop and start each instance after
-  updating. [#486](https://github.com/zcashlabs/thus-spoke-zakura/pull/486)
+  backend/SQLite 0.2.0-rc.14, for NU8. Stop and start each instance after
+  updating. [#486](https://github.com/zcashlabs/thus-spoke-zakura/pull/486),
+  [#490](https://github.com/zcashlabs/thus-spoke-zakura/pull/490)
 
 ### New
 
@@ -45,6 +46,9 @@ ztreamer process replaces the separate Zakura node and lightwalletd, and
   `ztreamer` 0.4.4 process. Native bundles ship `ztreamerd` instead of `zakurad`
   and `lightwalletd`, and Docker runs two containers instead of three. Endpoints,
   `THS_*` variables, and `ths logs lightwalletd` are unchanged. [#479](https://github.com/zcashlabs/thus-spoke-zakura/pull/479)
+- **Dependencies:** Refreshed crates clear 15 of 16 `cargo audit` findings. The
+  remaining one, in `rusqlite` 0.37, waits on the wallet crates.
+  [#490](https://github.com/zcashlabs/thus-spoke-zakura/pull/490)
 
 ### Fixes
 
