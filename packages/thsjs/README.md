@@ -128,8 +128,8 @@ CLI fixtures. They also pack the package, install it into a temporary consumer
 without ZcashJS or build tools, exercise its API, compile a typed consumer, and
 reject browser imports. No Docker or real node is needed for this suite.
 
-The opt-in [ZcashJS integration](https://github.com/zcashlabs/thus-spoke-zakura/tree/main/packages/thsjs/integration/zcashjs) uses separately
-installed package archives and a real native runtime. It covers an external
+The opt-in [ZcashJS integration](https://github.com/zcashlabs/thus-spoke-zakura/tree/main/packages/thsjs/integration/zcashjs) uses a
+packed thsjs archive, ZcashJS from npm and a real native runtime. It covers an external
 wallet, exact funding and replay, payment submission, mining, reorg, rollback,
 and cleanup after passing, failing and cancelled tests. It also terminates
 JavaScript workers and verifies that all four sandbox ports close while an

@@ -57,12 +57,69 @@ pub(super) async fn decode(ApiJson(request): ApiJson<DecodeRequest>) -> ApiResul
         },
     );
 
+    // NU8's v7 transactions keep post-quantum inputs and outputs beside the legacy
+    // transparent ones. A post-quantum output's outpoint index continues after the
+    // legacy outputs (ZIP 273).
+    let legacy_outputs = outputs.len();
+    let (pq_inputs, pq_outputs): (Vec<_>, Vec<_>) = tx.pq_parts().map_or_else(
+        || (Vec::new(), Vec::new()),
+        |parts| {
+            (
+                parts
+                    .inputs()
+                    .iter()
+                    .map(|input| {
+                        json!({
+                            "txid": input.prevout().txid().to_string(),
+                            "vout": input.prevout().n(),
+                        })
+                    })
+                    .collect(),
+                parts
+                    .outputs()
+                    .iter()
+                    .enumerate()
+                    .map(|(j, output)| {
+                        json!({
+                            "vout": legacy_outputs + j,
+                            "value_zatoshi": output.value().into_u64(),
+                            "format": output.format(),
+                            "scheme": output.scheme(),
+                            "commitment": hex::encode(output.commitment()),
+                        })
+                    })
+                    .collect(),
+            )
+        },
+    );
+    // v7 transactions state their fee and the amount they remove from circulation
+    // (ZIPs 2002 and 233); earlier versions leave the fee implicit in their inputs.
+    let v7 = tx.v7_fields().map(|fields| {
+        let coinbase = fields.coinbase_bundle.as_ref();
+        json!({
+            "fee_zatoshi": (!tx.is_coinbase()).then(|| -i64::from(fields.value_deltas.fee)),
+            "nsm_zatoshi": -i64::from(fields.value_deltas.nsm),
+            "coinbase": coinbase.map(|bundle| json!({
+                "block_height": u32::from(bundle.block_height()),
+                "block_subsidy_zatoshi": bundle.block_subsidy().into_u64(),
+                "lockbox_deposits": bundle
+                    .lockbox_deposits()
+                    .iter()
+                    .map(|deposit| json!({
+                        "lockbox_id": deposit.lockbox_id.id(),
+                        "value_zatoshi": deposit.value.into_u64(),
+                    }))
+                    .collect::<Vec<_>>(),
+            })),
+        })
+    });
+
     let sprout = tx.sprout_bundle();
     let sapling = tx.sapling_bundle();
     let orchard = tx.orchard_bundle();
     let ironwood = tx.ironwood_bundle();
     let version = tx.version();
-    let branch_id = matches!(version, TxVersion::V5 | TxVersion::V6)
+    let branch_id = matches!(version, TxVersion::V5 | TxVersion::V6 | TxVersion::V7)
         .then(|| format!("0x{:08x}", u32::from(tx.consensus_branch_id())));
 
     Ok(Json(json!({
@@ -72,6 +129,9 @@ pub(super) async fn decode(ApiJson(request): ApiJson<DecodeRequest>) -> ApiResul
         "expiry_height": u32::from(tx.expiry_height()),
         "transparent_inputs": inputs,
         "transparent_outputs": outputs,
+        "pq_transparent_inputs": pq_inputs,
+        "pq_transparent_outputs": pq_outputs,
+        "v7": v7,
         "shielded_action_counts": {
             "sprout_joinsplits": sprout.map_or(0, |bundle| bundle.joinsplits.len()),
             "sapling_spends": sapling.map_or(0, |bundle| bundle.shielded_spends().len()),

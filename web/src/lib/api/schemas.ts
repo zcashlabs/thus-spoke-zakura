@@ -21,7 +21,8 @@ const signedZatoshi = z
   .int()
   .transform((value) => BigInt(value));
 
-export const poolSchema = z.enum(['transparent', 'ironwood']);
+/** `pq_transparent` holds NU8 post-quantum transparent coins, locked to a Bonsai key. */
+export const poolSchema = z.enum(['transparent', 'ironwood', 'pq_transparent']);
 export type Pool = z.infer<typeof poolSchema>;
 
 export const accountSchema = z.object({
@@ -32,6 +33,13 @@ export const accountSchema = z.object({
   unified_full_viewing_key: z.string().optional(),
   transparent_zatoshi: zatoshi,
   ironwood_zatoshi: zatoshi,
+  /**
+   * The NU8 post-quantum transparent (Bonsai) `tu` address. Null until NU8 is
+   * active and the wallet has discovered the account's key; absent on servers
+   * without NU8 support.
+   */
+  pq_transparent_address: z.string().nullable().default(null),
+  pq_transparent_zatoshi: zatoshi.default(0n),
 });
 export type Account = z.infer<typeof accountSchema>;
 
@@ -186,6 +194,8 @@ export const statusSchema = z.object({
   wallet_sync: walletSyncSchema.optional(),
   // Optional so a dashboard built before #450 still loads; absent on older servers.
   nu7_activation_height: z.number().int().nonnegative().optional(),
+  // Null when the chain never activates NU8; absent on servers without NU8 support.
+  nu8_activation_height: z.number().int().nonnegative().nullable().optional(),
 });
 export type Status = z.infer<typeof statusSchema>;
 
@@ -275,6 +285,32 @@ const txOutputsSchema = z
     message: 'transaction output indices must be unique',
   });
 
+/**
+ * A post-quantum transparent input of a v7 transaction (NU8). The explorer
+ * copies the spent output's value and address when it can resolve it.
+ */
+export const pqInputSchema = z.looseObject({
+  txid: z.string(),
+  vout: z.number().int().nonnegative(),
+  valueZat: z.number().int().optional(),
+  address: z.string().optional(),
+});
+export type PqInput = z.infer<typeof pqInputSchema>;
+
+/**
+ * A post-quantum transparent output. It has no script, only a commitment to
+ * the script that may spend it; `n` continues after the legacy outputs. The
+ * explorer adds the `tu` address that a Bonsai commitment encodes.
+ */
+export const pqOutputSchema = z.looseObject({
+  n: z.number().int().nonnegative(),
+  valueZat: z.number().int().optional(),
+  parameterSet: z.string().optional(),
+  commitment: z.string().optional(),
+  address: z.string().optional(),
+});
+export type PqOutput = z.infer<typeof pqOutputSchema>;
+
 export const transactionSchema = z.looseObject({
   txid: z.string(),
   transparent_inputs_complete: z.boolean().optional(),
@@ -311,6 +347,27 @@ export const transactionSchema = z.looseObject({
     })
     .optional(),
   valueBalanceZat: z.number().optional(),
+  /** Post-quantum transparent inputs and outputs (NU8), absent when there are none. */
+  pqvin: z.array(pqInputSchema).optional(),
+  pqvout: z.array(pqOutputSchema).optional(),
+  /**
+   * A v7 coinbase (NU8) has no transparent inputs; its coinbase bundle marks it
+   * instead.
+   */
+  coinbase: z.looseObject({ blockHeight: z.number().int().optional() }).optional(),
+  /**
+   * Each v7 bundle's net change to the transparent transaction value pool.
+   * Bundle type 5 is the fee bundle (ZIP 2002): its delta is the negated fee.
+   */
+  valuePoolDeltas: z
+    .array(
+      z.looseObject({
+        bundleType: z.number().int(),
+        bundleVariant: z.number().int(),
+        valueZat: z.number().int(),
+      }),
+    )
+    .optional(),
   version: z.number().optional(),
   versiongroupid: z.string().optional(),
   expiryheight: z.number().int().optional(),

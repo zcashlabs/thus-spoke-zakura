@@ -148,7 +148,7 @@ live integration verifies shutdown by requiring connection refusal on all
 four TCP ports; an HTTP error or a timeout is not evidence that a service stopped.
 
 The opt-in ZcashJS consumer under `packages/thsjs/integration/zcashjs` runs
-against real native services and a separately built SDK archive. Follow its
+against real native services and a separately installed SDK. Follow its
 README for setup. ZcashJS is only a test consumer: neither its source nor its
 runtime belongs in the published THS package. Package publication is separate
 from THS's binary releases; this change does not add an npm publishing job.

@@ -128,7 +128,8 @@ impl RealWallet {
                 if let Some(raw) = raw {
                     let bytes = hex::decode(raw).context("invalid treasury transaction hex")?;
                     let tx = Transaction::read(&bytes[..], BranchId::for_height(&regtest_network(), height.into()))?;
-                    let bundle = tx.transparent_bundle().filter(|bundle| bundle.is_coinbase()).context("treasury discovery requires a coinbase transaction")?;
+                    anyhow::ensure!(tx.is_coinbase(), "treasury discovery requires a coinbase transaction");
+                    let bundle = tx.transparent_bundle().context("coinbase does not pay the configured treasury receiver")?;
                     let treasury_indices = bundle.vout.iter().enumerate().filter_map(|(index, output)| {
                         output.recipient_address().filter(|address| address.encode(&regtest_network()) == expected.receiver).map(|_| index as u32)
                     }).collect::<Vec<_>>();

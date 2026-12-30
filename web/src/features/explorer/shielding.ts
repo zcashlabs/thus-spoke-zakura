@@ -34,7 +34,12 @@ export function summariseShielding(tx: Transaction): ShieldingSummary {
   const saplingOutputs = tx.vShieldedOutput.length;
 
   const shieldedPresent = shieldedActions > 0 || saplingSpends > 0 || saplingOutputs > 0;
-  const transparentPresent = transparentInputs > 0 || transparentOutputs > 0;
+  // Post-quantum (NU8) inputs and outputs are as public as transparent ones.
+  const transparentPresent =
+    transparentInputs > 0 ||
+    transparentOutputs > 0 ||
+    (tx.pqvin?.length ?? 0) > 0 ||
+    (tx.pqvout?.length ?? 0) > 0;
   const publicValues: ShieldingSummary['publicValues'] = [];
   if (ironwoodActions > 0 || tx.ironwood?.valueBalanceZat) {
     publicValues.push({ pool: 'Ironwood', zatoshi: tx.ironwood?.valueBalanceZat ?? null });
@@ -68,9 +73,26 @@ export function summariseShielding(tx: Transaction): ShieldingSummary {
 export type FeeDisclosure =
   { kind: 'known'; zatoshi: bigint } | { kind: 'unknown'; reason: string } | { kind: 'coinbase' };
 
-/** The fee is the transparent input total minus outputs plus each pool's signed value balance. */
+/** The ZIP 248 bundle type of the fee bundle, whose delta is the negated fee (ZIP 2002). */
+const FEE_BUNDLE_TYPE = 5;
+
+/**
+ * A v7 transaction states its fee; for earlier versions it is the transparent
+ * input total minus outputs plus each pool's signed value balance.
+ */
 export function transactionFee(tx: Transaction): FeeDisclosure {
-  if (tx.vin.some((input) => input.coinbase !== undefined)) return { kind: 'coinbase' };
+  if (tx.coinbase !== undefined || tx.vin.some((input) => input.coinbase !== undefined)) {
+    return { kind: 'coinbase' };
+  }
+  const explicit = tx.valuePoolDeltas?.find(
+    (delta) => delta.bundleType === FEE_BUNDLE_TYPE && delta.bundleVariant === 0,
+  );
+  if (explicit !== undefined && Number.isSafeInteger(explicit.valueZat)) {
+    return { kind: 'known', zatoshi: -BigInt(explicit.valueZat) };
+  }
+  if (tx.pqvin?.length) {
+    return { kind: 'unknown', reason: 'A post-quantum input value is unavailable.' };
+  }
   if (tx.vjoinsplit?.length) {
     return { kind: 'unknown', reason: 'Legacy JoinSplit values are not available in this view.' };
   }

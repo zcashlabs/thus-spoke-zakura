@@ -36,6 +36,45 @@ function inputKey(input: TxInput, index: number): string {
     : String(index);
 }
 
+/**
+ * Post-quantum (NU8) inputs and outputs. They are as public as transparent ones,
+ * but each is locked to a Bonsai key's script commitment rather than a script.
+ */
+function PostQuantumRows({
+  eyebrow,
+  rows,
+  accounts,
+}: {
+  eyebrow: string;
+  rows: { key: string; n: number; address?: string; to?: string; valueZat?: number }[];
+  accounts: Account[] | undefined;
+}) {
+  const noun = eyebrow === 'POST-QUANTUM INPUTS' ? 'input' : 'output';
+  return (
+    <Panel
+      eyebrow={eyebrow}
+      title={`${rows.length} post-quantum transparent ${noun}${rows.length === 1 ? '' : 's'}`}
+    >
+      <DataTable columns={IO_COLUMNS}>
+        {rows.map((row, index) => (
+          <Row key={row.key} index={index} {...(row.to ? { to: row.to } : {})}>
+            <td className="text-ink-muted tabular-nums">{row.n}</td>
+            <td>
+              <span className="text-ink block truncate font-mono" title={row.address}>
+                {row.address ?? '—'}
+              </span>
+              {row.address && <AccountLabel accounts={accounts} address={row.address} />}
+            </td>
+            <NumCell className="font-semibold">
+              {row.valueZat === undefined ? '—' : formatZecAmount(BigInt(row.valueZat))}
+            </NumCell>
+          </Row>
+        ))}
+      </DataTable>
+    </Panel>
+  );
+}
+
 function PublicInputs({ vin, accounts }: { vin: TxInput[]; accounts: Account[] | undefined }) {
   // The server attempts to resolve every prevout before it hands the transaction
   // over, so refetching previous transactions here would repeat that work — and
@@ -124,6 +163,8 @@ export function TransactionDetail() {
   const confirmations = tx.confirmations ?? 0;
   const transparentInputsComplete = tx.transparent_inputs_complete !== false;
   const decrypting = decryptedTxid === tx.txid;
+  const pqInputs = tx.pqvin ?? [];
+  const pqOutputs = tx.pqvout ?? [];
 
   return (
     <div className="grid gap-4">
@@ -250,6 +291,10 @@ export function TransactionDetail() {
           )}
           <DataRow label="Transparent inputs">{shielding.transparentInputs}</DataRow>
           <DataRow label="Transparent outputs">{shielding.transparentOutputs}</DataRow>
+          {pqInputs.length > 0 && <DataRow label="Post-quantum inputs">{pqInputs.length}</DataRow>}
+          {pqOutputs.length > 0 && (
+            <DataRow label="Post-quantum outputs">{pqOutputs.length}</DataRow>
+          )}
           <DataRow label="Fee">
             {fee.kind === 'coinbase'
               ? 'No fee (coinbase)'
@@ -272,6 +317,20 @@ export function TransactionDetail() {
       </Panel>
 
       {tx.vin.length > 0 && <PublicInputs vin={tx.vin} accounts={accounts.data} />}
+
+      {pqInputs.length > 0 && (
+        <PostQuantumRows
+          eyebrow="POST-QUANTUM INPUTS"
+          accounts={accounts.data}
+          rows={pqInputs.map((input, index) => ({
+            key: `${input.txid}:${input.vout}`,
+            n: index,
+            to: `/explorer/tx/${input.txid}`,
+            ...(input.address === undefined ? {} : { address: input.address }),
+            ...(input.valueZat === undefined ? {} : { valueZat: input.valueZat }),
+          }))}
+        />
+      )}
 
       {tx.vout.length > 0 && (
         <Panel
@@ -309,6 +368,19 @@ export function TransactionDetail() {
             })}
           </DataTable>
         </Panel>
+      )}
+
+      {pqOutputs.length > 0 && (
+        <PostQuantumRows
+          eyebrow="POST-QUANTUM OUTPUTS"
+          accounts={accounts.data}
+          rows={pqOutputs.map((output) => ({
+            key: String(output.n),
+            n: output.n,
+            ...(output.address === undefined ? {} : { address: output.address }),
+            ...(output.valueZat === undefined ? {} : { valueZat: output.valueZat }),
+          }))}
+        />
       )}
 
       <Panel eyebrow="DETAILS" title="Transaction header">

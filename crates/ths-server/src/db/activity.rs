@@ -583,10 +583,10 @@ fn new_activity(
     }
 }
 fn validate_pool(pool: &str) -> Result<()> {
-    if matches!(pool, "transparent" | "ironwood") {
+    if matches!(pool, "transparent" | "ironwood" | "pq_transparent") {
         Ok(())
     } else {
-        bail!("pool must be transparent or ironwood")
+        bail!("pool must be transparent, ironwood or pq_transparent")
     }
 }
 

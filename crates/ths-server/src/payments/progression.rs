@@ -524,8 +524,9 @@ pub(crate) async fn prepare_activity_intent(
                     .context("faucet omitted destination account")?,
             )?;
             let address = match activity.destination_pool.as_str() {
-                "transparent" => destination.transparent_address,
-                "ironwood" => destination.unified_address,
+                pool @ ("transparent" | "ironwood" | "pq_transparent") => {
+                    destination.address_for_pool(pool)?
+                }
                 pool => anyhow::bail!("faucet has unsupported destination pool {pool}"),
             };
             let _replenishment = attempt.lock(&state.0.treasury_replenishment).await?;
@@ -592,8 +593,9 @@ fn send_payment(
     } else {
         let account = store.account(to_account.context("send omitted destination")?)?;
         match destination_pool {
-            "transparent" => account.transparent_address,
-            "ironwood" => account.unified_address,
+            pool @ ("transparent" | "ironwood" | "pq_transparent") => {
+                account.address_for_pool(pool)?
+            }
             pool => anyhow::bail!("send has unsupported destination pool {pool}"),
         }
     };

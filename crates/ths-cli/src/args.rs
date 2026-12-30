@@ -72,6 +72,14 @@ pub(crate) enum Command {
             value_parser = clap::value_parser!(u32).range(1..)
         )]
         nu7_height: u32,
+        /// Activate NU8 at this block height, no lower than the NU7 height
+        /// [default: the NU7 height]. Fixed for the life of the instance.
+        #[arg(
+            long,
+            value_name = "HEIGHT",
+            value_parser = clap::value_parser!(u32).range(1..)
+        )]
+        nu8_height: Option<u32>,
     },
     /// Wait until an existing environment is settled.
     Wait {
@@ -414,6 +422,9 @@ impl CompletionShell {
 pub(crate) enum Pool {
     Ironwood,
     Transparent,
+    /// NU8 post-quantum transparent coins, locked to a Bonsai key.
+    #[value(name = "pq_transparent")]
+    PqTransparent,
 }
 
 impl Pool {
@@ -421,6 +432,7 @@ impl Pool {
         match self {
             Pool::Ironwood => "ironwood",
             Pool::Transparent => "transparent",
+            Pool::PqTransparent => "pq_transparent",
         }
     }
 }

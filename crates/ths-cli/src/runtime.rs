@@ -78,6 +78,43 @@ pub struct Runtime {
 /// after creation.
 pub(crate) const DEFAULT_NU7_ACTIVATION_HEIGHT: u32 = 1;
 
+/// The upgrade heights `ths start` selects for a new instance. NU8 activates
+/// with NU7 unless `--nu8-height` selects a later block; the server's `init`
+/// applies that default and stores both heights with the instance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ActivationHeights {
+    pub(crate) nu7: u32,
+    pub(crate) nu8: Option<u32>,
+}
+
+impl ActivationHeights {
+    pub(crate) const DEFAULT: Self = Self {
+        nu7: DEFAULT_NU7_ACTIVATION_HEIGHT,
+        nu8: None,
+    };
+
+    /// Refuses NU8 before NU7 here, so the launcher fails before it allocates
+    /// any resource rather than when the server's `init` rejects the schedule.
+    pub(crate) fn new(nu7: u32, nu8: Option<u32>) -> Result<Self> {
+        if let Some(nu8) = nu8 {
+            anyhow::ensure!(
+                nu8 >= nu7,
+                "--nu8-height {nu8} must not be below the NU7 activation height {nu7}"
+            );
+        }
+        Ok(Self { nu7, nu8 })
+    }
+
+    /// The `ths-server init` arguments that select these heights.
+    pub(crate) fn init_args(self) -> Vec<String> {
+        let mut args = vec!["--nu7-height".into(), self.nu7.to_string()];
+        if let Some(nu8) = self.nu8 {
+            args.extend(["--nu8-height".into(), nu8.to_string()]);
+        }
+        args
+    }
+}
+
 /// The mining mode selected for a new environment. The server owns the actual
 /// behavior; the launcher only validates the flags and forwards the choice.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -161,15 +198,13 @@ impl Runtime {
         if json {
             println!("{}", serde_json::to_string_pretty(&result)?);
         }
-        if let Ok(version) = docker {
-            if !json {
-                print_progress(
-                    diagnostics_to_stderr,
-                    format_args!("✓ Docker {version}\n✓ Config: {}", self.root.display()),
-                );
-            }
-        } else {
-            bail!("Docker is not reachable; start Docker Desktop or the Docker daemon");
+        let version =
+            docker.context("Docker is not reachable; start Docker Desktop or the Docker daemon")?;
+        if !json {
+            print_progress(
+                diagnostics_to_stderr,
+                format_args!("✓ Docker {version}\n✓ Config: {}", self.root.display()),
+            );
         }
         Ok(())
     }

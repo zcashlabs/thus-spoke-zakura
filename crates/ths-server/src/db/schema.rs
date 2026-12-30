@@ -7,38 +7,64 @@ impl Store {
         self.create_or_migrate().map(|_| ())
     }
 
-    /// Initializes the store for `init`. A new instance records
-    /// `nu7_activation_height`; an existing instance must already use it, because
-    /// its chain and wallet were built under the schedule it was created with.
-    pub fn initialize_instance(&self, nu7_activation_height: u32) -> Result<()> {
+    /// Initializes the store for `init`. A new instance records its upgrade
+    /// heights; an existing instance must already use them, because its chain and
+    /// wallet were built under the schedule it was created with. `nu8` is `None`
+    /// when the launcher did not choose a height, which activates NU8 with NU7.
+    pub fn initialize_instance(&self, nu7: u32, nu8: Option<u32>) -> Result<ActivationHeights> {
         let created = self.create_or_migrate()?;
         let db = self.0.lock().unwrap();
-        let stored = stored_nu7_activation_height(&db)?;
-        // Stores created before the height was configurable activated NU7 at height 1.
-        let existing = stored.or((!created).then_some(DEFAULT_NU7_ACTIVATION_HEIGHT));
-        if let Some(existing) = existing {
-            if existing != nu7_activation_height {
-                bail!(
-                    "this instance was created with NU7 activation height {existing} and cannot \
-                     change to {nu7_activation_height}; start a new instance to use another height"
-                );
-            }
-            if stored.is_some() {
-                return Ok(());
-            }
+        let stored = stored_activation_heights(&db)?;
+        // Stores created before the heights were configurable activated NU7 at height 1.
+        let existing_nu7 = stored
+            .nu7
+            .or((!created).then_some(DEFAULT_NU7_ACTIVATION_HEIGHT));
+        if let Some(existing) = existing_nu7
+            && existing != nu7
+        {
+            bail!(
+                "this instance was created with NU7 activation height {existing} and cannot \
+                 change to {nu7}; start a new instance to use another height"
+            );
         }
-        db.execute(
-            "INSERT INTO metadata(key, value) VALUES('nu7_activation_height', ?1)",
-            [nu7_activation_height.to_string()],
-        )?;
-        Ok(())
+        let heights = match (stored.nu8, nu8) {
+            (Some(existing), Some(requested)) if existing != requested => bail!(
+                "this instance was created with NU8 activation height {existing} and cannot \
+                 change to {requested}; start a new instance to use another height"
+            ),
+            (Some(existing), _) => ActivationHeights::new(nu7, Some(existing))?,
+            // `init` writes the node configuration with this height, so a store
+            // that recorded none takes it now, as a new one does.
+            (None, requested) => ActivationHeights::for_new_instance(nu7, requested)?,
+        };
+        if stored.nu7.is_none() {
+            db.execute(
+                "INSERT INTO metadata(key, value) VALUES('nu7_activation_height', ?1)",
+                [heights.nu7.to_string()],
+            )?;
+        }
+        if stored.nu8.is_none()
+            && let Some(nu8) = heights.nu8
+        {
+            db.execute(
+                "INSERT INTO metadata(key, value) VALUES('nu8_activation_height', ?1)",
+                [nu8.to_string()],
+            )?;
+        }
+        Ok(heights)
     }
 
-    /// The NU7 activation height this instance was created with. Stores created
-    /// before the height was configurable record none and activated NU7 at 1.
-    pub fn nu7_activation_height(&self) -> Result<u32> {
+    /// The upgrade heights this instance was created with. Stores created before
+    /// the heights were configurable record none: they activated NU7 at 1, and a
+    /// store whose `init` recorded no NU8 height wrote a node configuration
+    /// without NU8, which never activates it.
+    pub fn activation_heights(&self) -> Result<ActivationHeights> {
         let db = self.0.lock().unwrap();
-        Ok(stored_nu7_activation_height(&db)?.unwrap_or(DEFAULT_NU7_ACTIVATION_HEIGHT))
+        let stored = stored_activation_heights(&db)?;
+        ActivationHeights::new(
+            stored.nu7.unwrap_or(DEFAULT_NU7_ACTIVATION_HEIGHT),
+            stored.nu8,
+        )
     }
 
     /// Creates or upgrades every table and returns whether this call created the
@@ -157,19 +183,28 @@ impl Store {
     }
 }
 
-fn stored_nu7_activation_height(db: &Connection) -> Result<Option<u32>> {
-    db.query_row(
-        "SELECT value FROM metadata WHERE key='nu7_activation_height'",
-        [],
-        |r| r.get::<_, String>(0),
-    )
-    .optional()?
-    .map(|value| {
-        value
-            .parse()
-            .with_context(|| format!("invalid stored NU7 activation height {value:?}"))
+struct StoredActivationHeights {
+    nu7: Option<u32>,
+    nu8: Option<u32>,
+}
+
+fn stored_activation_heights(db: &Connection) -> Result<StoredActivationHeights> {
+    let read = |key: &str, upgrade: &str| -> Result<Option<u32>> {
+        db.query_row("SELECT value FROM metadata WHERE key=?1", [key], |r| {
+            r.get::<_, String>(0)
+        })
+        .optional()?
+        .map(|value| {
+            value
+                .parse()
+                .with_context(|| format!("invalid stored {upgrade} activation height {value:?}"))
+        })
+        .transpose()
+    };
+    Ok(StoredActivationHeights {
+        nu7: read("nu7_activation_height", "NU7")?,
+        nu8: read("nu8_activation_height", "NU8")?,
     })
-    .transpose()
 }
 
 fn add_missing_column(db: &Connection, table: &str, column: &str) -> Result<()> {

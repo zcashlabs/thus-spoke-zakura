@@ -270,6 +270,37 @@ fn start_selects_the_nu7_activation_height_and_defaults_to_one() {
 }
 
 #[test]
+fn start_selects_the_nu8_activation_height_and_defaults_to_the_nu7_height() {
+    let cli = Cli::try_parse_from(["ths", "start", "--nu7-height", "150"]).unwrap();
+    assert!(matches!(
+        cli.command,
+        Some(Command::Start {
+            nu7_height: 150,
+            nu8_height: None,
+            ..
+        })
+    ));
+
+    let cli = Cli::try_parse_from(["ths", "start", "--nu8-height", "200"]).unwrap();
+    assert!(matches!(
+        cli.command,
+        Some(Command::Start {
+            nu7_height: 1,
+            nu8_height: Some(200),
+            ..
+        })
+    ));
+
+    assert!(Cli::try_parse_from(["ths", "start", "--nu8-height", "0"]).is_err());
+    assert!(Cli::try_parse_from(["ths", "start", "--nu8-height", "later"]).is_err());
+    // The launcher refuses NU8 before NU7 before it allocates anything.
+    let error = crate::runtime::ActivationHeights::new(150, Some(149))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("--nu8-height 149 must not be below the NU7 activation height 150"));
+}
+
+#[test]
 fn parses_log_line_selection() {
     let cli = Cli::try_parse_from(["ths", "logs"]).unwrap();
     assert!(matches!(
@@ -858,4 +889,48 @@ fn run_rejects_unknown_options_before_the_command() {
             "{args:?}"
         );
     }
+}
+
+#[test]
+fn sends_accept_the_post_quantum_transparent_pool() {
+    let cli = Cli::try_parse_from([
+        "ths",
+        "wallet",
+        "send",
+        "--from",
+        "2",
+        "--to",
+        "3",
+        "--amount",
+        "0.3",
+        "--source-pool",
+        "pq_transparent",
+        "--destination-pool",
+        "ironwood",
+    ])
+    .unwrap();
+    let Some(Command::Wallet {
+        action: WalletCommand::Send(args),
+    }) = cli.command
+    else {
+        panic!("expected ths wallet send");
+    };
+    assert_eq!(args.source_pool, Pool::PqTransparent);
+    assert_eq!(args.source_pool.as_str(), "pq_transparent");
+    assert!(
+        Cli::try_parse_from([
+            "ths",
+            "wallet",
+            "send",
+            "--from",
+            "1",
+            "--to",
+            "2",
+            "--amount",
+            "1",
+            "--source-pool",
+            "bonsai"
+        ])
+        .is_err()
+    );
 }

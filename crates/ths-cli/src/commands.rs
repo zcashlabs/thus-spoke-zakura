@@ -8,7 +8,9 @@ use crate::{
     args::{
         ActivityKind, ActivityStatus, Cli, Command, CompletionShell, Pool, SendArgs, WalletCommand,
     },
-    runtime::{DEFAULT_NU7_ACTIVATION_HEIGHT, InstanceName, MiningConfig, Runtime},
+    runtime::{
+        ActivationHeights, DEFAULT_NU7_ACTIVATION_HEIGHT, InstanceName, MiningConfig, Runtime,
+    },
     updater,
 };
 use wallet::send;
@@ -43,6 +45,11 @@ pub(crate) fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     if let Some(Command::Completions { shell }) = cli.command {
         return print_completions(shell);
     }
+    // A command that only reads leaves nothing half-done when it ends with
+    // its reader. The others keep SIGPIPE ignored and finish their work.
+    if cli.command.as_ref().is_some_and(only_reads) {
+        end_with_the_reader();
+    }
     if should_check_for_updates(&cli)
         && let Some(notice) = updater::startup_notice()
     {
@@ -63,6 +70,7 @@ pub(crate) fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         mine_on_mempool: false,
         no_auto_mine: false,
         nu7_height: DEFAULT_NU7_ACTIVATION_HEIGHT,
+        nu8_height: None,
     }) {
         Command::Start {
             native: _,
@@ -76,7 +84,9 @@ pub(crate) fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             mine_on_mempool,
             no_auto_mine,
             nu7_height,
+            nu8_height,
         } => {
+            let heights = ActivationHeights::new(nu7_height, nu8_height)?;
             let mining = MiningConfig::from_flags(block_time, mine_on_mempool, no_auto_mine);
             // Fixed ports are the default; `--free-ports` asks the launcher to take spare ones.
             let ports = if free_ports {
@@ -86,7 +96,7 @@ pub(crate) fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             };
             if docker {
                 return runtime
-                    .start(&name, no_open, cli.json, ports, mining, nu7_height)
+                    .start(&name, no_open, cli.json, ports, mining, heights)
                     .map(|()| ExitCode::SUCCESS);
             }
             return runtime
@@ -98,7 +108,7 @@ pub(crate) fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     cli.json,
                     ports,
                     mining,
-                    nu7_height,
+                    heights,
                     None,
                 )
                 .map(ExitCode::from);
@@ -125,7 +135,7 @@ pub(crate) fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     false,
                     None,
                     MiningConfig::default(),
-                    DEFAULT_NU7_ACTIVATION_HEIGHT,
+                    ActivationHeights::DEFAULT,
                     Some(&command),
                 )
                 .map(ExitCode::from);
@@ -275,6 +285,41 @@ pub(crate) fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     }?;
     Ok(ExitCode::SUCCESS)
 }
+
+/// Commands that change nothing in the environment or on disk. `logs` is
+/// absent because it already handles its reader leaving.
+fn only_reads(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Wait { .. }
+            | Command::Status
+            | Command::Endpoints { .. }
+            | Command::Tx { .. }
+            | Command::Block { .. }
+            | Command::List
+            | Command::Doctor { .. }
+            | Command::Wallet {
+                action: WalletCommand::Balances
+                    | WalletCommand::Activity { .. }
+                    | WalletCommand::Tx { .. }
+                    | WalletCommand::Quote { .. }
+            }
+    )
+}
+
+/// Rust starts with SIGPIPE ignored, so once the reader of `ths list | head -1`
+/// was gone the next print panicked with "failed printing to stdout". With the
+/// default disposition the process ends quietly, the way `docker logs` does.
+#[cfg(unix)]
+fn end_with_the_reader() {
+    // SAFETY: changes one signal disposition before the command starts a thread.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
+}
+
+#[cfg(not(unix))]
+fn end_with_the_reader() {}
 
 fn print_completions(shell: CompletionShell) -> anyhow::Result<ExitCode> {
     let mut script = Vec::new();

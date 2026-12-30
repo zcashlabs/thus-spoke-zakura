@@ -224,7 +224,7 @@ export function FaucetDialog({
         {destination === ADDRESS_DESTINATION ? (
           <Field
             label="Destination address"
-            hint="A transparent or unified Regtest address."
+            hint="A transparent, unified, or post-quantum (turegtest) Regtest address."
             error={form.formState.errors.to_address?.message}
           >
             {(aria) => (

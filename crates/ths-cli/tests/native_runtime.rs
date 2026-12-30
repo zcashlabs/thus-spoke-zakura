@@ -195,14 +195,25 @@ fn native_run_preserves_exit_codes_and_environment() {
 }
 
 #[test]
-fn native_start_forwards_nu7_height_and_run_uses_height_one() {
+fn native_start_forwards_upgrade_heights_and_run_uses_height_one() {
     let fixture = Fixture::new("normal");
     let (mut owner, _) = fixture.start_with_args("late-nu7", &["--nu7-height", "150"]);
     let height = fs::read_to_string(fixture.state("late-nu7").join("nu7-height")).unwrap();
+    let nu8 = fs::read_to_string(fixture.state("late-nu7").join("nu8-height")).unwrap();
     let stopped = fixture.command("late-nu7").arg("stop").output().unwrap();
     assert!(wait(&mut owner).success());
     assert!(stopped.status.success());
     assert_eq!(height, "150");
+    // Without `--nu8-height`, the server's `init` activates NU8 with NU7.
+    assert_eq!(nu8, "default");
+
+    let (mut owner, _) =
+        fixture.start_with_args("late-nu8", &["--nu7-height", "150", "--nu8-height", "200"]);
+    let nu8 = fs::read_to_string(fixture.state("late-nu8").join("nu8-height")).unwrap();
+    let stopped = fixture.command("late-nu8").arg("stop").output().unwrap();
+    assert!(wait(&mut owner).success());
+    assert!(stopped.status.success());
+    assert_eq!(nu8, "200");
 
     let state = fixture.state("default-nu7");
     let output = fixture.run(
@@ -210,7 +221,7 @@ fn native_start_forwards_nu7_height_and_run_uses_height_one() {
         &[
             "/bin/sh",
             "-c",
-            "test \"$(cat \"$1/nu7-height\")\" = 1",
+            "test \"$(cat \"$1/nu7-height\")\" = 1 && test \"$(cat \"$1/nu8-height\")\" = default",
             "sh",
             state.to_str().unwrap(),
         ],

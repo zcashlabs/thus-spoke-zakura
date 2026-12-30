@@ -24,7 +24,8 @@ where
             config_dir,
             native,
             nu7_height,
-        } => bootstrap::init(data_dir, config_dir, native, nu7_height),
+            nu8_height,
+        } => bootstrap::init(data_dir, config_dir, native, nu7_height, nu8_height),
         args::Command::Serve { data_dir } => bootstrap::serve(data_dir).await,
     }
 }
