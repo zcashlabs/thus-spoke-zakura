@@ -950,3 +950,99 @@ fn docker_start_and_run_cannot_delete_abandoned_native_state() {
         );
     }
 }
+
+/// `output` waits for end of file, so these also prove the background launcher holds neither
+/// pipe: `$(ths start --detach)` must return.
+fn start_detached(fixture: &Fixture, name: &str, json: bool) -> std::process::Output {
+    let mut command = fixture.command(name);
+    if json {
+        command.arg("--json");
+    }
+    command
+        .args(["start", "-d", "--free-ports", "--timeout", "8"])
+        .arg("--runtime-dir")
+        .arg(fixture.temp.path())
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn detached_start_returns_once_ready_and_stop_deletes_it() {
+    let fixture = Fixture::new("normal");
+    let name = "detached";
+    let started = start_detached(&fixture, name, true);
+    let stderr = String::from_utf8_lossy(&started.stderr).into_owned();
+    let again = start_detached(&fixture, name, false);
+    let status = fixture
+        .command(name)
+        .args(["--json", "status"])
+        .output()
+        .unwrap();
+    let stopped = fixture.command(name).arg("stop").output().unwrap();
+
+    assert!(started.status.success(), "{stderr}");
+    let endpoints: serde_json::Value = serde_json::from_slice(&started.stdout).unwrap();
+    assert_eq!(endpoints["network"], "regtest");
+    assert!(!again.status.success(), "a second start took the same name");
+    assert!(!again.stderr.is_empty(), "a refused start gave no reason");
+    assert!(
+        status.status.success(),
+        "{}",
+        String::from_utf8_lossy(&status.stdout)
+    );
+    assert!(
+        stopped.status.success(),
+        "{}",
+        String::from_utf8_lossy(&stopped.stderr)
+    );
+    assert!(!fixture.state(name).exists());
+}
+
+#[test]
+fn detached_start_prints_how_to_delete_it() {
+    let fixture = Fixture::new("normal");
+    let started = start_detached(&fixture, "human", false);
+    let stopped = fixture.command("human").arg("stop").output().unwrap();
+    let stdout = String::from_utf8_lossy(&started.stdout);
+    assert!(started.status.success());
+    assert!(stdout.contains("human is ready"), "{stdout}");
+    assert!(stdout.contains("ths --name human stop"), "{stdout}");
+    assert!(stopped.status.success());
+}
+
+#[test]
+fn detached_start_reports_a_failed_startup() {
+    let fixture = Fixture::new("init-fail");
+    let started = start_detached(&fixture, "failed", true);
+    let stderr = String::from_utf8_lossy(&started.stderr);
+    assert!(!started.status.success());
+    assert!(started.stdout.is_empty());
+    assert!(stderr.contains("initializer exited with"), "{stderr}");
+}
+
+#[test]
+fn interrupting_a_detached_start_before_ready_deletes_it() {
+    use nix::{
+        sys::signal::{Signal, kill},
+        unistd::Pid,
+    };
+    let fixture = Fixture::new("init-hang");
+    let name = "interrupted";
+    let mut child = fixture
+        .command(name)
+        .args(["start", "--detach", "--free-ports", "--timeout", "60"])
+        .arg("--runtime-dir")
+        .arg(fixture.temp.path())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let state = fixture.state(name);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !state.join("logs/init.log").exists() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    kill(Pid::from_raw(child.id() as i32), Signal::SIGINT).unwrap();
+    let exit = wait(&mut child);
+    assert!(!exit.success(), "an interrupted start reported success");
+    assert!(!state.exists(), "an interrupted start left its environment");
+}
