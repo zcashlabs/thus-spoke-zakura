@@ -5,9 +5,10 @@ name: Pull request preview
 #
 # The rules this workflow follows:
 #
-#   * Pull request code never runs with a secret. The build job is a plain
-#     `pull_request` job on a GitHub-hosted runner: no secret, no
-#     environment, and a read-only token.
+#   * Pull request code never runs with a secret or in a trusted run. It is
+#     built only in a plain `pull_request` job on a GitHub-hosted runner: no
+#     secret, no environment, and a read-only token. The deploy job
+#     downloads that build and runs it only on the preview machine.
 #   * The approval is explicit. A maintainer with write access to this
 #     repository comments `/preview approve` on the pull request, and the
 #     workflow binds that approval to the head commit at that moment. A
@@ -15,8 +16,9 @@ name: Pull request preview
 #   * Every preview runs on its own throwaway machine, provisioned per
 #     pull request and deleted when the pull request closes or its TTL
 #     expires. The machine receives no secret and no access to anything
-#     else; only loopback `ths` ports answer on it. The built output is
-#     treated as untrusted there.
+#     else; Caddy forwards its port 80 to the dashboard on loopback, and a
+#     firewall leaves only SSH and HTTP open. The built output is treated as
+#     untrusted there.
 #   * Every preview is removed when the pull request closes, and the removal
 #     can be run again by hand. An hourly sweep deletes expired machines.
 #
@@ -129,13 +131,14 @@ jobs:
   build:
     name: Build the pull request
     needs: plan
-    # A plain pull_request run builds before any approval, so the artifact
-    # is ready when a maintainer approves. The approval-triggered runs
-    # rebuild the same secret-less job for the approved commit.
+    # Only a plain pull_request run builds, before any approval, so the
+    # artifact is ready when a maintainer approves. A trusted run never
+    # checks out or runs the pull request's code: the deploy job downloads
+    # this build instead.
     if: >-
-      needs.plan.outputs.action == 'deploy'
-      || (github.event_name == 'pull_request'
-      && needs.plan.outputs.action == 'await-approval')
+      github.event_name == 'pull_request'
+      && (needs.plan.outputs.action == 'deploy'
+      || needs.plan.outputs.action == 'await-approval')
     runs-on: ubuntu-latest
     timeout-minutes: 60
     # This job runs the code of the pull request, so it may only read the
@@ -189,22 +192,22 @@ jobs:
 
   deploy:
     name: Deploy the preview
-    needs: [plan, build]
+    needs: plan
     # A plain pull_request run may build, but it may never deploy: only a
     # trusted event with a recorded maintainer approval may reach here.
     if: >-
       needs.plan.outputs.action == 'deploy'
       && github.event_name != 'pull_request'
     # This job runs on a GitHub-hosted runner and provisions a throwaway
-    # machine for this pull request. It names no GitHub environment, so the
-    # machine receives no secret, and the only credentials here are the provider
-    # token of the provision step and this run's short-lived token, neither
-    # of which is sent to the machine.
+    # machine for this pull request. It never runs the pull request's build:
+    # it copies it to the machine and starts it there. The provider token and
+    # the SSH key stay in their own steps and are never sent to the machine.
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
       contents: read
       pull-requests: write
+      actions: read
     steps:
       - name: Check out the trusted tooling
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -220,60 +223,51 @@ jobs:
           python3 tools/preview/preview.py verify \
             --pr "$PREVIEW_PR" \
             --sha "$PREVIEW_SHA"
+      - name: Find the build of the approved commit
+        id: build
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PREVIEW_PR: ${{ needs.plan.outputs.pr }}
+          PREVIEW_SHA: ${{ needs.plan.outputs.sha }}
+        run: |
+          python3 tools/preview/preview.py build-run \
+            --pr "$PREVIEW_PR" \
+            --sha "$PREVIEW_SHA" \
+            --github-output "$GITHUB_OUTPUT"
       - name: Download the build
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: preview-${{ needs.plan.outputs.pr }}-${{ needs.plan.outputs.sha }}
           path: preview-artifact
+          run-id: ${{ steps.build.outputs.run_id }}
+          github-token: ${{ github.token }}
       - name: Provision the preview machine
         id: provision
         env:
           PREVIEW_CLOUD_TOKEN: ${{ secrets.PREVIEW_CLOUD_TOKEN }}
-          PREVIEW_PROVIDER: ${{ vars.PREVIEW_PROVIDER || 'hetzner' }}
           PREVIEW_SERVER_TYPE: ${{ vars.PREVIEW_SERVER_TYPE || 'cx33' }}
           PREVIEW_MACHINE_IMAGE: ${{ vars.PREVIEW_MACHINE_IMAGE || 'ubuntu-24.04' }}
           PREVIEW_SSH_PUBLIC_KEY: ${{ vars.PREVIEW_SSH_PUBLIC_KEY }}
           PREVIEW_PR: ${{ needs.plan.outputs.pr }}
           PREVIEW_SHA: ${{ needs.plan.outputs.sha }}
         run: |
-          args=(--pr "$PREVIEW_PR" --sha "$PREVIEW_SHA" --provider "$PREVIEW_PROVIDER"
+          args=(--pr "$PREVIEW_PR" --sha "$PREVIEW_SHA"
             --server-type "$PREVIEW_SERVER_TYPE" --image "$PREVIEW_MACHINE_IMAGE"
-            --artifact-dir "$PWD/preview-artifact"
             --github-output "$GITHUB_OUTPUT")
           if [ -n "$PREVIEW_SSH_PUBLIC_KEY" ]; then
             args+=(--ssh-key "$PREVIEW_SSH_PUBLIC_KEY")
           fi
           python3 tools/preview/preview.py provision "${args[@]}"
-      - name: Stop the previous local machine
-        if: steps.provision.outputs.machine_provider == 'local'
-        run: |
-          # A new commit gets a fresh machine. The old one was destroyed
-          # with its job, so there is nothing to stop on this host.
-          chmod +x preview-artifact/ths
-          docker images --digests | grep -E 'ztreamer|thus-spoke' || true
-      - name: Stop the previous preview (local provider)
-        if: steps.provision.outputs.machine_provider == 'local'
-        env:
-          INSTANCE: ${{ needs.plan.outputs.instance }}
-        run: |
-          # A new commit replaces the preview of the same pull request, and the
-          # old one has to let go of its ports first.
-          "$PWD/preview-artifact/ths" --name "$INSTANCE" stop || \
-            echo "there was no running preview to replace" >&2
       - name: Record the preview state
         id: configure
         env:
           PREVIEW_PR: ${{ needs.plan.outputs.pr }}
           PREVIEW_SHA: ${{ needs.plan.outputs.sha }}
-          PREVIEW_BASE_URL: ${{ vars.PREVIEW_BASE_URL }}
+          MACHINE_HOST: ${{ steps.provision.outputs.machine_host }}
         run: |
-          if [ -z "$PREVIEW_BASE_URL" ]; then
-            echo "PREVIEW_BASE_URL is not set, so the preview has no address" >&2
-            exit 1
-          fi
           python3 tools/preview/preview.py configure \
             --pr "$PREVIEW_PR" \
-            --template "$PREVIEW_BASE_URL" \
+            --host "$MACHINE_HOST" \
             --sha "$PREVIEW_SHA" \
             --github-output "$GITHUB_OUTPUT"
       - name: Record the approval before anything is deployed
@@ -288,138 +282,70 @@ jobs:
             --state approved \
             --sha "$PREVIEW_SHA" \
             --approved-by "$PREVIEW_APPROVED_BY"
-      - name: Deploy to the local machine
-        if: steps.provision.outputs.machine_provider == 'local'
+      - name: Deploy to the preview machine
         env:
           INSTANCE: ${{ steps.configure.outputs.instance }}
           PORT_OFFSET: ${{ steps.configure.outputs.port_offset }}
-          MACHINE_NAME: ${{ steps.provision.outputs.machine_name }}
-        run: |
-          # The local provider is a privileged container with its own
-          # Docker daemon on this runner host, used by forks and CI. It
-          # receives the built artifact and nothing else.
-          ls -la preview-artifact
-          docker inspect "$MACHINE_NAME" --format '{{json .Mounts}}'
-          docker exec "$MACHINE_NAME" ls -la /opt/preview-artifact || true
-          docker exec "$MACHINE_NAME" bash -c \
-            "apt-get update -qq \
-            && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq docker.io > /root/apt.log 2>&1"
-          docker exec -d "$MACHINE_NAME" bash -c \
-            "setsid nohup dockerd --storage-driver=vfs > /root/dockerd.log 2>&1 &"
-          ztreamer_ref="$(sed -n 's/^pub(\([^)]*\)) *const ZTREAMER_IMAGE: &str = "\(.*\)";$/\2/p' \
-            crates/ths-cli/src/runtime/images.rs)"
-          docker exec -e ZTREAMER_REF="$ztreamer_ref" "$MACHINE_NAME" bash -c \
-            "for i in \$(seq 1 30); do docker version >/dev/null 2>&1 && break; sleep 2; done \
-            && cp /opt/preview-artifact/app.tar /root/app.tar \
-            && cp /opt/preview-artifact/ztreamer.tar /root/ztreamer.tar \
-            && cp /opt/preview-artifact/ths /root/ths \
-            && docker load --input /root/app.tar \
-            && docker load --input /root/ztreamer.tar \
-            && docker pull \"\$ZTREAMER_REF\" \
-            && chmod +x /root/ths"
-          docker exec -d "$MACHINE_NAME" bash -c \
-            "setsid nohup /root/ths --name '$INSTANCE' \
-              start --docker --port-offset '$PORT_OFFSET' --no-open \
-              > /root/ths-start.log 2>&1 &"
-      - name: Deploy to the cloud machine
-        if: steps.provision.outputs.machine_provider == 'hetzner'
-        env:
-          INSTANCE: ${{ steps.configure.outputs.instance }}
-          PORT_OFFSET: ${{ steps.configure.outputs.port_offset }}
+          DASHBOARD_PORT: ${{ steps.configure.outputs.dashboard_port }}
           MACHINE_HOST: ${{ steps.provision.outputs.machine_host }}
+          MACHINE_HOST_KEY: ${{ steps.provision.outputs.machine_host_key }}
           PREVIEW_SSH_KEY: ${{ secrets.PREVIEW_SSH_KEY }}
         run: |
           # The SSH key lives only in this step on this runner. It is not
-          # copied to the machine, and no other secret is sent there.
+          # copied to the machine, and no other secret is sent there. The
+          # machine's host key was generated at provisioning, so a different
+          # host is refused.
           install -m 600 /dev/null "$RUNNER_TEMP/preview_key"
           printf '%s\n' "$PREVIEW_SSH_KEY" > "$RUNNER_TEMP/preview_key"
-          ssh_opts=(-i "$RUNNER_TEMP/preview_key" -o StrictHostKeyChecking=no
-            -o UserKnownHostsFile=/dev/null -o BatchMode=yes)
+          printf '%s %s\n' "$MACHINE_HOST" "$MACHINE_HOST_KEY" > "$RUNNER_TEMP/known_hosts"
+          ssh_opts=(-i "$RUNNER_TEMP/preview_key" -o BatchMode=yes
+            -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$RUNNER_TEMP/known_hosts")
           for _ in $(seq 1 30); do
-            if ssh "${ssh_opts[@]}" "ubuntu@$MACHINE_HOST" true 2>/dev/null; then
+            # Connecting proves the host key. Then wait for cloud-init to
+            # finish installing Docker, Caddy and the firewall.
+            if ssh "${ssh_opts[@]}" "root@$MACHINE_HOST" 'cloud-init status --wait > /dev/null; true' 2>/dev/null; then
               break
             fi
             sleep 10
           done
-          scp "${ssh_opts[@]}" -r preview-artifact "ubuntu@$MACHINE_HOST:/tmp/preview-artifact"
+          scp "${ssh_opts[@]}" -r preview-artifact "root@$MACHINE_HOST:/tmp/preview-artifact"
           ztreamer_ref="$(sed -n 's/^pub(\([^)]*\)) *const ZTREAMER_IMAGE: &str = "\(.*\)";$/\2/p' \
             crates/ths-cli/src/runtime/images.rs)"
-          ssh "${ssh_opts[@]}" "ubuntu@$MACHINE_HOST" \
-            bash -s -- "$INSTANCE" "$PORT_OFFSET" "$ztreamer_ref" <<'REMOTE'
+          ssh "${ssh_opts[@]}" "root@$MACHINE_HOST" \
+            bash -s -- "$INSTANCE" "$PORT_OFFSET" "$ztreamer_ref" "$DASHBOARD_PORT" <<'REMOTE'
+            set -eu
             INSTANCE="$1"
             PORT_OFFSET="$2"
             chmod +x /tmp/preview-artifact/ths
             docker load --input /tmp/preview-artifact/app.tar
             docker load --input /tmp/preview-artifact/ztreamer.tar
             docker pull "$3"
+            printf ':80 {\n\treverse_proxy 127.0.0.1:%s\n}\n' "$4" > /etc/caddy/Caddyfile
+            systemctl reload caddy
             setsid nohup /tmp/preview-artifact/ths --name "$INSTANCE" \
               start --docker --port-offset "$PORT_OFFSET" --no-open \
               > /tmp/ths-preview.log 2>&1 &
           REMOTE
-      - name: Wait for the dashboard and check that the preview answers
+      - name: Wait until the preview answers at its address
         env:
-          INSTANCE: ${{ steps.configure.outputs.instance }}
-          DASHBOARD_PORT: ${{ steps.configure.outputs.dashboard_port }}
-          MACHINE_NAME: ${{ steps.provision.outputs.machine_name }}
-          MACHINE_HOST: ${{ steps.provision.outputs.machine_host }}
-          MACHINE_PROVIDER: ${{ steps.provision.outputs.machine_provider }}
+          PREVIEW_URL: ${{ steps.configure.outputs.url }}
         run: |
-          if [ "$MACHINE_PROVIDER" = "local" ]; then
-            if ! docker exec "$MACHINE_NAME" /root/ths --name "$INSTANCE" wait --timeout 300; then
-              echo "the launcher log inside the machine:" >&2
-              docker exec "$MACHINE_NAME" cat /root/ths-start.log >&2 || true
-              docker exec "$MACHINE_NAME" cat /root/dockerd.log >&2 || true
-              echo "images visible inside the machine:" >&2
-              docker exec "$MACHINE_NAME" docker images --digests >&2 || true
-              exit 1
+          # The link is only reported once a reviewer could open it.
+          for _ in $(seq 1 60); do
+            if curl -fsS --max-time 10 -o /dev/null "$PREVIEW_URL"; then
+              echo "the preview answers at $PREVIEW_URL"
+              exit 0
             fi
-            docker exec "$MACHINE_NAME" /root/ths --name "$INSTANCE" endpoints
-          else
-            # The preview is only reported once it answers on the machine.
-            probe() {
-              ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-                -o BatchMode=yes -i "$RUNNER_TEMP/preview_key" \
-                "ubuntu@$MACHINE_HOST" \
-                bash -s -- "$INSTANCE" <<'REMOTE'
-              /tmp/preview-artifact/ths --name "$1" wait --timeout 10
-          REMOTE
-            }
-            for _ in $(seq 1 60); do
-              if probe 2>/dev/null; then
-                echo "the preview answers on the machine at 127.0.0.1:$DASHBOARD_PORT"
-                exit 0
-              fi
-              sleep 5
-            done
-            echo "the preview did not answer on the machine" >&2
-            exit 1
-          fi
-      - name: Publish the ingress route
-        env:
-          PREVIEW_PR: ${{ needs.plan.outputs.pr }}
-          PREVIEW_PROXY_DIR: ${{ vars.PREVIEW_PROXY_DIR }}
-          PREVIEW_ROUTE_TEMPLATE: ${{ vars.PREVIEW_ROUTE_TEMPLATE }}
-          PREVIEW_PROXY_RELOAD: ${{ vars.PREVIEW_PROXY_RELOAD }}
-        run: |
-          if [ -z "$PREVIEW_PROXY_DIR" ]; then
-            echo "PREVIEW_PROXY_DIR is not set, so the preview stays on the preview host" >&2
-            exit 0
-          fi
-          python3 tools/preview/preview.py route \
-            --pr "$PREVIEW_PR" \
-            --directory "$PREVIEW_PROXY_DIR" \
-            --template "$PREVIEW_ROUTE_TEMPLATE"
-          if [ -n "$PREVIEW_PROXY_RELOAD" ]; then
-            sh -c "$PREVIEW_PROXY_RELOAD"
-          fi
+            sleep 5
+          done
+          echo "the preview did not answer at $PREVIEW_URL" >&2
+          exit 1
       - name: Report the preview
         env:
           GITHUB_TOKEN: ${{ github.token }}
           PREVIEW_PR: ${{ needs.plan.outputs.pr }}
           PREVIEW_SHA: ${{ needs.plan.outputs.sha }}
-          # Only a cloud machine sits behind the ingress. The local
-          # provider has no public route, so it must not post a link.
-          PREVIEW_URL: ${{ steps.provision.outputs.machine_provider == 'hetzner' && steps.configure.outputs.url || '' }}
+          PREVIEW_URL: ${{ steps.configure.outputs.url }}
           PREVIEW_APPROVED_BY: ${{ needs.plan.outputs.approved_by }}
         run: |
           python3 tools/preview/preview.py report \
@@ -441,17 +367,6 @@ jobs:
             --state failed \
             --sha "$PREVIEW_SHA" \
             --error "The preview did not deploy. See $PREVIEW_RUN for the log."
-      - name: Destroy the local machine
-        if: always() && steps.provision.outputs.machine_provider == 'local'
-        env:
-          PREVIEW_PR: ${{ needs.plan.outputs.pr }}
-          INSTANCE: ${{ needs.plan.outputs.instance }}
-        run: |
-          # The local machine exists only inside this job, so it ends with
-          # the job. Remove it and the instance resources explicitly.
-          "$PWD/preview-artifact/ths" --name "$INSTANCE" stop || true
-          python3 tools/preview/preview.py teardown --pr "$PREVIEW_PR" || true
-          python3 tools/preview/preview.py destroy --pr "$PREVIEW_PR" --provider local || true
 
   teardown:
     name: Remove the preview
@@ -474,47 +389,8 @@ jobs:
       - name: Delete the preview machine
         env:
           PREVIEW_CLOUD_TOKEN: ${{ secrets.PREVIEW_CLOUD_TOKEN }}
-          PREVIEW_PROVIDER: ${{ vars.PREVIEW_PROVIDER || 'hetzner' }}
           PREVIEW_PR: ${{ needs.plan.outputs.pr }}
-        run: |
-          python3 tools/preview/preview.py destroy \
-            --pr "$PREVIEW_PR" --provider "$PREVIEW_PROVIDER"
-      - name: Ask the launcher to stop the instance (local provider)
-        if: vars.PREVIEW_PROVIDER == 'local'
-        env:
-          INSTANCE: ${{ needs.plan.outputs.instance }}
-        run: |
-          if [ -x "$PWD/preview-artifact/ths" ]; then
-            launcher="$PWD/preview-artifact/ths"
-          elif command -v ths > /dev/null; then
-            launcher="$(command -v ths)"
-          else
-            echo "no launcher is available, so the labelled cleanup below does the work" >&2
-            exit 0
-          fi
-          "$launcher" --name "$INSTANCE" stop || \
-            echo "the launcher could not stop the instance, so the labelled cleanup below does the work" >&2
-      - name: Remove the preview resources (local provider)
-        if: vars.PREVIEW_PROVIDER == 'local'
-        env:
-          PREVIEW_PR: ${{ needs.plan.outputs.pr }}
-        run: python3 tools/preview/preview.py teardown --pr "$PREVIEW_PR"
-      - name: Remove the ingress route
-        env:
-          PREVIEW_PR: ${{ needs.plan.outputs.pr }}
-          PREVIEW_PROXY_DIR: ${{ vars.PREVIEW_PROXY_DIR }}
-          PREVIEW_PROXY_RELOAD: ${{ vars.PREVIEW_PROXY_RELOAD }}
-        run: |
-          if [ -z "$PREVIEW_PROXY_DIR" ]; then
-            exit 0
-          fi
-          python3 tools/preview/preview.py route \
-            --pr "$PREVIEW_PR" \
-            --directory "$PREVIEW_PROXY_DIR" \
-            --remove
-          if [ -n "$PREVIEW_PROXY_RELOAD" ]; then
-            sh -c "$PREVIEW_PROXY_RELOAD"
-          fi
+        run: python3 tools/preview/preview.py destroy --pr "$PREVIEW_PR"
       - name: Report the removal
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -565,6 +441,4 @@ jobs:
       - name: Delete machines past their TTL
         env:
           PREVIEW_CLOUD_TOKEN: ${{ secrets.PREVIEW_CLOUD_TOKEN }}
-          PREVIEW_PROVIDER: ${{ vars.PREVIEW_PROVIDER || 'hetzner' }}
-        run: |
-          python3 tools/preview/preview.py sweep --provider "$PREVIEW_PROVIDER"
+        run: python3 tools/preview/preview.py sweep

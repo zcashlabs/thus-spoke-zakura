@@ -3,29 +3,27 @@
 
 `.github/workflows/preview.yml` keeps its decisions in this module so the rules
 can be exercised without a runner: which pull request a webhook payload refers
-to, whether a maintainer approved it, which Docker resources belong to it, and
-what the status comment says.
+to, whether a maintainer approved it, which build to deploy, and what the status
+comment says.
 
 The module never runs pull request code. It only reads webhook payloads, calls
 the GitHub API, and computes names, ports, and comments.
 
     python3 tools/preview/preview.py plan --event-name pull_request --event payload.json
-    python3 tools/preview/preview.py teardown --pr 412 --dry-run
+    python3 tools/preview/preview.py build-run --pr 412 --sha <commit>
 """
 
 from __future__ import annotations
 
 import argparse
-import contextlib
-import io
 import json
 import os
 import pathlib
 import re
-import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -38,19 +36,18 @@ from typing import Any, Callable, Iterable, Sequence
 # its resources are `ths-preview-pr-<number>-*` and never collide with a
 # developer's own environment.
 INSTANCE_PREFIX = "preview-pr-"
-RESOURCE_PREFIX = "ths-"
-INSTANCE_LABEL = "com.zakura.ths.instance"
 
 # Every preview runs on its own throwaway machine, provisioned per pull
 # request and deleted when the pull request closes or the TTL expires. The
 # machine is named and labelled after the pull request so cleanup can never
 # touch another preview's machine.
+WORKFLOW_FILE = "preview.yml"
 MACHINE_PREFIX = "ths-preview-pr-"
 MACHINE_LABEL_PREFIX = "ths.preview"
 MACHINE_TTL_SECONDS = 24 * 60 * 60
 DEFAULT_SERVER_TYPE = "cx33"
 DEFAULT_MACHINE_IMAGE = "ubuntu-24.04"
-PROVIDERS = ("hetzner", "local")
+PROVIDERS = ("hetzner",)
 
 # The launcher's default loopback ports. A preview adds `--port-offset` to all
 # four so that several previews can run on one host at the same time.
@@ -66,8 +63,6 @@ MAX_PORT_OFFSET = ((MAX_PORT - DASHBOARD_BASE_PORT) // PORT_STRIDE) * PORT_STRID
 OFFSET_SLOTS = MAX_PORT_OFFSET // PORT_STRIDE
 
 # Containers, volumes, and the network the launcher creates for an instance.
-CONTAINER_SERVICES = ("app", "zakura", "lightwalletd", "init")
-VOLUME_SUFFIXES = ("chain", "wallet", "lightwalletd", "config")
 
 # The status comment is written by the workflow's own token. Only a comment
 # from that account is read back, so a pull request author cannot forge one.
@@ -95,7 +90,6 @@ PREVIEW_ACTIONS = ("opened", "synchronize", "reopened", "ready_for_review")
 # code. The payload of both events is the same.
 PULL_REQUEST_EVENTS = ("pull_request", "pull_request_target")
 
-DEFAULT_ROUTE_TEMPLATE = "{host} {\n    reverse_proxy 127.0.0.1:{port}\n}\n"
 STATE_DIRECTORY_VARIABLE = "THS_PREVIEW_STATE_DIR"
 DEFAULT_STATE_DIRECTORY = pathlib.Path.home() / ".local" / "state" / "ths-preview"
 
@@ -146,21 +140,6 @@ def instance_name(pr: int) -> str:
     if len(name) > 40:
         raise PreviewError(f"instance name {name!r} is longer than 40 characters")
     return name
-
-
-def resource_prefix(pr: int) -> str:
-    """The prefix every Docker resource of a preview carries."""
-    return f"{RESOURCE_PREFIX}{instance_name(pr)}"
-
-
-def resource_names(pr: int) -> dict[str, list[str]]:
-    """The Docker resources the launcher creates for a preview instance."""
-    prefix = resource_prefix(pr)
-    return {
-        "containers": [f"{prefix}-{service}" for service in CONTAINER_SERVICES],
-        "volumes": [f"{prefix}-{suffix}" for suffix in VOLUME_SUFFIXES],
-        "network": prefix,
-    }
 
 
 def base_ports() -> dict[str, int]:
@@ -225,17 +204,6 @@ def allocate_offset(
         if all(is_free(port) for port in ports.values()):
             return offset
     raise PreviewError("no free port block is left for this preview")
-
-
-def preview_url(template: str, pr: int) -> str:
-    """The address reviewers open, built from the configured template."""
-    number = _pull_request_number(pr)
-    if "{pr}" not in template:
-        raise PreviewError(f"preview URL template {template!r} has no {{pr}} placeholder")
-    url = template.replace("{pr}", str(number))
-    if not url.startswith(("http://", "https://")):
-        raise PreviewError(f"preview URL {url!r} is not an http or https address")
-    return url
 
 
 def _pull_request_number(pr: Any) -> int:
@@ -329,18 +297,6 @@ def write_state(root: str | os.PathLike[str] | None, state: PreviewState) -> pat
     temporary.write_text(state.to_json(), encoding="utf-8")
     os.replace(temporary, path)
     return path
-
-
-def clear_state(root: str | os.PathLike[str] | None, pr: int) -> bool:
-    """Forgets a preview. Returns whether there was anything to forget."""
-    path = state_path(root, pr)
-    try:
-        path.unlink()
-    except FileNotFoundError:
-        return False
-    except OSError as error:
-        raise PreviewError(f"removing {path}: {error}") from error
-    return True
 
 
 # --------------------------------------------------------------------------
@@ -533,6 +489,17 @@ class GitHubClient:
         data = self._call("GET", f"/repos/{self.repository}/collaborators/{user}/permission")
         permission = data.get("permission") if isinstance(data, dict) else None
         return str(permission or "").lower()
+
+    def build_runs(self, sha: str) -> list[dict[str, Any]]:
+        """The successful plain `pull_request` runs of the preview workflow for one commit."""
+        query = urllib.parse.urlencode(
+            {"event": "pull_request", "head_sha": sha, "status": "success"}
+        )
+        data = self._call(
+            "GET", f"/repos/{self.repository}/actions/workflows/{WORKFLOW_FILE}/runs?{query}"
+        )
+        runs = data.get("workflow_runs") if isinstance(data, dict) else None
+        return [run for run in runs if isinstance(run, dict)] if runs else []
 
 
 # --------------------------------------------------------------------------
@@ -841,161 +808,9 @@ def upsert_status_comment(
     return client.update_comment(comment_id, body)
 
 
-# --------------------------------------------------------------------------
-# Teardown
-# --------------------------------------------------------------------------
-
-
-@dataclass
-class Removal:
-    """One resource the teardown may remove."""
-
-    kind: str
-    name: str
-    removed: bool = False
-    failed: bool = False
-    reason: str = ""
-
-
-def _run_docker(arguments: Sequence[str]) -> str:
-    try:
-        completed = subprocess.run(
-            list(arguments),
-            check=False,
-            capture_output=True,
-            text=True,
-        )
-    except OSError as error:
-        raise PreviewError(f"running {arguments[0]} failed: {error}") from error
-    if completed.returncode != 0:
-        detail = completed.stderr.strip() or completed.stdout.strip()
-        raise PreviewError(f"{' '.join(arguments)} failed: {detail}")
-    return completed.stdout
-
-
-def docker_label_of(
-    kind: str,
-    name: str,
-    runner: Callable[[Sequence[str]], str] | None = None,
-) -> str | None:
-    """The instance label on a Docker resource.
-
-    `None` means the resource is not on this host. A Docker failure that is
-    not a missing object is raised, so a broken daemon never looks like an
-    empty host.
-    """
-    runner = runner or _run_docker
-    template = (
-        '{{index .Config.Labels "' + INSTANCE_LABEL + '"}}'
-        if kind == "container"
-        else '{{index .Labels "' + INSTANCE_LABEL + '"}}'
-    )
-    try:
-        output = runner(["docker", "inspect", "--format", template, name])
-    except PreviewError as error:
-        if "no such" in str(error).lower():
-            return None
-        raise
-    label = output.strip()
-    return label or None
-
-
-def launcher_metadata_directory(pr: int) -> pathlib.Path:
-    """Where the launcher keeps the metadata of one instance.
-
-    The launcher removes this directory itself when it stops an instance.
-    The fallback cleanup removes it too, so a preview leaves nothing behind
-    on the host.
-    """
-    base = os.environ.get("XDG_CONFIG_HOME")
-    root = pathlib.Path(base) if base else pathlib.Path.home() / ".config"
-    return root / "thus-spoke-zakura" / instance_name(pr)
-
-
-def remove_launcher_metadata(pr: int) -> bool:
-    """Removes the metadata of one preview instance."""
-    directory = launcher_metadata_directory(pr)
-    if not directory.is_dir():
-        return False
-    shutil.rmtree(directory, ignore_errors=False)
-    return True
-
-
-def teardown_resources(
-    pr: int,
-    runner: Callable[[Sequence[str]], str] | None = None,
-    apply: bool = False,
-) -> list[Removal]:
-    """The preview resources of one pull request, and what happened to them.
-
-    A resource is only removed when it still carries the label of this
-    preview. A resource of another instance keeps its label, so it is never
-    touched.
-    """
-    runner = runner or _run_docker
-    instance = instance_name(pr)
-    names = resource_names(pr)
-    removals: list[Removal] = []
-    for kind, targets in (
-        ("container", names["containers"]),
-        ("volume", names["volumes"]),
-        ("network", [names["network"]]),
-    ):
-        for target in targets:
-            try:
-                label = docker_label_of(kind, target, runner)
-            except PreviewError as error:
-                removals.append(
-                    Removal(kind=kind, name=target, failed=True, reason=str(error))
-                )
-                continue
-            if label is None:
-                removals.append(
-                    Removal(kind=kind, name=target, reason="it is not present")
-                )
-                continue
-            if label != instance:
-                removals.append(
-                    Removal(
-                        kind=kind,
-                        name=target,
-                        reason=f"it belongs to {label!r}, so it was kept",
-                    )
-                )
-                continue
-            if not apply:
-                removals.append(
-                    Removal(kind=kind, name=target, reason="it would be removed")
-                )
-                continue
-            command = {
-                "container": ["docker", "rm", "-f", target],
-                "volume": ["docker", "volume", "rm", target],
-                "network": ["docker", "network", "rm", target],
-            }[kind]
-            try:
-                runner(command)
-            except PreviewError as error:
-                removals.append(
-                    Removal(kind=kind, name=target, failed=True, reason=str(error))
-                )
-                continue
-            removals.append(
-                Removal(kind=kind, name=target, removed=True, reason="it was removed")
-            )
-    return removals
-
-
-def proxy_route_path(directory: str | os.PathLike[str] | None, pr: int) -> pathlib.Path | None:
-    """The ingress route file of one preview, when the ingress is configured."""
-    if not directory:
-        return None
-    return pathlib.Path(directory) / f"ths-{instance_name(pr)}.conf"
-
-
 def ensure_preview(
     pr: int,
-    template: str,
+    host: str,
     state_root: str | os.PathLike[str] | None = None,
     sha: str = "",
     is_free: Callable[[int], bool] = port_is_free,
@@ -1015,50 +830,11 @@ def ensure_preview(
         )
     if sha:
         state.sha = sha
-    state.url = preview_url(template, number)
+    if not host:
+        raise PreviewError("the preview machine has no address")
+    state.url = f"http://{host}"
     write_state(state_root, state)
     return state
-
-
-def render_route(template: str, *, host: str, port: int, pr: int, instance: str) -> str:
-    """The ingress route of one preview.
-
-    The template carries `{host}`, `{port}`, `{pr}`, and `{instance}`. An
-    unknown placeholder is an error, so a mistyped template fails loudly
-    instead of writing a broken route.
-    """
-    values = {"host": host, "port": str(port), "pr": str(pr), "instance": instance}
-    rendered = template
-    for name, value in values.items():
-        rendered = rendered.replace("{" + name + "}", value)
-    leftover = re.search(r"\{(\w+)\}", rendered)
-    if leftover is not None:
-        raise PreviewError(f"the route template has an unknown placeholder {leftover.group(0)}")
-    return rendered
-
-
-def write_route(directory: str | os.PathLike[str], pr: int, content: str) -> pathlib.Path:
-    """Writes the ingress route of one preview."""
-    path = proxy_route_path(directory, pr)
-    if path is None:
-        raise PreviewError("no ingress directory is configured")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(content, encoding="utf-8")
-    return path
-
-
-def remove_route(directory: str | os.PathLike[str] | None, pr: int) -> bool:
-    """Removes the ingress route of one preview."""
-    path = proxy_route_path(directory, pr)
-    if path is None:
-        return False
-    try:
-        path.unlink()
-    except FileNotFoundError:
-        return False
-    except OSError as error:
-        raise PreviewError(f"removing {path}: {error}") from error
-    return True
 
 
 # --------------------------------------------------------------------------
@@ -1108,28 +884,6 @@ def command_plan(arguments: argparse.Namespace) -> int:
     return 0
 
 
-def command_teardown(arguments: argparse.Namespace) -> int:
-    removals = teardown_resources(arguments.pr, apply=not arguments.dry_run)
-    for removal in removals:
-        print(f"{removal.kind} {removal.name}: {removal.reason}")
-    if any(removal.failed for removal in removals):
-        # Keep the state: it names the resources a retry still has to remove.
-        print("the preview state was kept for a retry", file=sys.stderr)
-        return 1
-    if arguments.dry_run:
-        return 0
-    # Only a teardown that removed everything may forget the preview. A
-    # dry run removes nothing, so it keeps the state too.
-    if arguments.state_dir is not None:
-        clear_state(arguments.state_dir, arguments.pr)
-    try:
-        remove_launcher_metadata(arguments.pr)
-    except OSError as error:
-        print(f"the launcher metadata was not removed: {error}", file=sys.stderr)
-        return 1
-    return 0
-
-
 def verify_approval(
     number: int,
     sha: str,
@@ -1155,6 +909,36 @@ def verify_approval(
     return head
 
 
+def build_run(sha: str, client: GitHubClient | None = None) -> int:
+    """The run whose secret-less build the deploy job downloads.
+
+    The pull request's code is only ever built in a plain `pull_request` run,
+    so a trusted run never executes it. The newest successful one for the
+    approved commit wins.
+    """
+    if client is None:
+        raise PreviewError("no GitHub client is available to find the build")
+    if not sha:
+        raise PreviewError("no commit was approved, so there is no build to deploy")
+    runs = [run for run in client.build_runs(sha) if str(run.get("head_sha", "")) == sha]
+    if not runs:
+        raise PreviewError(
+            f"the preview build of {sha[:12]} has not passed yet; "
+            "comment /preview approve again once it has"
+        )
+    return max(int(run["id"]) for run in runs)
+
+
+def command_build_run(arguments: argparse.Namespace) -> int:
+    """Prints the run that built the approved commit."""
+    run_id = build_run(arguments.sha, _client())
+    if arguments.github_output:
+        with open(arguments.github_output, "a", encoding="utf-8") as handle:
+            handle.write(f"run_id={run_id}\n")
+    print(f"run_id={run_id}")
+    return 0
+
+
 def command_verify(arguments: argparse.Namespace) -> int:
     """Checks that the approval still holds."""
     client = _client()
@@ -1176,7 +960,7 @@ def command_configure(arguments: argparse.Namespace) -> int:
     """Records the preview state and prints what the host needs."""
     state = ensure_preview(
         arguments.pr,
-        arguments.template,
+        arguments.host,
         arguments.state_dir,
         sha=arguments.sha or "",
     )
@@ -1246,28 +1030,6 @@ def command_report(arguments: argparse.Namespace) -> int:
     return 0
 
 
-def command_route(arguments: argparse.Namespace) -> int:
-    """Writes or removes the ingress route of a preview."""
-    if arguments.remove:
-        removed = remove_route(arguments.directory, arguments.pr)
-        print("removed the ingress route" if removed else "there was no ingress route")
-        return 0
-    state = read_state(arguments.state_dir, arguments.pr)
-    if state is None:
-        raise PreviewError(f"pull request {arguments.pr} has no preview state")
-    ports = instance_ports(state.port_offset)
-    content = render_route(
-        arguments.template or DEFAULT_ROUTE_TEMPLATE,
-        host=state.url.split("//", 1)[-1].split("/", 1)[0],
-        port=ports["dashboard"],
-        pr=arguments.pr,
-        instance=state.instance,
-    )
-    path = write_route(arguments.directory, arguments.pr, content)
-    print(f"wrote {path}")
-    return 0
-
-
 # --------------------------------------------------------------------------
 # Preview machines
 #
@@ -1275,14 +1037,8 @@ def command_route(arguments: argparse.Namespace) -> int:
 # It is created after approval, receives no secret (the provider token and
 # the SSH key live only in the GitHub-hosted jobs that manage it), serves
 # only loopback `ths` ports, and is deleted on close or when its TTL
-# expires. Two providers implement the same three operations:
-#
-#   * `hetzner` - a cloud VM from the Hetzner Cloud API. This is the
-#     production provider.
-#   * `local` - a Docker container on the job's own host. This is a test
-#     seam for forks and CI: the container's filesystem and processes are
-#     discarded with it, but it shares the host kernel and the host Docker
-#     socket, so it is NOT a production security boundary.
+# expires. It is a Hetzner Cloud VM: Caddy on the machine forwards port 80
+# to the dashboard on loopback, and a firewall leaves only SSH and HTTP open.
 # --------------------------------------------------------------------------
 
 
@@ -1333,6 +1089,7 @@ class Machine:
     provider: str
     host: str = ""
     machine_id: str = ""
+    host_key: str = ""
 
     def outputs(self) -> dict[str, str]:
         return {
@@ -1340,6 +1097,7 @@ class Machine:
             "machine_provider": self.provider,
             "machine_host": self.host,
             "machine_id": self.machine_id,
+            "machine_host_key": self.host_key,
         }
 
 
@@ -1429,16 +1187,59 @@ def _hetzner_host(server: dict[str, Any]) -> str:
     return str(ipv4)
 
 
+def generate_host_key() -> tuple[str, str]:
+    """A fresh SSH host key for one machine, as (private, public).
+
+    The machine gets it through cloud-init, so the deploy job can check the
+    machine's identity instead of trusting the first key it is shown.
+    """
+    with tempfile.TemporaryDirectory() as directory:
+        key = pathlib.Path(directory) / "host_key"
+        try:
+            subprocess.run(
+                ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "ths-preview", "-f", str(key)],
+                check=True,
+                capture_output=True,
+            )
+        except (OSError, subprocess.CalledProcessError) as error:
+            raise PreviewError(f"generating the machine host key failed: {error}") from error
+        return key.read_text(encoding="utf-8"), key.with_suffix(".pub").read_text(encoding="utf-8").strip()
+
+
+def machine_user_data(private_key: str, public_key: str) -> str:
+    """The cloud-init of a preview machine: Docker, Caddy, a firewall and its host key.
+
+    No secret is written here. Caddy serves the default page until the deploy
+    job points it at the dashboard.
+    """
+    private = "".join(f"    {line}\n" for line in private_key.strip().splitlines())
+    return (
+        "#cloud-config\n"
+        "packages:\n"
+        "  - docker.io\n"
+        "  - caddy\n"
+        "  - curl\n"
+        "  - ufw\n"
+        "ssh_keys:\n"
+        "  ed25519_private: |\n"
+        f"{private}"
+        f"  ed25519_public: {public_key}\n"
+        "runcmd:\n"
+        "  - systemctl enable --now docker caddy\n"
+        "  - ufw allow 22/tcp\n"
+        "  - ufw allow 80/tcp\n"
+        "  - ufw --force enable\n"
+    )
+
+
 def provision_machine(
     pr: int,
     sha: str = "",
     provider: str = "hetzner",
     client: HetznerClient | None = None,
-    runner: Callable[[Sequence[str]], str] | None = None,
     server_type: str = DEFAULT_SERVER_TYPE,
     image: str = DEFAULT_MACHINE_IMAGE,
     ssh_keys: Sequence[str] = (),
-    artifact_dir: str = "",
     now: int | None = None,
     dry_run: bool = False,
 ) -> Machine:
@@ -1452,83 +1253,39 @@ def provision_machine(
     if dry_run:
         print(f"would provision {provider} machine {name} labels={json.dumps(labels, sort_keys=True)}")
         return Machine(name=name, provider=provider)
-    if provider == "hetzner":
-        if client is None:
-            raise PreviewError("a Hetzner client is required to provision a machine")
-        # The machine gets Docker and nothing else: no secret is written
-        # into its cloud-init, and the deploy job reaches it over SSH with
-        # a key that lives only in that job.
-        user_data = (
-            "#cloud-config\n"
-            "packages:\n"
-            "  - docker.io\n"
-            "  - curl\n"
-            "runcmd:\n"
-            "  - systemctl enable --now docker\n"
-        )
-        server = client.create_server(name, server_type, image, labels, ssh_keys, user_data)
-        return Machine(
-            name=name,
-            provider=provider,
-            host=_hetzner_host(server),
-            machine_id=str(server.get("id", "")),
-        )
-    # The local provider is a container on this host: a test seam for
-    # forks and CI, never a production security boundary.
-    run = runner or _run_docker
-    label_arguments = [item for key, value in labels.items() for item in ("--label", f"{key}={value}")]
-    # Not under /tmp: the dind entrypoint mounts a tmpfs there after the
-    # container starts, which would hide the mount underneath it.
-    mounts = (
-        ["-v", f"{artifact_dir}:/opt/preview-artifact:ro"] if artifact_dir else []
+    if client is None:
+        raise PreviewError("a Hetzner client is required to provision a machine")
+    private_key, public_key = generate_host_key()
+    server = client.create_server(
+        name, server_type, image, labels, ssh_keys, machine_user_data(private_key, public_key)
     )
-    run(
-        [
-            "docker", "run", "-d", "--privileged", "--name", name, *label_arguments,
-            *mounts,
-            # The machine runs its own Docker daemon, like a VM would.
-            # Sharing the host daemon's socket makes the launcher's
-            # container inspections time out. Ubuntu, not the Alpine
-            # dind image: the launcher binaries are glibc programs.
-            "ubuntu:24.04", "sleep", "infinity",
-        ]
+    return Machine(
+        name=name,
+        provider=provider,
+        host=_hetzner_host(server),
+        machine_id=str(server.get("id", "")),
+        host_key=public_key,
     )
-    return Machine(name=name, provider=provider)
 
 
 def destroy_machine(
     pr: int,
     provider: str = "hetzner",
     client: HetznerClient | None = None,
-    runner: Callable[[Sequence[str]], str] | None = None,
     dry_run: bool = False,
 ) -> int:
     """Deletes every machine of one pull request. Returns the count removed."""
     number = _pull_request_number(pr)
     if provider not in PROVIDERS:
         raise PreviewError(f"unknown preview machine provider {provider!r}")
-    if provider == "hetzner":
-        if client is None:
-            raise PreviewError("a Hetzner client is required to destroy a machine")
-        servers = client.servers_for_pr(number)
-        for server in servers:
-            if not dry_run:
-                client.delete_server(str(server.get("id", "")))
-            print(f"{'would delete' if dry_run else 'deleted'} machine {server.get('name', server.get('id', ''))}")
-        return len(servers)
-    run = runner or _run_docker
-    name = machine_name(number)
-    if dry_run:
-        print(f"would delete machine {name}")
-        return 1
-    try:
-        with contextlib.redirect_stdout(io.StringIO()):
-            run(["docker", "rm", "-f", name])
-    except PreviewError:
-        print(f"machine {name} was not present")
-        return 0
-    print(f"deleted machine {name}")
-    return 1
+    if client is None:
+        raise PreviewError("a Hetzner client is required to destroy a machine")
+    servers = client.servers_for_pr(number)
+    for server in servers:
+        if not dry_run:
+            client.delete_server(str(server.get("id", "")))
+        print(f"{'would delete' if dry_run else 'deleted'} machine {server.get('name', server.get('id', ''))}")
+    return len(servers)
 
 
 def sweep_machines(
@@ -1539,19 +1296,16 @@ def sweep_machines(
 ) -> int:
     """Deletes every preview machine whose TTL has passed."""
     moment = int(now) if now is not None else int(datetime.now(timezone.utc).timestamp())
-    if provider == "hetzner":
-        if client is None:
-            raise PreviewError("a Hetzner client is required to sweep machines")
-        expired = expired_machines(client.list_servers(), moment)
-        for server in expired:
-            if not dry_run:
-                client.delete_server(str(server.get("id", "")))
-            print(f"{'would delete' if dry_run else 'deleted'} expired machine {server.get('name', server.get('id', ''))}")
-        return len(expired)
-    if provider == "local":
-        print("the local provider has no machines to sweep; its host is ephemeral")
-        return 0
-    raise PreviewError(f"unknown preview machine provider {provider!r}")
+    if provider not in PROVIDERS:
+        raise PreviewError(f"unknown preview machine provider {provider!r}")
+    if client is None:
+        raise PreviewError("a Hetzner client is required to sweep machines")
+    expired = expired_machines(client.list_servers(), moment)
+    for server in expired:
+        if not dry_run:
+            client.delete_server(str(server.get("id", "")))
+        print(f"{'would delete' if dry_run else 'deleted'} expired machine {server.get('name', server.get('id', ''))}")
+    return len(expired)
 
 
 def _machine_client() -> HetznerClient:
@@ -1569,11 +1323,10 @@ def command_provision(arguments: argparse.Namespace) -> int:
         arguments.pr,
         arguments.sha,
         provider=arguments.provider,
-        client=_machine_client() if arguments.provider == "hetzner" else None,
+        client=None if arguments.dry_run else _machine_client(),
         server_type=arguments.server_type,
         image=arguments.image,
         ssh_keys=[arguments.ssh_key] if arguments.ssh_key else (),
-        artifact_dir=arguments.artifact_dir,
         dry_run=arguments.dry_run,
     )
     for key, value in machine.outputs().items():
@@ -1590,7 +1343,7 @@ def command_destroy(arguments: argparse.Namespace) -> int:
     removed = destroy_machine(
         arguments.pr,
         provider=arguments.provider,
-        client=_machine_client() if arguments.provider == "hetzner" else None,
+        client=_machine_client(),
         dry_run=arguments.dry_run,
     )
     print(f"removed {removed} machine(s)")
@@ -1601,7 +1354,7 @@ def command_sweep(arguments: argparse.Namespace) -> int:
     """Deletes every preview machine whose TTL has passed."""
     removed = sweep_machines(
         provider=arguments.provider,
-        client=_machine_client() if arguments.provider == "hetzner" else None,
+        client=_machine_client(),
         dry_run=arguments.dry_run,
     )
     print(f"swept {removed} expired machine(s)")
@@ -1625,11 +1378,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     plan.set_defaults(api=True, function=command_plan)
 
-    teardown = commands.add_parser("teardown", help="remove the resources of a preview")
-    teardown.add_argument("--pr", type=int, required=True)
-    teardown.add_argument("--dry-run", action="store_true")
-    teardown.add_argument("--state-dir")
-    teardown.set_defaults(function=command_teardown)
 
     state = commands.add_parser("state", help="show the recorded state of a preview")
     state.add_argument("--pr", type=int, required=True)
@@ -1643,11 +1391,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     verify.add_argument("--sha", default="")
     verify.set_defaults(function=command_verify)
 
+    build = commands.add_parser(
+        "build-run", help="find the secret-less run that built the approved commit"
+    )
+    build.add_argument("--pr", type=int, required=True)
+    build.add_argument("--sha", required=True)
+    build.add_argument("--github-output")
+    build.set_defaults(function=command_build_run)
+
     configure = commands.add_parser(
         "configure", help="record the preview state and print what the host needs"
     )
     configure.add_argument("--pr", type=int, required=True)
-    configure.add_argument("--template", required=True)
+    configure.add_argument("--host", required=True)
     configure.add_argument("--sha", default="")
     configure.add_argument("--state-dir")
     configure.add_argument("--github-output")
@@ -1662,13 +1418,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     report.add_argument("--error", default="")
     report.set_defaults(function=command_report)
 
-    route = commands.add_parser("route", help="write or remove the ingress route")
-    route.add_argument("--pr", type=int, required=True)
-    route.add_argument("--template", default="")
-    route.add_argument("--directory", required=True)
-    route.add_argument("--state-dir")
-    route.add_argument("--remove", action="store_true")
-    route.set_defaults(function=command_route)
 
     provision = commands.add_parser("provision", help="provision the preview machine")
     provision.add_argument("--pr", type=int, required=True)
@@ -1677,7 +1426,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     provision.add_argument("--server-type", default=DEFAULT_SERVER_TYPE)
     provision.add_argument("--image", default=DEFAULT_MACHINE_IMAGE)
     provision.add_argument("--ssh-key", default="")
-    provision.add_argument("--artifact-dir", default="")
     provision.add_argument("--dry-run", action="store_true")
     provision.add_argument("--github-output")
     provision.set_defaults(function=command_provision)

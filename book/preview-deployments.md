@@ -20,28 +20,22 @@ preview keeps that rule: the launcher publishes the dashboard, the Zakura RPC
 endpoint, the P2P port, and lightwalletd on the loopback interface of the
 preview host, and on nothing else.
 
-Reviewers therefore do not reach the preview directly. They reach an
-**ingress** that the maintainers operate:
+Reviewers reach it through **Caddy** on the preview machine itself:
 
 ```
-reviewer ──https──▶ ingress ──http──▶ preview machine ──▶ 127.0.0.1:<dashboard port>
+reviewer ──http──▶ preview machine :80 (Caddy) ──▶ 127.0.0.1:<dashboard port>
 ```
 
-The ingress is a reverse proxy with a certificate for the preview
-domain. It listens on its own public interface and forwards each
-preview address to the dashboard port of that pull request's machine,
-where the launcher publishes it on loopback only. Nothing in the
-repository operates the ingress: how it learns a machine's address is a
-maintainer-side arrangement, and the workflow only reports a preview
-link after the dashboard answers on the machine.
+Caddy listens on the machine's port 80 and forwards to the dashboard on
+loopback. A firewall on the machine leaves only SSH and HTTP open, so the
+Zakura RPC, P2P and lightwalletd ports stay unreachable from outside. There is
+no separate ingress host or DNS record to run: the address a reviewer opens is
+the machine's own, `http://<machine IP>`, and the workflow posts it only after
+a request to it from the runner succeeds.
 
-The address a reviewer opens is built from the `PREVIEW_BASE_URL` repository
-variable, for example `https://pr-412.preview.example.com`. The `{pr}`
-placeholder is replaced with the pull request number.
-
-The ingress decides who may open a preview. Keep it behind the network or the
-authentication the maintainers already use. A preview is not a place for
-anything private, and it is not a security boundary.
+Anyone with the link can open the dashboard. A preview is disposable Regtest
+with no value, so it is not a place for anything private, and it is not a
+security boundary.
 
 ## The isolation
 
@@ -60,7 +54,7 @@ developer's instance is:
 Nothing is shared with production, and nothing is shared with another
 preview. Two previews of two pull requests run on two machines, with two
 instances, two networks, two sets of volumes, and two port blocks. The
-machine is provisioned with Docker and nothing else, receives only the
+machine is provisioned with Docker, Caddy and a firewall, receives only the
 built artifact, and is deleted whole — there is no reused preview host
 for pull request code to persist on between previews.
 
@@ -70,8 +64,7 @@ credentials, no access to production networks, and no cloud metadata
 service beyond what the provider gives every customer. The provider
 token and the SSH key that manages the machine live only in the
 GitHub-hosted jobs that provision and delete it; they are never copied
-to the machine. A fork test provider (`local`, a container on the job's
-own host) exists for CI only and is not a security boundary.
+to the machine.
 
 ## The names
 
@@ -87,7 +80,6 @@ instance's data.
 | Volumes | `ths-preview-pr-412-chain`, `-wallet`, `-lightwalletd`, `-config` |
 | Docker network | `ths-preview-pr-412` |
 | Docker label | `com.zakura.ths.instance=preview-pr-412` |
-| Ingress route | `ths-preview-pr-412.conf` |
 | Host state | `pr-412.json` |
 
 The instance name fits the launcher's rules: one to forty lowercase letters,
@@ -113,8 +105,10 @@ secret. Deploying the built output needs a maintainer.
    repository through the GitHub API — organization membership alone is
    not enough — so only `write`, `maintain`, or `admin` can approve.
 3. The approval is bound to the head commit at the moment of the comment.
-   The workflow checks that the checkout still matches it, provisions a
-   fresh machine, and deploys only what the build produced there.
+   The trusted run never builds: it downloads the artifact of the plain
+   `pull_request` build of that commit, provisions a fresh machine, and runs
+   the artifact only there. If that build has not passed yet, the deploy
+   says so, and the maintainer approves again once it has.
 4. A later commit needs a later approval. The recorded approval names one
    commit, and a new commit does not inherit it.
 
@@ -145,15 +139,17 @@ access to the repository only.
 | --- | --- | --- | --- |
 | `plan` | The workflow's own code. | `contents: read`, `pull-requests: write` | No |
 | `build` | The pull request code, on a plain `pull_request` job. | `contents: read` | No |
-| `deploy` | The workflow's own code on a GitHub-hosted runner, then the built artifact on a fresh machine. | `contents: read`, `pull-requests: write` | The provider token only in its provision step; the SSH key only in its deploy step |
+| `deploy` | The workflow's own code on a GitHub-hosted runner. It copies the built artifact to a fresh machine and runs it only there. | `contents: read`, `pull-requests: write`, `actions: read` (to download the build) | The provider token only in its provision step; the SSH key only in its deploy step |
 | `teardown` | The workflow's own code. | `contents: read`, `pull-requests: write` | The provider token, to delete the machine |
 | `status` | The workflow's own code. | `contents: read`, `pull-requests: write` | No |
 | `sweep` | The workflow's own code. | `contents: read` | The provider token, to delete expired machines |
 
 The `plan`, `deploy`, `teardown`, and `status` jobs check out the base
-branch, so the code that decides and that cleans up is never the code of the
-pull request. The `build` job is the only job that checks out the pull
-request, and it has no secret and no write scope.
+branch in their trusted runs, so the code that decides and that cleans up is
+never the code of the pull request. The `build` job is the only job that
+checks out the pull request, and it runs only in the plain `pull_request` run,
+with no secret and no write scope. So the pull request's code never runs where
+it could reach the base branch's token or Actions cache.
 
 The credentials are short-lived: the workflow uses the automatic
 `GITHUB_TOKEN` of the run, which expires with the run.
@@ -165,14 +161,9 @@ and a maintainer sets them once.
 
 | Variable | Meaning |
 | --- | --- |
-| `PREVIEW_BASE_URL` | The address template, with `{pr}` for the pull request number. Required. |
-| `PREVIEW_PROVIDER` | Which machine provider to provision from: `hetzner` (default, production) or `local` (a container on the job's host, for forks and CI only). |
 | `PREVIEW_SERVER_TYPE` | The cloud server type. Defaults to `cx33` (4 vCPU, 8 GB). |
-| `PREVIEW_MACHINE_IMAGE` | The base image of a preview machine. Defaults to `ubuntu-24.04`; Docker is installed by cloud-init. |
-| `PREVIEW_SSH_PUBLIC_KEY` | The public key installed on a cloud machine, so the deploy job can reach it. The matching private key is the `PREVIEW_SSH_KEY` secret. |
-| `PREVIEW_PROXY_DIR` | The directory the ingress reads its route files from. |
-| `PREVIEW_ROUTE_TEMPLATE` | The route file body, with `{host}`, `{port}`, `{pr}`, and `{instance}`. The default suits Caddy. |
-| `PREVIEW_PROXY_RELOAD` | The command that asks the ingress to reload. It runs as a shell command on the preview host, so only a maintainer may set it. |
+| `PREVIEW_MACHINE_IMAGE` | The base image of a preview machine. Defaults to `ubuntu-24.04`; cloud-init installs Docker, Caddy and the firewall. |
+| `PREVIEW_SSH_PUBLIC_KEY` | The public key installed for `root` on a cloud machine, so the deploy job can reach it. The matching private key is the `PREVIEW_SSH_KEY` secret. The machine's own host key is generated at provisioning and checked on every connection. |
 
 Two repository secrets exist, and neither reaches a preview machine:
 `PREVIEW_CLOUD_TOKEN` (the provider token, read only by the
@@ -183,9 +174,6 @@ read only by the deploy job's step on the runner).
 `THS_PREVIEW_STATE_DIR` on the preview host names the directory that holds
 one state file per preview. It defaults to
 `~/.local/state/ths-preview`.
-
-The workflow fails with a clear message when `PREVIEW_BASE_URL` is missing,
-rather than deploying a preview nobody can reach.
 
 ## The cleanup
 
@@ -198,12 +186,6 @@ never waits for a preview environment approval, and it can be run again
 by hand. Because the state that names the preview is only forgotten
 after a removal succeeds, a failed teardown keeps everything a retry
 needs.
-
-The `local` test provider has no cloud machine to delete: its container
-and instance resources are removed by label
-(`com.zakura.ths.instance=preview-pr-412`) at the end of the deploy job
-and by the teardown job, and a resource that carries a different label
-is always kept.
 
 An hourly sweep deletes every labelled cloud machine whose TTL has
 passed, so a missed close event cannot leak a machine that bills by
@@ -233,10 +215,9 @@ monthly cap, deleted machines billed only for their hours):
 | CX33 (4 vCPU, 8 GB) | €0.0136 | €0.08 | €0.33 |
 | CPX22 (2 vCPU, 4 GB) | €0.0272 | €0.16 | €0.65 |
 
-A month adds one small always-on ingress host (a CX23 is about €5.49)
-that routes each preview address to its machine. At an average
-lifetime of 12 hours on a CX33, 10 previews cost about €7 a month,
-50 previews about €14, and 100 previews about €22, ingress included.
+There is no always-on host: Caddy runs on each preview machine. At an
+average lifetime of 12 hours on a CX33, 10 previews cost about €1.60 a
+month, 50 previews about €8, and 100 previews about €16.
 The TTL and a concurrency cap on provisioned machines bound the worst
 case. Before enabling previews, confirm the machine size with one real
 run that records peak memory and CPU, and re-check the provider's

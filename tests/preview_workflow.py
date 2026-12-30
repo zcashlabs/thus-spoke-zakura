@@ -66,8 +66,9 @@ def section(text: str, header: str, indent: int) -> str:
 class FakeClient(preview.GitHubClient):
     """A GitHub client that answers from memory."""
 
-    def __init__(self, pull_requests=None, comments=None, permissions=None):
+    def __init__(self, pull_requests=None, comments=None, permissions=None, runs=None):
         super().__init__("owner/repo", "token")
+        self.runs = list(runs or [])
         self.pull_requests = dict(pull_requests or {})
         self.comment_lists = dict(comments or {})
         self.permissions = dict(permissions or {"maintainer": "admin"})
@@ -81,6 +82,9 @@ class FakeClient(preview.GitHubClient):
 
     def pull_request(self, number: int) -> dict:
         return self.pull_requests.get(number, {})
+
+    def build_runs(self, sha: str) -> list[dict]:
+        return list(self.runs)
 
     def comments(self, number: int) -> list[dict]:
         return list(self.comment_lists.get(number, []))
@@ -104,23 +108,6 @@ class FakeClient(preview.GitHubClient):
                     comment["body"] = body
                     return comment
         return {"id": comment_id}
-
-
-class FakeDocker:
-    """A Docker command runner that answers from memory."""
-
-    def __init__(self, labels: dict[str, str]):
-        self.labels = dict(labels)
-        self.calls: list[list[str]] = []
-
-    def __call__(self, arguments) -> str:
-        self.calls.append(list(arguments))
-        if arguments[:2] == ["docker", "inspect"]:
-            name = arguments[-1]
-            if name not in self.labels:
-                raise preview.PreviewError(f"Error response from daemon: No such object: {name}")
-            return self.labels[name] + "\n"
-        return ""
 
 
 def comment_body(author: str, association: str, body: str) -> dict:
@@ -178,41 +165,6 @@ class NameTests(unittest.TestCase):
         for number in (None, "412", 4.12, True, [412]):
             with self.assertRaises(preview.PreviewError):
                 preview.instance_name(number)
-
-    def test_resource_names_match_the_launcher_layout(self):
-        names = preview.resource_names(412)
-        self.assertEqual(
-            names["containers"],
-            [
-                "ths-preview-pr-412-app",
-                "ths-preview-pr-412-zakura",
-                "ths-preview-pr-412-lightwalletd",
-                "ths-preview-pr-412-init",
-            ],
-        )
-        self.assertEqual(
-            names["volumes"],
-            [
-                "ths-preview-pr-412-chain",
-                "ths-preview-pr-412-wallet",
-                "ths-preview-pr-412-lightwalletd",
-                "ths-preview-pr-412-config",
-            ],
-        )
-        self.assertEqual(names["network"], "ths-preview-pr-412")
-
-    def test_resources_of_two_pull_requests_never_collide(self):
-        first = preview.resource_names(1)
-        second = preview.resource_names(2)
-        everything = first["containers"] + first["volumes"] + [first["network"]]
-        other = second["containers"] + second["volumes"] + [second["network"]]
-        self.assertEqual(set(everything) & set(other), set())
-
-    def test_resources_do_not_collide_with_a_developer_instance(self):
-        names = preview.resource_names(412)
-        everything = names["containers"] + names["volumes"] + [names["network"]]
-        for name in everything:
-            self.assertNotIn("ths-alice", name)
 
 
 # --------------------------------------------------------------------------
@@ -291,26 +243,6 @@ class PortTests(unittest.TestCase):
 # --------------------------------------------------------------------------
 
 
-class UrlTests(unittest.TestCase):
-    def test_url_replaces_the_placeholder(self):
-        self.assertEqual(
-            preview.preview_url("https://pr-{pr}.preview.example.com", 412),
-            "https://pr-412.preview.example.com",
-        )
-
-    def test_url_requires_the_placeholder(self):
-        with self.assertRaises(preview.PreviewError):
-            preview.preview_url("https://preview.example.com", 412)
-
-    def test_url_requires_an_http_address(self):
-        with self.assertRaises(preview.PreviewError):
-            preview.preview_url("ftp://pr-{pr}.example.com", 412)
-
-    def test_url_rejects_a_pull_request_number_that_is_not_positive(self):
-        with self.assertRaises(preview.PreviewError):
-            preview.preview_url("https://pr-{pr}.example.com", 0)
-
-
 # --------------------------------------------------------------------------
 # State
 # --------------------------------------------------------------------------
@@ -348,12 +280,6 @@ class StateTests(unittest.TestCase):
         with self.assertRaises(preview.PreviewError):
             preview.read_state(self.root, 412)
 
-    def test_clear_state_reports_whether_it_removed_anything(self):
-        preview.write_state(
-            self.root, preview.PreviewState(pr=412, instance=preview.instance_name(412))
-        )
-        self.assertTrue(preview.clear_state(self.root, 412))
-        self.assertFalse(preview.clear_state(self.root, 412))
 
     def test_state_files_are_scoped_to_the_pull_request(self):
         preview.write_state(
@@ -700,77 +626,6 @@ class PlanTests(unittest.TestCase):
 # --------------------------------------------------------------------------
 
 
-class TeardownTests(unittest.TestCase):
-    def owned(self) -> dict[str, str]:
-        names = preview.resource_names(412)
-        labels = {name: "preview-pr-412" for name in names["containers"]}
-        labels.update({name: "preview-pr-412" for name in names["volumes"]})
-        labels[names["network"]] = "preview-pr-412"
-        return labels
-
-    def test_owned_resources_are_removed(self):
-        docker = FakeDocker(self.owned())
-        removals = preview.teardown_resources(412, docker, apply=True)
-        self.assertTrue(all(removal.removed for removal in removals))
-        self.assertEqual(len(removals), 9)
-        self.assertIn(["docker", "rm", "-f", "ths-preview-pr-412-app"], docker.calls)
-        self.assertIn(["docker", "volume", "rm", "ths-preview-pr-412-chain"], docker.calls)
-        self.assertIn(["docker", "network", "rm", "ths-preview-pr-412"], docker.calls)
-
-    def test_resources_of_another_instance_are_kept(self):
-        labels = self.owned()
-        labels["ths-preview-pr-412-app"] = "alice"
-        docker = FakeDocker(labels)
-        removals = preview.teardown_resources(412, docker, apply=True)
-        kept = [removal for removal in removals if "was kept" in removal.reason]
-        self.assertEqual(len(kept), 1)
-        self.assertEqual(kept[0].name, "ths-preview-pr-412-app")
-        self.assertNotIn(["docker", "rm", "-f", "ths-preview-pr-412-app"], docker.calls)
-
-    def test_missing_resources_are_reported(self):
-        docker = FakeDocker({})
-        removals = preview.teardown_resources(412, docker, apply=True)
-        self.assertEqual(len(removals), 9)
-        self.assertTrue(all("not present" in removal.reason for removal in removals))
-        self.assertFalse(any(removal.removed for removal in removals))
-        self.assertFalse(any(removal.failed for removal in removals))
-
-    def test_a_broken_docker_is_reported(self):
-        def broken(arguments):
-            raise preview.PreviewError("Cannot connect to the Docker daemon")
-
-        removals = preview.teardown_resources(412, broken, apply=True)
-        self.assertTrue(all(removal.failed for removal in removals))
-
-    def test_dry_run_removes_nothing(self):
-        docker = FakeDocker(self.owned())
-        removals = preview.teardown_resources(412, docker, apply=False)
-        self.assertFalse(any(removal.removed for removal in removals))
-        self.assertTrue(all("would be removed" in removal.reason for removal in removals))
-        self.assertFalse([call for call in docker.calls if call[:2] != ["docker", "inspect"]])
-
-    def test_every_resource_of_the_instance_is_covered(self):
-        removals = preview.teardown_resources(412, FakeDocker(self.owned()), apply=False)
-        names = preview.resource_names(412)
-        covered = {removal.name for removal in removals}
-        self.assertEqual(
-            covered, set(names["containers"]) | set(names["volumes"]) | {names["network"]}
-        )
-
-    def test_the_launcher_metadata_is_removed(self):
-        with tempfile.TemporaryDirectory() as directory:
-            os.environ["XDG_CONFIG_HOME"] = directory
-            self.addCleanup(os.environ.pop, "XDG_CONFIG_HOME", None)
-            metadata = preview.launcher_metadata_directory(412)
-            self.assertEqual(metadata.name, "preview-pr-412")
-            self.assertEqual(metadata.parent.name, "thus-spoke-zakura")
-            metadata.mkdir(parents=True)
-            (metadata / "instance.json").write_text("{}", encoding="utf-8")
-            self.assertTrue(preview.remove_launcher_metadata(412))
-            self.assertFalse(metadata.exists())
-            self.assertFalse(preview.remove_launcher_metadata(412))
-
-
 class VerifyTests(unittest.TestCase):
     def test_an_open_pull_request_at_the_approved_commit_passes(self):
         client = FakeClient(
@@ -802,58 +657,27 @@ class VerifyTests(unittest.TestCase):
             preview.verify_approval(412, "a" * 40, None)
 
 
-class RouteTests(unittest.TestCase):
-    def test_route_template_carries_the_host_and_the_port(self):
-        rendered = preview.render_route(
-            "{host} {{\n    reverse_proxy 127.0.0.1:{port}\n}}\n".replace("{{", "{").replace("}}", "}"),
-            host="pr-412.preview.example.com",
-            port=33535,
-            pr=412,
-            instance="preview-pr-412",
-        )
-        self.assertIn("pr-412.preview.example.com {", rendered)
-        self.assertIn("reverse_proxy 127.0.0.1:33535", rendered)
+class BuildRunTests(unittest.TestCase):
+    """The deploy job only ever downloads the secret-less build."""
 
-    def test_route_rejects_an_unknown_placeholder(self):
+    def test_the_newest_build_of_the_approved_commit_wins(self):
+        client = FakeClient(
+            runs=[{"id": 7, "head_sha": "a" * 40}, {"id": 9, "head_sha": "a" * 40}]
+        )
+        self.assertEqual(preview.build_run("a" * 40, client), 9)
+
+    def test_a_build_of_another_commit_is_never_deployed(self):
+        client = FakeClient(runs=[{"id": 9, "head_sha": "b" * 40}])
         with self.assertRaises(preview.PreviewError):
-            preview.render_route(
-                "{host} {unknown}",
-                host="pr-412.preview.example.com",
-                port=33535,
-                pr=412,
-                instance="preview-pr-412",
-            )
+            preview.build_run("a" * 40, client)
 
-    def test_default_route_template_is_a_proxy_route(self):
-        rendered = preview.render_route(
-            preview.DEFAULT_ROUTE_TEMPLATE,
-            host="pr-412.preview.example.com",
-            port=33535,
-            pr=412,
-            instance="preview-pr-412",
-        )
-        self.assertIn("127.0.0.1:33535", rendered)
-        self.assertNotIn("{host}", rendered)
-        self.assertNotIn("{port}", rendered)
+    def test_an_approval_before_the_build_has_passed_is_refused(self):
+        with self.assertRaises(preview.PreviewError):
+            preview.build_run("a" * 40, FakeClient())
 
-    def test_route_file_is_written_and_removed(self):
-        with tempfile.TemporaryDirectory() as directory:
-            path = preview.write_route(directory, 412, "route\n")
-            self.assertTrue(path.is_file())
-            self.assertEqual(path.name, "ths-preview-pr-412.conf")
-            self.assertTrue(preview.remove_route(directory, 412))
-            self.assertFalse(path.exists())
-            self.assertFalse(preview.remove_route(directory, 412))
-
-    def test_route_path_is_scoped_to_the_pull_request(self):
-        with tempfile.TemporaryDirectory() as directory:
-            self.assertNotEqual(
-                preview.proxy_route_path(directory, 412),
-                preview.proxy_route_path(directory, 413),
-            )
-
-    def test_route_path_is_absent_without_an_ingress(self):
-        self.assertIsNone(preview.proxy_route_path(None, 412))
+    def test_a_build_without_an_approved_commit_is_refused(self):
+        with self.assertRaises(preview.PreviewError):
+            preview.build_run("", FakeClient(runs=[{"id": 9, "head_sha": ""}]))
 
 
 class EnsurePreviewTests(unittest.TestCase):
@@ -864,30 +688,30 @@ class EnsurePreviewTests(unittest.TestCase):
 
     def test_first_call_allocates_a_port_block(self):
         state = preview.ensure_preview(
-            412, "https://pr-{pr}.preview.example.com", self.root, sha="a" * 40
+            412, "203.0.113.7", self.root, sha="a" * 40
         )
         self.assertEqual(state.instance, "preview-pr-412")
         self.assertEqual(state.port_offset % 10, 0)
-        self.assertEqual(state.url, "https://pr-412.preview.example.com")
+        self.assertEqual(state.url, "http://203.0.113.7")
         self.assertEqual(state.sha, "a" * 40)
 
     def test_a_later_commit_keeps_the_port_block(self):
-        first = preview.ensure_preview(412, "https://pr-{pr}.preview.example.com", self.root)
+        first = preview.ensure_preview(412, "203.0.113.7", self.root)
         second = preview.ensure_preview(
-            412, "https://pr-{pr}.preview.example.com", self.root, sha="b" * 40
+            412, "203.0.113.7", self.root, sha="b" * 40
         )
         self.assertEqual(first.port_offset, second.port_offset)
         self.assertEqual(second.sha, "b" * 40)
 
+    def test_a_machine_without_an_address_is_refused(self):
+        with self.assertRaises(preview.PreviewError):
+            preview.ensure_preview(412, "", self.root)
+
     def test_the_state_is_recorded(self):
-        preview.ensure_preview(412, "https://pr-{pr}.preview.example.com", self.root)
+        preview.ensure_preview(412, "203.0.113.7", self.root)
         stored = preview.read_state(self.root, 412)
         self.assertIsNotNone(stored)
         self.assertEqual(stored.pr, 412)
-
-    def test_a_template_without_a_placeholder_is_refused(self):
-        with self.assertRaises(preview.PreviewError):
-            preview.ensure_preview(412, "https://preview.example.com", self.root)
 
 
 class CommandTests(unittest.TestCase):
@@ -965,8 +789,8 @@ class CommandTests(unittest.TestCase):
                     "configure",
                     "--pr",
                     "412",
-                    "--template",
-                    "https://pr-{pr}.preview.example.com",
+                    "--host",
+                    "203.0.113.7",
                     "--sha",
                     "a" * 40,
                     "--state-dir",
@@ -978,22 +802,9 @@ class CommandTests(unittest.TestCase):
             self.assertEqual(code, 0)
             written = outputs.read_text(encoding="utf-8")
             self.assertIn("instance=preview-pr-412", written)
-            self.assertIn("url=https://pr-412.preview.example.com", written)
+            self.assertIn("url=http://203.0.113.7", written)
             self.assertIn("dashboard_port=", written)
 
-    def test_configure_refuses_a_template_without_a_placeholder(self):
-        code = self.run_cli(
-            *[
-                "configure",
-                "--pr",
-                "412",
-                "--template",
-                "https://preview.example.com",
-                "--state-dir",
-                self.root,
-            ]
-        )
-        self.assertEqual(code, 2)
 
     def test_report_writes_the_status_comment(self):
         code = self.run_cli(
@@ -1058,47 +869,6 @@ class CommandTests(unittest.TestCase):
         body = self.client.updated[0][1]
         self.assertNotIn("https://pr-412.example.com", body)
 
-    def test_teardown_clears_the_state(self):
-        preview.write_state(
-            self.root, preview.PreviewState(pr=412, instance=preview.instance_name(412))
-        )
-        original = preview._run_docker
-        preview._run_docker = FakeDocker({})
-        self.addCleanup(lambda: setattr(preview, "_run_docker", original))
-        with contextlib.redirect_stdout(io.StringIO()):
-            code = self.run_cli(*["teardown", "--pr", "412", "--state-dir", self.root])
-        self.assertEqual(code, 0)
-        self.assertIsNone(preview.read_state(self.root, 412))
-
-    def test_a_dry_run_teardown_keeps_the_state(self):
-        # A dry run removes nothing, so the state a real retry needs must
-        # survive it.
-        preview.write_state(
-            self.root, preview.PreviewState(pr=412, instance=preview.instance_name(412))
-        )
-        original = preview._run_docker
-        preview._run_docker = FakeDocker({})
-        self.addCleanup(lambda: setattr(preview, "_run_docker", original))
-        with contextlib.redirect_stdout(io.StringIO()):
-            code = self.run_cli(*["teardown", "--pr", "412", "--state-dir", self.root, "--dry-run"])
-        self.assertEqual(code, 0)
-        self.assertIsNotNone(preview.read_state(self.root, 412))
-
-    def test_a_failed_teardown_keeps_the_state_for_a_retry(self):
-        preview.write_state(
-            self.root, preview.PreviewState(pr=412, instance=preview.instance_name(412))
-        )
-
-        def broken(arguments):
-            raise preview.PreviewError("docker is gone")
-
-        original = preview._run_docker
-        preview._run_docker = broken
-        self.addCleanup(lambda: setattr(preview, "_run_docker", original))
-        with contextlib.redirect_stdout(io.StringIO()):
-            code = self.run_cli(*["teardown", "--pr", "412", "--state-dir", self.root])
-        self.assertEqual(code, 1)
-        self.assertIsNotNone(preview.read_state(self.root, 412))
 
     def test_state_reports_a_missing_preview(self):
         code = self.run_cli(*["state", "--pr", "412", "--state-dir", self.root])
@@ -1121,54 +891,6 @@ class CommandTests(unittest.TestCase):
         }
         code = self.run_cli(*["verify", "--pr", "412", "--sha", "a" * 40])
         self.assertEqual(code, 2)
-
-    def test_route_writes_and_removes_the_route(self):
-        preview.ensure_preview(412, "https://pr-{pr}.preview.example.com", self.root)
-        with tempfile.TemporaryDirectory() as directory:
-            code = self.run_cli(
-                *[
-                    "route",
-                    "--pr",
-                    "412",
-                    "--directory",
-                    directory,
-                    "--state-dir",
-                    self.root,
-                ]
-            )
-            self.assertEqual(code, 0)
-            path = pathlib.Path(directory) / "ths-preview-pr-412.conf"
-            self.assertTrue(path.is_file())
-            self.assertIn("127.0.0.1:", path.read_text(encoding="utf-8"))
-            code = self.run_cli(
-                *[
-                    "route",
-                    "--pr",
-                    "412",
-                    "--directory",
-                    directory,
-                    "--state-dir",
-                    self.root,
-                    "--remove",
-                ]
-            )
-            self.assertEqual(code, 0)
-            self.assertFalse(path.exists())
-
-    def test_route_without_a_state_fails(self):
-        with tempfile.TemporaryDirectory() as directory:
-            code = self.run_cli(
-                *[
-                    "route",
-                    "--pr",
-                    "412",
-                    "--directory",
-                    directory,
-                    "--state-dir",
-                    self.root,
-                ]
-            )
-            self.assertEqual(code, 2)
 
 
 class ScenarioTests(unittest.TestCase):
@@ -1275,10 +997,10 @@ class ScenarioTests(unittest.TestCase):
 
     def test_the_preview_keeps_its_port_block_between_commits(self):
         first = preview.ensure_preview(
-            412, "https://pr-{pr}.preview.example.com", self.root, sha="a" * 40
+            412, "203.0.113.7", self.root, sha="a" * 40
         )
         second = preview.ensure_preview(
-            412, "https://pr-{pr}.preview.example.com", self.root, sha="b" * 40
+            412, "203.0.113.7", self.root, sha="b" * 40
         )
         self.assertEqual(first.port_offset, second.port_offset)
         self.assertEqual(first.url, second.url)
@@ -1339,9 +1061,16 @@ class MachineTests(unittest.TestCase):
             int(payload["labels"]["ths.preview.expires"]),
             1000 + preview.MACHINE_TTL_SECONDS,
         )
-        self.assertIn("docker.io", payload["user_data"])
+        user_data = payload["user_data"]
+        for needed in ("docker.io", "caddy", "ufw allow 80/tcp", "ufw --force enable"):
+            self.assertIn(needed, user_data)
+        # The host key the deploy job trusts is the one cloud-init installs.
+        self.assertTrue(machine.host_key.startswith("ssh-ed25519 "))
+        self.assertIn(f"ed25519_public: {machine.host_key}", user_data)
+        self.assertIn("BEGIN OPENSSH PRIVATE KEY", user_data)
+        self.assertEqual(machine.outputs()["machine_host_key"], machine.host_key)
         # No secret is written into the machine's cloud-init.
-        self.assertNotIn("token", payload["user_data"])
+        self.assertNotIn("token", user_data)
 
     def test_hetzner_destroy_deletes_only_this_pull_requests_machines(self):
         servers = [
@@ -1366,23 +1095,6 @@ class MachineTests(unittest.TestCase):
         deletes = [c for c in calls if c[0] == "DELETE"]
         self.assertEqual(deletes, [("DELETE", "/servers/5", None)])
 
-    def test_local_provision_and_destroy_use_one_named_container(self):
-        calls = []
-
-        def runner(arguments):
-            calls.append(list(arguments))
-            return ""
-
-        machine = preview.provision_machine(
-            412, provider="local", runner=runner, now=1000, artifact_dir="/tmp/artifacts"
-        )
-        self.assertEqual(machine.name, "ths-preview-pr-412")
-        self.assertIn("/tmp/artifacts:/opt/preview-artifact:ro", calls[0])
-        self.assertIn("ubuntu:24.04", calls[0])
-        self.assertEqual(calls[0][:5], ["docker", "run", "-d", "--privileged", "--name"])
-        removed = preview.destroy_machine(412, provider="local", runner=runner)
-        self.assertEqual(removed, 1)
-        self.assertEqual(calls[-1], ["docker", "rm", "-f", "ths-preview-pr-412"])
 
     def test_unknown_provider_is_refused(self):
         with self.assertRaises(preview.PreviewError):
@@ -1463,7 +1175,6 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertNotIn("environment:", deploy)
         self.assertIn("runs-on: ubuntu-latest", deploy)
         self.assertIn("provision", deploy)
-        self.assertIn("machine_provider", deploy)
 
     def test_the_teardown_job_uses_no_preview_environment(self):
         # Closing a pull request must never wait for an environment
@@ -1481,6 +1192,42 @@ class WorkflowContractTests(unittest.TestCase):
         # on the GitHub-hosted runner - never in a step that runs code
         # on the machine itself.
         self.assertEqual(deploy.count("secrets.PREVIEW_CLOUD_TOKEN"), 1)
+
+    def test_only_a_plain_pull_request_run_builds(self):
+        # A trusted run never checks out or runs the pull request's code,
+        # so the code can never reach the base branch's cache or token.
+        build = section(self.text, "build:", 2)
+        condition = section(build, "if: >-", 4)
+        # Every other condition is joined to the event check with `&&`.
+        self.assertIn("github.event_name == 'pull_request'\n      && (", condition)
+
+    def test_the_deploy_job_downloads_the_build_instead_of_building(self):
+        deploy = section(self.text, "deploy:", 2)
+        self.assertIn("needs: plan\n", deploy + "\n")
+        self.assertIn("build-run", deploy)
+        self.assertIn("run-id: ${{ steps.build.outputs.run_id }}", deploy)
+        self.assertNotIn("refs/pull/", deploy)
+        self.assertNotIn("cargo ", deploy)
+
+    def test_the_build_runs_only_on_the_preview_machine(self):
+        # The artifact is pull request code. The trusted runner copies it,
+        # but only the machine executes it.
+        for job in ("deploy:", "teardown:", "sweep:", "status:"):
+            text = section(self.text, job, 2)
+            for line in text.splitlines():
+                if "preview-artifact/ths" in line:
+                    self.assertIn("/tmp/preview-artifact/ths", line)
+        self.assertNotIn("--privileged", self.text)
+
+    def test_the_machine_host_key_is_checked(self):
+        self.assertNotIn("StrictHostKeyChecking=no", self.text)
+        self.assertIn("StrictHostKeyChecking=yes", self.text)
+
+    def test_the_link_is_reported_only_after_it_answers(self):
+        deploy = section(self.text, "deploy:", 2)
+        answers = deploy.index("Wait until the preview answers at its address")
+        reported = deploy.index("--state deployed")
+        self.assertLess(answers, reported)
 
     def test_the_workflow_only_publishes_loopback_addresses(self):
         self.assertNotIn("0.0.0.0:", self.text)
