@@ -113,15 +113,27 @@ jobs:
           node-version: 24
       - name: Install native build dependencies
         if: steps.native-deps-cache.outputs.cache-hit != 'true' && runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y clang libclang-dev cmake pkg-config protobuf-compiler
-      - name: Install native build dependencies
-        if: steps.native-deps-cache.outputs.cache-hit != 'true' && runner.os == 'macOS'
+        run: sudo apt-get update && sudo apt-get install -y clang libclang-dev cmake pkg-config
+      # Ubuntu 22.04 packages protoc 3.12, which rejects ztreamer's proto3 optional fields.
+      - name: Install pinned protoc
+        if: steps.native-deps-cache.outputs.cache-hit != 'true'
         shell: bash
         run: |
           set -euo pipefail
           version=37.0
-          archive="protoc-${version}-osx-universal_binary.zip"
-          sha256=98cdf5b2aabb6f02648b21e2940faca114997da183c758411000654990d60fce
+          case "${{ matrix.target }}" in
+            x86_64-unknown-linux-gnu)
+              platform=linux-x86_64
+              sha256=afa8f4004b4c8f446c03359258f6819d57bf061e6a92d5d52b42949a28c6ba88 ;;
+            aarch64-unknown-linux-gnu)
+              platform=linux-aarch_64
+              sha256=65c266336ad9eaa4ba9eea385ba33f226286dedb04f299bc428f359bafa78460 ;;
+            *-apple-darwin)
+              platform=osx-universal_binary
+              sha256=98cdf5b2aabb6f02648b21e2940faca114997da183c758411000654990d60fce ;;
+            *) echo "No pinned protoc for ${{ matrix.target }}" >&2; exit 1 ;;
+          esac
+          archive="protoc-${version}-${platform}.zip"
           curl --proto '=https' --tlsv1.2 -fsSL -o "$RUNNER_TEMP/$archive" \
             "https://github.com/protocolbuffers/protobuf/releases/download/v${version}/${archive}"
           echo "${sha256}  $RUNNER_TEMP/$archive" | shasum -a 256 -c -

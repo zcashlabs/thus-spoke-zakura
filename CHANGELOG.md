@@ -4,11 +4,20 @@ For earlier releases, see [GitHub Releases](https://github.com/zcashlabs/thus-sp
 
 ## Unreleased
 
+## v0.6.0
+
+![Thus Spoke Zakura v0.6.0 release artwork](https://raw.githubusercontent.com/zcashlabs/thus-spoke-zakura/v0.6.0/docs/images/release.svg)
+
+Local chains now run NU8 with post-quantum transparent payments, one embedded
+ztreamer process replaces the separate Zakura node and lightwalletd, and
+`ths start --detach` leaves an environment running in the background.
+
 ### Action required
 
 - **Recreate instances:** The wallet moves to Zakura Common 7.0.1-rc.3 and
   backend/SQLite 0.2.0-rc.14, for NU8. Stop and start each instance after
-  updating.
+  updating. [#486](https://github.com/zcashlabs/thus-spoke-zakura/pull/486),
+  [#490](https://github.com/zcashlabs/thus-spoke-zakura/pull/490)
 
 ### New
 
@@ -18,17 +27,43 @@ For earlier releases, see [GitHub Releases](https://github.com/zcashlabs/thus-sp
   coinbase transactions and fees follow ZIP 317 revision 3, which counts
   transparent inputs by size. `POST /api/v1/transactions/decode` reads v7
   transactions, including their post-quantum inputs and outputs, explicit fee
-  and NSM amount.
+  and NSM amount. [#486](https://github.com/zcashlabs/thus-spoke-zakura/pull/486)
 - **Post-quantum transparent (Bonsai) payments:** Once NU8 is active, each
   account shows a `turegtest` post-quantum address and its
   `pq_transparent_zatoshi` balance. The `pq_transparent` pool works in the
   faucet, sends and quotes from the API, CLI and dashboard: Ironwood to a
   post-quantum address, and post-quantum coins to Ironwood, transparent or
-  post-quantum addresses.
+  post-quantum addresses. [#486](https://github.com/zcashlabs/thus-spoke-zakura/pull/486)
 - **Detached start:** `ths start --detach` (`-d`) returns once the environment
   is ready and leaves it running in the background, for the native runtime and
-  Docker. `ths stop` deletes it.
-  [#147](https://github.com/zcashlabs/thus-spoke-zakura/issues/147)
+  Docker. `ths stop` deletes it. [#308](https://github.com/zcashlabs/thus-spoke-zakura/pull/308)
+- **Batch activity:** Each `GET /api/v1/activity` entry for a multi-recipient
+  ZIP-321 send lists its payments in `outputs`. [#484](https://github.com/zcashlabs/thus-spoke-zakura/pull/484)
+
+### Changed
+
+- **Embedded ztreamer:** Zakura 1.10.0 and the light wallet server run in one
+  `ztreamer` 0.4.4 process. Native bundles ship `ztreamerd` instead of `zakurad`
+  and `lightwalletd`, and Docker runs two containers instead of three. Endpoints,
+  `THS_*` variables, and `ths logs lightwalletd` are unchanged. [#479](https://github.com/zcashlabs/thus-spoke-zakura/pull/479)
+- **Dependencies:** Refreshed crates clear 15 of 16 `cargo audit` findings. The
+  remaining one, in `rusqlite` 0.37, waits on the wallet crates.
+  [#490](https://github.com/zcashlabs/thus-spoke-zakura/pull/490)
+
+### Fixes
+
+- **CLI:** Read-only commands end quietly when the reader closes the pipe,
+  `ths doctor`, `pull`, and `build` keep Docker's own error, and `ths logs
+  --head` no longer prints Docker errors as log lines. [#408](https://github.com/zcashlabs/thus-spoke-zakura/pull/408),
+  [#447](https://github.com/zcashlabs/thus-spoke-zakura/pull/447), [#448](https://github.com/zcashlabs/thus-spoke-zakura/pull/448)
+- **Blocks API:** `GET /api/v1/blocks` rejects `limit=0`. [#485](https://github.com/zcashlabs/thus-spoke-zakura/pull/485)
+- **ZcashJS example:** Runs on ztreamer and NU8 with ZcashJS 2.0.1. [#488](https://github.com/zcashlabs/thus-spoke-zakura/pull/488)
+
+### Credits and comparison
+
+- **Contributors:** @Abidoyesimze, @amiabix, @AnmolBansalDEV, @lopeselio,
+  @megabyte0x, @raizo07, and @Yonkoo11.
+- **Full changelog:** [Compare v0.5.1 with v0.6.0](https://github.com/zcashlabs/thus-spoke-zakura/compare/v0.5.1...v0.6.0).
 
 ## v0.5.1
 

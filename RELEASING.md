@@ -15,7 +15,16 @@ workflows must not weaken repository policy.
 ## Prepare a release
 
 1. Update `[workspace.package].version` in `Cargo.toml` and commit it through a
-   reviewed pull request.
+   reviewed pull request. In the same pull request, add the `CHANGELOG.md`
+   section and change the version on the `VERSION` line of
+   `docs/images/release.svg`, the artwork every release shares. Link it at the
+   release tag so earlier notes keep their own version; the image appears once
+   the tag is pushed:
+
+   ```markdown
+   ![Thus Spoke Zakura v0.6.0 release artwork](https://raw.githubusercontent.com/zcashlabs/thus-spoke-zakura/v0.6.0/docs/images/release.svg)
+   ```
+
 2. Run the `Release candidate` workflow manually. This is a dry run: it tests
    and builds every launcher, native runtime, and image target but pushes nothing.
 3. From the final commit on `main`, create and push the matching signed or
@@ -84,7 +93,7 @@ and clean-Mac download testing remain separate release work.
 `native/runtime.json` pins the `ztreamer` source commit (which embeds Zakura).
 `tools/build_native.sh NEW_OUTPUT_DIR` builds `ztreamerd`, `ths-server`, and the
 web dashboard, then packages a native runtime for the host architecture. Builds
-need Rust 1.98, Node 24, a C/C++ toolchain, CMake, and protobuf tools (`protoc`).
+need Rust 1.98, Node 24, a C/C++ toolchain, CMake, and `protoc` 3.15 or newer.
 The release matrix builds and smoke-tests real wallet operations on Intel and
 ARM macOS and Linux. `tools/package_native.mjs` can also package existing local
 binaries; it requires a new output directory and includes upstream licenses.
