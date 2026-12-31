@@ -78,6 +78,7 @@ if cleanup fails, keep any recovery files that exist and follow the
 - [CLI reference](https://ths.zypherpunk.xyz/book/cli.html)
 - [Develop from source and run tests](https://ths.zypherpunk.xyz/book/development.html)
 - [Troubleshooting](https://ths.zypherpunk.xyz/book/troubleshooting.html)
+- [Pull request previews](book/preview-deployments.md)
 
 Every book page is also available as Markdown by replacing `.html` with `.md`.
 Read the [whole book as Markdown](https://ths.zypherpunk.xyz/book/book.md),

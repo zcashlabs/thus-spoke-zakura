@@ -1,0 +1,444 @@
+name: Pull request preview
+
+# A preview is a throwaway Regtest environment for one pull request, so a
+# reviewer can test a change end to end without running the branch locally.
+#
+# The rules this workflow follows:
+#
+#   * Pull request code never runs with a secret or in a trusted run. It is
+#     built only in a plain `pull_request` job on a GitHub-hosted runner: no
+#     secret, no environment, and a read-only token. The deploy job
+#     downloads that build and runs it only on the preview machine.
+#   * The approval is explicit. A maintainer with write access to this
+#     repository comments `/preview approve` on the pull request, and the
+#     workflow binds that approval to the head commit at that moment. A
+#     later commit needs a later approval.
+#   * Every preview runs on its own throwaway machine, provisioned per
+#     pull request and deleted when the pull request closes or its TTL
+#     expires. The machine receives no secret and no access to anything
+#     else; Caddy forwards its port 80 to the dashboard on loopback, and a
+#     firewall leaves only SSH and HTTP open. The built output is treated as
+#     untrusted there.
+#   * Every preview is removed when the pull request closes, and the removal
+#     can be run again by hand. An hourly sweep deletes expired machines.
+#
+# The access path, the isolation, the resource naming, the secrets, and the
+# cleanup are described in book/preview-deployments.md.
+
+on:
+  # The build runs as a plain pull_request job, so it can never see a
+  # secret. The trusted events below run the decisions and the cleanup.
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  pull_request_target:
+    types: [opened, synchronize, reopened, closed, ready_for_review]
+  issue_comment:
+    types: [created]
+  schedule:
+    - cron: "30 * * * *"
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: "Pull request number"
+        required: true
+        type: string
+      action:
+        description: "What the preview host should do"
+        required: true
+        default: deploy
+        type: choice
+        options:
+          - deploy
+          - teardown
+          - status
+
+# Least privilege at the top level. A job that needs more asks for it.
+permissions:
+  contents: read
+
+# One preview per pull request. A new commit cancels the run that is still
+# working on the old one, and a removal waits for a deployment to finish
+# before it cleans up. An unrelated comment cancels nothing, so a review
+# does not stop a deployment that is already running.
+concurrency:
+  group: >-
+    preview-pr-${{ github.event.pull_request.number
+      || github.event.issue.number
+      || inputs.pr }}
+  cancel-in-progress: >-
+    ${{ (github.event_name == 'pull_request_target' && github.event.action != 'closed')
+      || (github.event_name == 'pull_request' && github.event.action != 'closed')
+      || (github.event_name == 'issue_comment' && contains(github.event.comment.body, '/preview'))
+      || (github.event_name == 'workflow_dispatch' && inputs.action != 'teardown') }}
+
+jobs:
+  plan:
+    name: Plan the preview
+    # A comment that is not a preview command has nothing to plan, so the
+    # job never takes a runner for it.
+    if: >-
+      github.event_name != 'schedule'
+      && (github.event_name != 'issue_comment'
+      || contains(github.event.comment.body, '/preview'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: write
+    outputs:
+      action: ${{ steps.plan.outputs.action }}
+      pr: ${{ steps.plan.outputs.pr }}
+      sha: ${{ steps.plan.outputs.sha }}
+      reason: ${{ steps.plan.outputs.reason }}
+      approved_by: ${{ steps.plan.outputs.approved_by }}
+      instance: ${{ steps.plan.outputs.instance }}
+    steps:
+      # The tooling decides what happens, so it comes from the base branch and
+      # never from the pull request. The one exception is a plain
+      # pull_request run, whose plan may only trigger the secret-less build:
+      # the deploy job never runs in a pull_request context.
+      - name: Check out the trusted tooling
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: >-
+            ${{ github.event_name == 'pull_request'
+              && github.event.pull_request.head.sha
+              || github.event.repository.default_branch }}
+          persist-credentials: false
+      - name: Decide what the payload asks for
+        id: plan
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          python3 tools/preview/preview.py plan \
+            --event-name "$GITHUB_EVENT_NAME" \
+            --event "$GITHUB_EVENT_PATH" \
+            --github-output "$GITHUB_OUTPUT"
+      - name: Tell the reviewers that the preview waits for approval
+        if: >-
+          github.event_name == 'pull_request_target'
+          && steps.plan.outputs.action == 'await-approval' && steps.plan.outputs.pr != ''
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PREVIEW_PR: ${{ steps.plan.outputs.pr }}
+          PREVIEW_SHA: ${{ steps.plan.outputs.sha }}
+        run: |
+          python3 tools/preview/preview.py report \
+            --pr "$PREVIEW_PR" \
+            --state await-approval \
+            --sha "$PREVIEW_SHA"
+
+  build:
+    name: Build the pull request
+    needs: plan
+    # Only a plain pull_request run builds, before any approval, so the
+    # artifact is ready when a maintainer approves. A trusted run never
+    # checks out or runs the pull request's code: the deploy job downloads
+    # this build instead.
+    if: >-
+      github.event_name == 'pull_request'
+      && (needs.plan.outputs.action == 'deploy'
+      || needs.plan.outputs.action == 'await-approval')
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    # This job runs the code of the pull request, so it may only read the
+    # repository. It has no secret, no environment, and no write scope.
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the approved commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: refs/pull/${{ needs.plan.outputs.pr }}/head
+          persist-credentials: false
+      - name: Check that the checkout is the approved commit
+        env:
+          APPROVED_SHA: ${{ needs.plan.outputs.sha }}
+        run: |
+          checked_out="$(git rev-parse HEAD)"
+          if [ "$checked_out" != "$APPROVED_SHA" ]; then
+            echo "the checkout is $checked_out but $APPROVED_SHA was approved" >&2
+            exit 1
+          fi
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de
+        with:
+          toolchain: 1.98.0
+      - name: Build the launcher
+        run: cargo build --locked --release -p thus-spoke-zakura
+      - name: Build the runtime images
+        run: ./target/release/ths build --dev
+      - name: Export the build
+        run: |
+          version="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\([^"]*\)"/\1/p' Cargo.toml)"
+          ztreamer="$(sed -n 's/^pub(\([^)]*\)) *const ZTREAMER_IMAGE: &str = "\(.*\)";$/\2/p' \
+            crates/ths-cli/src/runtime/images.rs)"
+          test -n "$version"
+          test -n "$ztreamer"
+          mkdir -p preview-artifact
+          cp target/release/ths preview-artifact/ths
+          docker save "ghcr.io/zcashlabs/thus-spoke-zakura-app:$version" -o preview-artifact/app.tar
+          # A digest-only save loses its tag on load, and the launcher
+          # looks the image up by its full reference. Tag it first.
+          docker tag "$ztreamer" "${ztreamer%%@*}"
+          docker save "${ztreamer%%@*}" -o preview-artifact/ztreamer.tar
+      - name: Upload the build
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: preview-${{ needs.plan.outputs.pr }}-${{ needs.plan.outputs.sha }}
+          path: preview-artifact
+          retention-days: 1
+          if-no-files-found: error
+
+  deploy:
+    name: Deploy the preview
+    needs: plan
+    # A plain pull_request run may build, but it may never deploy: only a
+    # trusted event with a recorded maintainer approval may reach here.
+    if: >-
+      needs.plan.outputs.action == 'deploy'
+      && github.event_name != 'pull_request'
+    # This job runs on a GitHub-hosted runner and provisions a throwaway
+    # machine for this pull request. It never runs the pull request's build:
+    # it copies it to the machine and starts it there. The provider token and
+    # the SSH key stay in their own steps and are never sent to the machine.
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      pull-requests: write
+      actions: read
+    steps:
+      - name: Check out the trusted tooling
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - name: Check that the approval still holds
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PREVIEW_PR: ${{ needs.plan.outputs.pr }}
+          PREVIEW_SHA: ${{ needs.plan.outputs.sha }}
+        run: |
+          python3 tools/preview/preview.py verify \
+            --pr "$PREVIEW_PR" \
+            --sha "$PREVIEW_SHA"
+      - name: Find the build of the approved commit
+        id: build
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PREVIEW_PR: ${{ needs.plan.outputs.pr }}
+          PREVIEW_SHA: ${{ needs.plan.outputs.sha }}
+        run: |
+          python3 tools/preview/preview.py build-run \
+            --pr "$PREVIEW_PR" \
+            --sha "$PREVIEW_SHA" \
+            --github-output "$GITHUB_OUTPUT"
+      - name: Download the build
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: preview-${{ needs.plan.outputs.pr }}-${{ needs.plan.outputs.sha }}
+          path: preview-artifact
+          run-id: ${{ steps.build.outputs.run_id }}
+          github-token: ${{ github.token }}
+      - name: Provision the preview machine
+        id: provision
+        env:
+          PREVIEW_CLOUD_TOKEN: ${{ secrets.PREVIEW_CLOUD_TOKEN }}
+          PREVIEW_SERVER_TYPE: ${{ vars.PREVIEW_SERVER_TYPE || 'cx33' }}
+          PREVIEW_MACHINE_IMAGE: ${{ vars.PREVIEW_MACHINE_IMAGE || 'ubuntu-24.04' }}
+          PREVIEW_SSH_PUBLIC_KEY: ${{ vars.PREVIEW_SSH_PUBLIC_KEY }}
+          PREVIEW_PR: ${{ needs.plan.outputs.pr }}
+          PREVIEW_SHA: ${{ needs.plan.outputs.sha }}
+        run: |
+          args=(--pr "$PREVIEW_PR" --sha "$PREVIEW_SHA"
+            --server-type "$PREVIEW_SERVER_TYPE" --image "$PREVIEW_MACHINE_IMAGE"
+            --github-output "$GITHUB_OUTPUT")
+          if [ -n "$PREVIEW_SSH_PUBLIC_KEY" ]; then
+            args+=(--ssh-key "$PREVIEW_SSH_PUBLIC_KEY")
+          fi
+          python3 tools/preview/preview.py provision "${args[@]}"
+      - name: Record the preview state
+        id: configure
+        env:
+          PREVIEW_PR: ${{ needs.plan.outputs.pr }}
+          PREVIEW_SHA: ${{ needs.plan.outputs.sha }}
+          MACHINE_HOST: ${{ steps.provision.outputs.machine_host }}
+        run: |
+          python3 tools/preview/preview.py configure \
+            --pr "$PREVIEW_PR" \
+            --host "$MACHINE_HOST" \
+            --sha "$PREVIEW_SHA" \
+            --github-output "$GITHUB_OUTPUT"
+      - name: Record the approval before anything is deployed
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PREVIEW_PR: ${{ needs.plan.outputs.pr }}
+          PREVIEW_SHA: ${{ needs.plan.outputs.sha }}
+          PREVIEW_APPROVED_BY: ${{ needs.plan.outputs.approved_by }}
+        run: |
+          python3 tools/preview/preview.py report \
+            --pr "$PREVIEW_PR" \
+            --state approved \
+            --sha "$PREVIEW_SHA" \
+            --approved-by "$PREVIEW_APPROVED_BY"
+      - name: Deploy to the preview machine
+        env:
+          INSTANCE: ${{ steps.configure.outputs.instance }}
+          PORT_OFFSET: ${{ steps.configure.outputs.port_offset }}
+          DASHBOARD_PORT: ${{ steps.configure.outputs.dashboard_port }}
+          MACHINE_HOST: ${{ steps.provision.outputs.machine_host }}
+          MACHINE_HOST_KEY: ${{ steps.provision.outputs.machine_host_key }}
+          PREVIEW_SSH_KEY: ${{ secrets.PREVIEW_SSH_KEY }}
+        run: |
+          # The SSH key lives only in this step on this runner. It is not
+          # copied to the machine, and no other secret is sent there. The
+          # machine's host key was generated at provisioning, so a different
+          # host is refused.
+          install -m 600 /dev/null "$RUNNER_TEMP/preview_key"
+          printf '%s\n' "$PREVIEW_SSH_KEY" > "$RUNNER_TEMP/preview_key"
+          printf '%s %s\n' "$MACHINE_HOST" "$MACHINE_HOST_KEY" > "$RUNNER_TEMP/known_hosts"
+          ssh_opts=(-i "$RUNNER_TEMP/preview_key" -o BatchMode=yes
+            -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$RUNNER_TEMP/known_hosts")
+          for _ in $(seq 1 30); do
+            # Connecting proves the host key. Then wait for cloud-init to
+            # finish installing Docker, Caddy and the firewall.
+            if ssh "${ssh_opts[@]}" "root@$MACHINE_HOST" 'cloud-init status --wait > /dev/null; true' 2>/dev/null; then
+              break
+            fi
+            sleep 10
+          done
+          scp "${ssh_opts[@]}" -r preview-artifact "root@$MACHINE_HOST:/tmp/preview-artifact"
+          ztreamer_ref="$(sed -n 's/^pub(\([^)]*\)) *const ZTREAMER_IMAGE: &str = "\(.*\)";$/\2/p' \
+            crates/ths-cli/src/runtime/images.rs)"
+          ssh "${ssh_opts[@]}" "root@$MACHINE_HOST" \
+            bash -s -- "$INSTANCE" "$PORT_OFFSET" "$ztreamer_ref" "$DASHBOARD_PORT" <<'REMOTE'
+            set -eu
+            INSTANCE="$1"
+            PORT_OFFSET="$2"
+            chmod +x /tmp/preview-artifact/ths
+            docker load --input /tmp/preview-artifact/app.tar
+            docker load --input /tmp/preview-artifact/ztreamer.tar
+            docker pull "$3"
+            printf ':80 {\n\treverse_proxy 127.0.0.1:%s\n}\n' "$4" > /etc/caddy/Caddyfile
+            systemctl reload caddy
+            setsid nohup /tmp/preview-artifact/ths --name "$INSTANCE" \
+              start --docker --port-offset "$PORT_OFFSET" --no-open \
+              > /tmp/ths-preview.log 2>&1 &
+          REMOTE
+      - name: Wait until the preview answers at its address
+        env:
+          PREVIEW_URL: ${{ steps.configure.outputs.url }}
+        run: |
+          # The link is only reported once a reviewer could open it.
+          for _ in $(seq 1 60); do
+            if curl -fsS --max-time 10 -o /dev/null "$PREVIEW_URL"; then
+              echo "the preview answers at $PREVIEW_URL"
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "the preview did not answer at $PREVIEW_URL" >&2
+          exit 1
+      - name: Report the preview
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PREVIEW_PR: ${{ needs.plan.outputs.pr }}
+          PREVIEW_SHA: ${{ needs.plan.outputs.sha }}
+          PREVIEW_URL: ${{ steps.configure.outputs.url }}
+          PREVIEW_APPROVED_BY: ${{ needs.plan.outputs.approved_by }}
+        run: |
+          python3 tools/preview/preview.py report \
+            --pr "$PREVIEW_PR" \
+            --state deployed \
+            --sha "$PREVIEW_SHA" \
+            --url "$PREVIEW_URL" \
+            --approved-by "$PREVIEW_APPROVED_BY"
+      - name: Report the failure
+        if: failure()
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PREVIEW_PR: ${{ needs.plan.outputs.pr }}
+          PREVIEW_SHA: ${{ needs.plan.outputs.sha }}
+          PREVIEW_RUN: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          python3 tools/preview/preview.py report \
+            --pr "$PREVIEW_PR" \
+            --state failed \
+            --sha "$PREVIEW_SHA" \
+            --error "The preview did not deploy. See $PREVIEW_RUN for the log."
+
+  teardown:
+    name: Remove the preview
+    needs: plan
+    if: needs.plan.outputs.action == 'teardown'
+    # Teardown runs on a GitHub-hosted runner and deletes the machine via
+    # the provider API. It names no environment, so closing a pull request
+    # never waits for an approval to clean up.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Check out the trusted tooling
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - name: Delete the preview machine
+        env:
+          PREVIEW_CLOUD_TOKEN: ${{ secrets.PREVIEW_CLOUD_TOKEN }}
+          PREVIEW_PR: ${{ needs.plan.outputs.pr }}
+        run: python3 tools/preview/preview.py destroy --pr "$PREVIEW_PR"
+      - name: Report the removal
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PREVIEW_PR: ${{ needs.plan.outputs.pr }}
+        run: |
+          python3 tools/preview/preview.py report \
+            --pr "$PREVIEW_PR" \
+            --state removed
+
+  status:
+    name: Report the preview status
+    needs: plan
+    if: needs.plan.outputs.action == 'status' || needs.plan.outputs.action == 'deny'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Check out the trusted tooling
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - name: Report the status
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PREVIEW_PR: ${{ needs.plan.outputs.pr }}
+          PREVIEW_STATE: ${{ needs.plan.outputs.action }}
+        run: |
+          python3 tools/preview/preview.py report \
+            --pr "$PREVIEW_PR" \
+            --state "$PREVIEW_STATE"
+
+  sweep:
+    name: Delete expired preview machines
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the trusted tooling
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - name: Delete machines past their TTL
+        env:
+          PREVIEW_CLOUD_TOKEN: ${{ secrets.PREVIEW_CLOUD_TOKEN }}
+        run: python3 tools/preview/preview.py sweep
